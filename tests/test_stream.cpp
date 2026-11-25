@@ -3,7 +3,6 @@
 #include "runtime/stream/stream.hpp"
 #include "tests/tests.hpp"
 
-#include <filesystem>
 #include <iostream>
 #include <libassert/assert.hpp>
 #include <string_view>

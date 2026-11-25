@@ -1,9 +1,10 @@
 #include "platform/process.hpp"
 
 #include <cerrno>
-#include <csignal>
 #include <cstring>
-#include <unistd.h>
+// kill is declared by posix in signal.h.
+// NOLINTNEXTLINE(hicpp-deprecated-headers, modernize-deprecated-headers)
+#include <signal.h>
 
 namespace platform {
 
