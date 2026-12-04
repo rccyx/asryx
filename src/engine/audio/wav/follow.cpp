@@ -23,6 +23,7 @@ yx::Result<std::int64_t> _data_offset(const std::vector<std::uint8_t>& head)
   {
     return yx::fail(yx::ErrorCode::audio_format, "growing WAV header is not available or invalid");
   }
+  
   bool format_ok = false;
   for (std::size_t pos = 12; pos + 8 <= head.size();) {
     const auto bytes = *read_u32_le(head, pos + 4);
@@ -48,12 +49,15 @@ yx::Result<std::int64_t> _data_offset(const std::vector<std::uint8_t>& head)
 
 WavFollower::WavFollower(int fd, std::int64_t offset)
     : _fd(fd)
+    , _data_start(offset)
     , _offset(offset)
 {
 }
 WavFollower::WavFollower(WavFollower&& other) noexcept
     : _fd(std::exchange(other._fd, -1))
+    , _data_start(other._data_start)
     , _offset(other._offset)
+    , _data_end(other._data_end)
 {
 }
 WavFollower::~WavFollower()
@@ -88,13 +92,34 @@ yx::Result<WavFollower> WavFollower::open(const std::filesystem::path& path)
   return yx::ok(WavFollower(fd, *offset));
 }
 
-yx::Result<std::vector<float>> WavFollower::read()
+yx::Result<std::vector<float>> WavFollower::read(bool finalized)
 {
   struct stat stat{};
   if (::fstat(_fd, &stat) != 0 || stat.st_size < _offset) {
     return yx::fail(yx::ErrorCode::audio_read, "cannot follow growing WAV size");
   }
-  const auto available = static_cast<std::size_t>(stat.st_size - _offset);
+  if (finalized && !_data_end) {
+    // The writer has closed. Its exact data extent is now authoritative,
+    // whereas the live RIFF/data sizes may have been placeholders.
+    std::vector<std::uint8_t> sizes(8);
+    if (::pread(_fd, sizes.data(), 4, 4) != 4 ||
+        ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) != 4)
+    {
+      return yx::fail(yx::ErrorCode::audio_read, "cannot read finalized WAV sizes");
+    }
+    const auto riff_size = *read_u32_le(sizes, 0);
+    const auto data_size = *read_u32_le(sizes, 4);
+    const auto end = _data_start + data_size;
+    if (static_cast<std::int64_t>(riff_size) + 8 != stat.st_size || data_size % 2 != 0 ||
+        end > stat.st_size || end < _offset)
+    {
+      return yx::fail(yx::ErrorCode::audio_format,
+                      "invalid wav file: incomplete rolling recording");
+    }
+    _data_end = end;
+  }
+  const auto end = _data_end.value_or(stat.st_size);
+  const auto available = static_cast<std::size_t>(end - _offset);
   const auto count = std::min<std::size_t>(65536, available) & ~std::size_t{1};
   if (count == 0) {
     return yx::ok(std::vector<float>{});
@@ -110,11 +135,44 @@ yx::Result<std::vector<float>> WavFollower::read()
   }
   n -= n % 2;
   if (n == 0) {
+    if (finalized) {
+      return yx::fail(yx::ErrorCode::audio_read, "incomplete final WAV sample");
+    }
     return yx::ok(std::vector<float>{});
   }
   bytes.resize(static_cast<std::size_t>(n));
   _offset += n;
   return decode_pcm16({.bytes = &bytes, .offset = 0, .size = bytes.size()});
+}
+
+yx::Result<void> WavFollower::recover_tail()
+{
+  // Only called after capture has stopped and strict finalization failed.
+  struct stat stat{};
+  if (::fstat(_fd, &stat) != 0 || stat.st_size < _offset) {
+    return yx::fail(yx::ErrorCode::audio_read, "cannot recover remaining PCM");
+  }
+
+  std::vector<std::uint8_t> sizes(8);
+  if (::pread(_fd, sizes.data(), 4, 4) == 4 &&
+      ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) == 4)
+  {
+    const auto riff_size = *read_u32_le(sizes, 0);
+    const auto data_size = *read_u32_le(sizes, 4);
+    const auto end = _data_start + data_size;
+    if (static_cast<std::int64_t>(riff_size) + 8 == stat.st_size && data_size % 2 == 0 &&
+        end <= stat.st_size)
+    {
+      // Do not consume metadata from a correctly bounded data chunk.
+      _data_end = std::max(_offset, end);
+      return yx::ok();
+    }
+  }
+
+  // The known recording format is mono PCM16. A crashed writer may leave
+  // stale length fields or a single incomplete sample at the end.
+  _data_end = _offset + ((stat.st_size - _offset) & ~std::int64_t{1});
+  return yx::ok();
 }
 
 } // namespace engine::audio

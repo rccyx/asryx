@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 namespace engine::audio {
@@ -16,7 +17,9 @@ public:
 
 private:
   int _fd;
+  std::int64_t _data_start;
   std::int64_t _offset;
+  std::optional<std::int64_t> _data_end;
 
 public:
   explicit WavFollower(int fd, std::int64_t offset);
@@ -25,7 +28,8 @@ public:
   WavFollower& operator=(const WavFollower&) = delete;
   WavFollower& operator=(WavFollower&&) = delete;
   ~WavFollower();
-  yx::Result<std::vector<float>> read();
+  yx::Result<std::vector<float>> read(bool finalized = false);
+  yx::Result<void> recover_tail();
 };
 
 } // namespace engine::audio
