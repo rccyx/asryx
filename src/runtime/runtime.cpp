@@ -8,7 +8,9 @@
 #include "runtime/stream/stream.hpp"
 #include "runtime/transcription/transcription.hpp"
 
+#include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 
@@ -64,6 +66,46 @@ void _handle_runtime_error(const std::filesystem::path& runtime_dir, const yx::E
     content << recorder_error << "\n";
   }
 
+  if (stream::active(runtime_dir)) {
+    // A failed rolling session must never silently discard the sole audio copy.
+    std::ifstream worker_log(runtime_dir / "stream.err");
+    std::string line;
+    while (std::getline(worker_log, line)) {
+      content << line << '\n';
+    }
+    if (!std::filesystem::exists(runtime_dir / "stream.finish")) {
+      const auto recorder = stream::live_recorder_pid(runtime_dir);
+      if (recorder) {
+        const auto stopped = engine::stop_recording(*recorder);
+        if (!stopped || !*stopped) {
+          yx::ignore_failure(session::write_log(
+              runtime_dir, content.str() + "\nrecorder still running; session retained\n"));
+          yx::ignore_failure(engine::send_notification(_notification_for(error)));
+          yx::ignore_failure(session::release_lock(runtime_dir));
+          return;
+        }
+      }
+    }
+    const auto stopped = stream::cancel_worker(runtime_dir);
+    if (!stopped) {
+      content << "\n" << stopped.error().message;
+    }
+    const auto source = session::recorder_wav_path(runtime_dir);
+    if (std::filesystem::exists(source)) {
+      const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
+      const auto saved = runtime_dir / ("failed-" + std::to_string(stamp) + ".wav");
+      std::error_code ec;
+      std::filesystem::rename(source, saved, ec);
+      if (ec) {
+        yx::ignore_failure(session::write_log(
+            runtime_dir, content.str() + "\nfailed to preserve recording: " + ec.message() + "\n"));
+        yx::ignore_failure(engine::send_notification(_notification_for(error)));
+        yx::ignore_failure(session::release_lock(runtime_dir));
+        return;
+      }
+      content << "\nrecording retained: " << saved.string() << "\n";
+    }
+  }
   yx::ignore_failure(session::write_log(runtime_dir, content.str()));
   yx::ignore_failure(engine::send_notification(_notification_for(error)));
   yx::ignore_failure(session::clean_payload(runtime_dir));
@@ -81,13 +123,15 @@ yx::Result<bool> _cancel_recording(const std::filesystem::path& runtime_dir)
     return yx::ok(false);
   }
 
-  const auto rec_pid = session::live_recorder_pid(runtime_dir);
-  if (!rec_pid.has_value()) {
+  const bool rolling = stream::active(runtime_dir);
+  const auto rec_pid =
+      rolling ? stream::live_recorder_pid(runtime_dir) : session::live_recorder_pid(runtime_dir);
+  if (!rec_pid && !rolling) {
     yx::ignore_failure(session::release_lock(runtime_dir));
     return yx::ok(true);
   }
 
-  if (stream::active(runtime_dir)) {
+  if (rolling) {
     const auto marker = session::create_cancel_marker(runtime_dir);
     if (!marker) {
       yx::ignore_failure(session::release_lock(runtime_dir));
@@ -95,15 +139,16 @@ yx::Result<bool> _cancel_recording(const std::filesystem::path& runtime_dir)
     }
   }
 
-  const auto stopped = engine::stop_recording(*rec_pid);
-  if (!stopped) {
-    yx::ignore_failure(session::release_lock(runtime_dir));
-    return std::unexpected(stopped.error());
-  }
-
-  if (!*stopped) {
-    yx::ignore_failure(session::release_lock(runtime_dir));
-    return yx::fail(yx::ErrorCode::recorder, "recorder didn't stop!");
+  if (rec_pid) {
+    const auto stopped = engine::stop_recording(*rec_pid);
+    if (!stopped) {
+      yx::ignore_failure(session::release_lock(runtime_dir));
+      return std::unexpected(stopped.error());
+    }
+    if (!*stopped) {
+      yx::ignore_failure(session::release_lock(runtime_dir));
+      return yx::fail(yx::ErrorCode::recorder, "recorder didn't stop!");
+    }
   }
 
   const auto cleaned = session::clean_payload(runtime_dir);
@@ -146,12 +191,12 @@ yx::Result<void> _cancel_transcribing(const std::filesystem::path& runtime_dir)
 
 yx::Result<void> _toggle_recording(const std::filesystem::path& runtime_dir)
 {
+  if (stream::active(runtime_dir)) {
+    return stream::stop_and_deliver(runtime_dir);
+  }
   const auto rec_pid = session::live_recorder_pid(runtime_dir);
   if (!rec_pid) {
     return recording::start(runtime_dir);
-  }
-  if (stream::active(runtime_dir)) {
-    return stream::stop_and_deliver(runtime_dir, *rec_pid);
   }
   return transcription::stop_and_transcribe(runtime_dir, *rec_pid);
 }
@@ -213,7 +258,6 @@ yx::Result<void> toggle()
   const auto runtime_dir = platform::get_runtime_directory();
   const auto acquired = session::acquire_lock(runtime_dir);
   if (!acquired) {
-    _handle_runtime_error(runtime_dir, acquired.error());
     return std::unexpected(acquired.error());
   }
 

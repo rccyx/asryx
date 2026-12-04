@@ -6,6 +6,12 @@
 #include <string>
 
 namespace runtime::stream::worker {
-yx::Result<std::string> compute(const std::filesystem::path& dir);
+struct Transcript
+{
+  std::string text;
+  std::string warning;
+};
+
+yx::Result<Transcript> compute(const std::filesystem::path& dir);
 } // namespace runtime::stream::worker
 #endif

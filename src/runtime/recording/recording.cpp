@@ -58,9 +58,10 @@ yx::Result<void> start(const std::filesystem::path& runtime_dir)
           return std::unexpected(state_written.error());
         }
 
-        const auto started = stream::start(runtime_dir);
+        const auto started = stream::start(runtime_dir, pid);
         if (!started) {
-          yx::ignore_failure(engine::send_notification("rolling unavailable; offline fallback"));
+          yx::ignore_failure(engine::stop_recording(pid));
+          return std::unexpected(started.error());
         }
 
         return engine::send_notification("recording...").transform([](bool) {});

@@ -249,12 +249,12 @@ std::string status_for(const std::filesystem::path& runtime_dir)
 {
   const auto state = _read_state(runtime_dir);
 
-  if (live_recorder_pid(runtime_dir).has_value()) {
-    return std::string(constants::runtime::recording_state);
-  }
-
   if (state == constants::runtime::transcribing_state && _has_live_lock(runtime_dir)) {
     return std::string(constants::runtime::transcribing_state);
+  }
+
+  if (stream::active(runtime_dir) || live_recorder_pid(runtime_dir).has_value()) {
+    return std::string(constants::runtime::recording_state);
   }
 
   return std::string(constants::runtime::idle_state);

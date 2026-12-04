@@ -13,6 +13,9 @@
 namespace engine::transcription::rolling {
 
 inline constexpr std::uint64_t RATE = 16'000;
+inline constexpr std::uint64_t TARGET = 20 * RATE;
+inline constexpr std::uint64_t LIMIT = 30 * RATE;
+inline constexpr std::uint64_t OVERLAP = 5 * RATE;
 
 struct Word
 {
@@ -21,31 +24,38 @@ struct Word
   std::string text;
 };
 
+struct Speech
+{
+  std::uint64_t end;
+  double seconds;
+};
+
+using Inspect = std::function<yx::Result<Speech>(std::span<const float>)>;
 using Decode =
-    std::function<yx::Result<std::vector<Word>>(std::span<const float>, std::string_view)>;
+    std::function<yx::Result<std::vector<Word>>(std::span<const float>, std::string_view, Speech)>;
 
 class Processor final
 {
 private:
   Decode _decode;
+  Inspect _inspect;
   std::string _base_prompt;
   std::vector<float> _audio;
-  std::vector<Word> _previous;
+  std::vector<Word> _pending;
   std::string _committed;
   std::uint64_t _base = 0;
-  std::uint64_t _received = 0;
-  std::uint64_t _decoded_at = 0;
+  std::uint64_t _next_check = TARGET;
+  bool _sealed = false;
 
 public:
-  explicit Processor(Decode decode, std::string base_prompt = {});
+  explicit Processor(Decode decode, Inspect inspect, std::string base_prompt = {});
   yx::Result<void> append(std::span<const float> samples);
   yx::Result<std::string> finish();
 
 private:
   [[nodiscard]] std::string _build_prompt() const;
-  yx::Result<void> _process(bool final);
-  void _confirm(const std::vector<Word>& current);
-  void _force_advance(const std::vector<Word>& current);
+  yx::Result<void> _seal(Speech speech, bool final);
+  void _merge(std::vector<Word> words, bool final);
 };
 
 } // namespace engine::transcription::rolling

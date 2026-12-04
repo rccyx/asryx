@@ -1,0 +1,133 @@
+#include "engine/transcription/inference/backend.hpp"
+#include "engine/transcription/whisper/api.hpp"
+
+#include <algorithm>
+#include <memory>
+#include <utility>
+
+#ifdef __GNUC__
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wshadow"
+#endif
+
+#include <whisper.h>
+
+#ifdef __GNUC__
+#  pragma GCC diagnostic pop
+#endif
+
+namespace engine::transcription::whisper {
+
+namespace {
+
+struct _vad_context_deleter
+{
+  void operator()(whisper_vad_context* vctx) const
+  {
+    if (vctx != nullptr) {
+      whisper_vad_free(vctx);
+    }
+  }
+};
+
+using _vad_context = std::unique_ptr<whisper_vad_context, _vad_context_deleter>;
+
+struct _vad_segments_deleter
+{
+  void operator()(whisper_vad_segments* segments) const
+  {
+    if (segments != nullptr) {
+      whisper_vad_free_segments(segments);
+    }
+  }
+};
+
+using _vad_segments = std::unique_ptr<whisper_vad_segments, _vad_segments_deleter>;
+
+_vad_segments _speech_segments(const SpeechInput& input)
+{
+  const _vad_context ctx(whisper_vad_init_from_file_with_params(
+      input.vad_model_path.c_str(), whisper_vad_default_context_params()));
+  if (!ctx) {
+    return {};
+  }
+
+  return _vad_segments(whisper_vad_segments_from_samples(ctx.get(), whisper_vad_default_params(),
+                                                         input.samples.data(),
+                                                         static_cast<int>(input.samples.size())));
+}
+
+} // namespace
+
+double detected_speech_seconds(const SpeechInput& input)
+{
+  const auto segments = _speech_segments(input);
+  if (!segments) {
+    return 0.0;
+  }
+
+  double total_cs = 0.0;
+  const int n = whisper_vad_segments_n_segments(segments.get());
+
+  for (int i = 0; i < n; ++i) {
+    total_cs += static_cast<double>(whisper_vad_segments_get_segment_t1(segments.get(), i) -
+                                    whisper_vad_segments_get_segment_t0(segments.get(), i));
+  }
+
+  return total_cs / 100.0;
+}
+
+struct _vad_state
+{
+  _vad_context ctx;
+};
+
+VadContext::VadContext(VadContext&& other) noexcept = default;
+VadContext::~VadContext() = default;
+VadContext& VadContext::operator=(VadContext&& other) noexcept = default;
+
+VadContext::VadContext(std::unique_ptr<_vad_state> state)
+    : _state(std::move(state))
+{
+}
+
+yx::Result<VadContext> load_vad_context(const std::string& model_path)
+{
+  auto state = std::make_unique<_vad_state>();
+  auto params = whisper_vad_default_context_params();
+  params.n_threads = std::min(2, inference::resolve_threads());
+  state->ctx.reset(whisper_vad_init_from_file_with_params(model_path.c_str(), params));
+  if (!state->ctx) {
+    return yx::fail(yx::ErrorCode::transcription, "failed to initialize VAD model: " + model_path);
+  }
+  return yx::ok(VadContext(std::move(state)));
+}
+
+yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples)
+{
+  auto params = whisper_vad_default_params();
+  params.min_speech_duration_ms = 100;
+  params.min_silence_duration_ms = 300;
+  const _vad_segments segments(whisper_vad_segments_from_samples(
+      ctx._state->ctx.get(), params, samples.data(), static_cast<int>(samples.size())));
+  if (!segments) {
+    return yx::fail(yx::ErrorCode::transcription, "cannot detect speech in rolling audio");
+  }
+
+  const int count = whisper_vad_segments_n_segments(segments.get());
+  if (count == 0) {
+    return yx::ok(SpeechActivity{.end = 0, .seconds = 0.0});
+  }
+
+  double total_cs = 0.0;
+  for (int i = 0; i < count; ++i) {
+    total_cs += static_cast<double>(whisper_vad_segments_get_segment_t1(segments.get(), i) -
+                                    whisper_vad_segments_get_segment_t0(segments.get(), i));
+  }
+  const auto end = whisper_vad_segments_get_segment_t1(segments.get(), count - 1);
+  constexpr float SAMPLES_PER_CS = WHISPER_SAMPLE_RATE / 100.0F;
+  const auto last = static_cast<std::size_t>(std::max(0.0F, end) * SAMPLES_PER_CS);
+  return yx::ok(SpeechActivity{.end = std::min(last, samples.size()), .seconds = total_cs / 100.0});
+}
+
+} // namespace engine::transcription::whisper

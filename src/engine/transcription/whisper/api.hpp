@@ -14,6 +14,7 @@
 namespace engine::transcription::whisper {
 
 struct _context_state;
+struct _vad_state;
 struct TranscribeInput;
 
 struct Word
@@ -69,7 +70,33 @@ bool transcribe(const TranscribeInput& input);
 std::string read_output(const Context& ctx);
 std::vector<Word> read_words(const Context& ctx);
 double detected_speech_seconds(const SpeechInput& input);
-yx::Result<std::size_t> speech_end(const SpeechInput& input);
+struct SpeechActivity
+{
+  std::size_t end;
+  double seconds;
+};
+
+class VadContext final
+{
+public:
+  VadContext(VadContext&& other) noexcept;
+  VadContext(const VadContext&) = delete;
+  ~VadContext();
+
+  VadContext& operator=(VadContext&& other) noexcept;
+  VadContext& operator=(const VadContext&) = delete;
+
+private:
+  explicit VadContext(std::unique_ptr<_vad_state> state);
+  friend yx::Result<VadContext> load_vad_context(const std::string& model_path);
+  friend yx::Result<SpeechActivity> speech_activity(const VadContext& ctx,
+                                                    std::span<const float> samples);
+
+  std::unique_ptr<_vad_state> _state;
+};
+
+yx::Result<VadContext> load_vad_context(const std::string& model_path);
+yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples);
 
 } // namespace engine::transcription::whisper
 

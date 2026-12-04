@@ -4,13 +4,17 @@
 #include "engine/audio/wav/follow.hpp"
 #include "engine/engine.hpp"
 #include "engine/transcription/rolling/rolling.hpp"
+#include "engine/transcription/vad/speech.hpp"
 #include "engine/transcription/whisper/api.hpp"
 #include "model/model.hpp"
 #include "runtime/session/session.hpp"
+#include "runtime/stream/stream.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <iostream>
 #include <iterator>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -49,23 +53,34 @@ yx::Result<engine::TranscriptionRequest> _request_for(const Path& dir)
   });
 }
 
-yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInput input)
+yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInput input,
+                                                    asr::rolling::Speech speech)
 {
-  const auto end = asr::whisper::speech_end(
-      {.vad_model_path = input.request->vad_model_path, .samples = input.samples});
-  if (!end) {
-    return std::unexpected(end.error());
+  // Keep Whisper timestamps on the original PCM timeline, including silence.
+  const auto prompt_tokens = asr::whisper::prompt_token_count(*input.ctx, input.prompt_override);
+  if (!prompt_tokens) {
+    return std::unexpected(prompt_tokens.error());
   }
-  if (*end == 0) {
-    return yx::ok<std::vector<asr::rolling::Word>>();
+  if (*prompt_tokens > 224) {
+    input.prompt_override = input.request->prompt;
   }
 
-  // whisper's internal vad compresses time, but rolling cuts need original sample offsets.
-  input.samples = input.samples.first(*end);
   if (!asr::whisper::transcribe(input)) {
     return yx::fail(yx::ErrorCode::transcription, "rolling Whisper decode failed");
   }
   auto words = asr::whisper::read_words(*input.ctx);
+  const auto text = asr::whisper::read_output(*input.ctx);
+  if (asr::vad::looks_suspicious(text, speech.seconds)) {
+    input.permissive_no_speech = true;
+    // Retry without carrying forward possibly hallucinated conversation context.
+    input.prompt_override = input.request->prompt;
+    if (asr::whisper::transcribe(input) &&
+        asr::vad::retry_is_better(text, asr::whisper::read_output(*input.ctx), speech.seconds))
+    {
+      words = asr::whisper::read_words(*input.ctx);
+    }
+  }
+
   std::vector<asr::rolling::Word> decoded;
   decoded.reserve(words.size());
   std::transform(words.begin(), words.end(), std::back_inserter(decoded),
@@ -77,15 +92,52 @@ yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInpu
   return yx::ok(std::move(decoded));
 }
 
-yx::Result<engine::audio::WavFollower> _open_wav(const Path& dir)
+class CaptureObservation final
+{
+private:
+  std::optional<std::chrono::steady_clock::time_point> _missing_since;
+  bool _notified = false;
+
+public:
+  void observe(const Path& dir)
+  {
+    if (std::filesystem::exists(dir / "stream.finish") ||
+        std::filesystem::exists(dir / "stream.stopping"))
+    {
+      return;
+    }
+    if (stream::live_recorder_pid(dir)) {
+      _missing_since.reset();
+      _notified = false;
+      return;
+    }
+
+    // PID visibility is not an end-of-stream signal. The controller alone
+    // publishes stream.finish, after verifying capture has stopped.
+    const auto now = std::chrono::steady_clock::now();
+    if (!_missing_since) {
+      _missing_since = now;
+    }
+    if (!_notified && now - *_missing_since >= std::chrono::seconds(1)) {
+      std::clog << "rolling: recorder unavailable; waiting for stop or resume\n" << std::flush;
+      yx::ignore_failure(engine::send_notification(
+          "recording unavailable; press hotkey to finish captured audio"));
+      _notified = true;
+    }
+  }
+};
+
+yx::Result<engine::audio::WavFollower> _open_wav(const Path& dir, CaptureObservation& capture)
 {
   while (!session::cancel_requested(dir)) {
-    auto opened = engine::audio::WavFollower::open(session::recorder_wav_path(dir));
-    if (opened) {
-      return opened;
-    }
-    if (std::filesystem::exists(dir / "stream.finish") || !session::live_recorder_pid(dir)) {
-      return std::unexpected(opened.error());
+    capture.observe(dir);
+    if (!std::filesystem::exists(dir / "stream.stopping") ||
+        std::filesystem::exists(dir / "stream.finish"))
+    {
+      auto opened = engine::audio::WavFollower::open(session::recorder_wav_path(dir));
+      if (opened || std::filesystem::exists(dir / "stream.finish")) {
+        return opened;
+      }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
@@ -98,12 +150,44 @@ struct FollowInput
   asr::rolling::Processor processor;
 };
 
-yx::Result<std::string> _follow(const Path& dir, FollowInput input)
+yx::Result<Transcript> _finish(asr::rolling::Processor& processor, std::string warning)
+{
+  return processor.finish().transform([&warning](std::string text) {
+    return Transcript{.text = std::move(text), .warning = std::move(warning)};
+  });
+}
+
+yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObservation& capture)
 {
   auto& [wav, processor] = input;
+  std::string warning;
   while (!session::cancel_requested(dir)) {
-    const bool finishing = std::filesystem::exists(dir / "stream.finish");
-    const auto audio = wav.read();
+    // Only this marker authorizes final reads. It is published after capture
+    // shutdown, and cannot disappear while the worker is still running.
+    capture.observe(dir);
+    const bool finished = std::filesystem::exists(dir / "stream.finish");
+    if (!finished && std::filesystem::exists(dir / "stream.stopping")) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      continue;
+    }
+    auto audio = wav.read(finished);
+    if (!audio && finished && std::filesystem::exists(dir / "stream.pid")) {
+      // A killed recorder may not have rewritten its WAV lengths. Recover
+      // complete PCM samples from the existing offset, never from the start.
+      if (audio.error().code == yx::ErrorCode::audio_format && warning.empty()) {
+        warning = audio.error().message;
+        const auto recovered = wav.recover_tail();
+        if (recovered) {
+          warning += "; recovered available PCM";
+          continue;
+        }
+        warning += "; " + recovered.error().message;
+      }
+      if (warning.empty()) {
+        warning = audio.error().message;
+      }
+      return _finish(processor, warning + "; transcript covers audio already read");
+    }
     if (!audio) {
       return std::unexpected(audio.error());
     }
@@ -114,20 +198,17 @@ yx::Result<std::string> _follow(const Path& dir, FollowInput input)
       }
       continue;
     }
-    if (!session::live_recorder_pid(dir)) {
-      if (finishing) {
-        return processor.finish();
-      }
-      return yx::fail(yx::ErrorCode::recorder, "recorder exited before rolling session completed");
+    if (finished) {
+      return _finish(processor, std::move(warning));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(finishing ? 10 : 40));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
   return yx::fail(yx::ErrorCode::cancelled, "rolling transcription cancelled");
 }
 
 } // namespace
 
-yx::Result<std::string> compute(const Path& dir)
+yx::Result<Transcript> compute(const Path& dir)
 {
   auto request = _request_for(dir);
   if (!request) {
@@ -137,23 +218,43 @@ yx::Result<std::string> compute(const Path& dir)
   if (!context) {
     return std::unexpected(context.error());
   }
+  auto vad = asr::whisper::load_vad_context(request->vad_model_path);
+  if (!vad) {
+    return std::unexpected(vad.error());
+  }
   asr::rolling::Processor processor(
-      [&](std::span<const float> audio, std::string_view prompt) {
-        return _decode({.ctx = &*context,
-                        .request = &*request,
-                        .samples = audio,
-                        .use_vad = false,
-                        .permissive_no_speech = false,
-                        .prompt_override = std::string(prompt),
-                        .fast_decode = true,
-                        .token_timestamps = true});
+      [&](std::span<const float> audio, std::string_view prompt, asr::rolling::Speech speech) {
+        const auto start = std::chrono::steady_clock::now();
+        auto decoded = _decode({.ctx = &*context,
+                                .request = &*request,
+                                .samples = audio,
+                                .use_vad = false,
+                                .permissive_no_speech = false,
+                                .prompt_override = std::string(prompt),
+                                .token_timestamps = true},
+                               speech);
+        if (decoded) {
+          const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - start);
+          std::clog << "rolling: decoded " << audio.size() << " samples in " << elapsed.count()
+                    << " ms\n"
+                    << std::flush;
+        }
+        return decoded;
+      },
+      [&](std::span<const float> audio) {
+        return asr::whisper::speech_activity(*vad, audio)
+            .transform([](const asr::whisper::SpeechActivity& activity) {
+              return asr::rolling::Speech{.end = activity.end, .seconds = activity.seconds};
+            });
       },
       request->prompt);
-  auto wav = _open_wav(dir);
+  CaptureObservation capture;
+  auto wav = _open_wav(dir, capture);
   if (!wav) {
     return std::unexpected(wav.error());
   }
-  return _follow(dir, {.wav = std::move(*wav), .processor = std::move(processor)});
+  return _follow(dir, {.wav = std::move(*wav), .processor = std::move(processor)}, capture);
 }
 
 } // namespace runtime::stream::worker
