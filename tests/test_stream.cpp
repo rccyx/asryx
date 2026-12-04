@@ -1,8 +1,7 @@
 #include "engine/transcription/rolling/rolling.hpp"
-#include "runtime/context.hpp"
-#include "runtime/stream/stream.hpp"
 #include "tests/tests.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <libassert/assert.hpp>
 #include <string_view>
@@ -13,136 +12,206 @@ namespace {
 namespace rolling = engine::transcription::rolling;
 using Words = std::vector<rolling::Word>;
 
-void _repeated_words_survive_confirmed_segment_trimming()
+yx::Result<rolling::Speech> _continuous(std::span<const float> audio)
 {
-  rolling::Processor processor([](std::span<const float> audio, std::string_view) {
-    const auto start = static_cast<std::uint64_t>(audio.front());
-    const auto seconds = audio.size() / rolling::RATE;
-    Words words;
-    for (std::uint64_t t = 0; t < seconds; ++t) {
-      words.push_back({t * rolling::RATE, (t + 1) * rolling::RATE, " go"});
-    }
-    ASSERT(start + seconds <= 65);
-    return yx::ok(std::move(words));
-  });
-  std::vector<float> samples(65 * rolling::RATE);
-  for (std::size_t i = 0; i < samples.size(); ++i) {
-    const auto second = i / rolling::RATE;
-    samples[i] = static_cast<float>(second);
+  return yx::ok(rolling::Speech{.end = audio.size(),
+                                .seconds = static_cast<double>(audio.size()) / rolling::RATE});
+}
+
+yx::Result<rolling::Speech> _nonzero_speech(std::span<const float> audio)
+{
+  const auto last =
+      std::find_if(audio.rbegin(), audio.rend(), [](float sample) { return sample != 0.0F; });
+  const auto end = static_cast<std::size_t>(audio.rend() - last);
+  return yx::ok(rolling::Speech{.end = end, .seconds = static_cast<double>(end) / rolling::RATE});
+}
+
+void _three_hours_of_continuous_speech_preserves_repeated_words()
+{
+  constexpr std::uint64_t DURATION = std::uint64_t{3} * 60 * 60;
+  std::uint64_t decodes = 0;
+  rolling::Processor processor(
+      [&](std::span<const float> audio, std::string_view, rolling::Speech) {
+        ++decodes;
+        ASSERT(audio.size() <= rolling::LIMIT);
+        const auto start = static_cast<std::uint64_t>(audio.front());
+        const auto seconds = audio.size() / rolling::RATE;
+        Words words;
+        for (std::uint64_t t = 0; t < seconds; ++t) {
+          ASSERT(audio[t * rolling::RATE] == static_cast<float>(start + t));
+          words.push_back({t * rolling::RATE, (t + 1) * rolling::RATE, " go"});
+        }
+        ASSERT(start + seconds <= DURATION);
+        return yx::ok(std::move(words));
+      },
+      _continuous);
+
+  std::vector<float> samples(rolling::RATE);
+  for (std::uint64_t second = 0; second < DURATION; ++second) {
+    std::ranges::fill(samples, static_cast<float>(second));
+    ASSERT(processor.append(samples).has_value());
   }
-  ASSERT(processor.append(samples).has_value());
+  // Inference must already have processed almost the entire session before stop.
+  ASSERT(decodes == 431);
   const auto transcript = processor.finish();
   ASSERT(transcript.has_value());
+  ASSERT(decodes == 432);
   std::string expected;
-  for (int i = 0; i < 65; ++i) {
+  for (std::uint64_t i = 0; i < DURATION; ++i) {
     expected += " go";
   }
   ASSERT(*transcript == expected);
 }
 
-void _word_with_unstable_end_is_not_repeated()
+void _seals_on_silence_and_does_not_decode_overlap_twice()
 {
-  rolling::Processor processor([](std::span<const float> audio, std::string_view) {
-    const auto end = audio.size() == 5 * rolling::RATE ? 3 * rolling::RATE : rolling::RATE / 2;
-    return yx::ok(Words{
-        {0, end, " first"}
-    });
-  });
-  const std::vector<float> samples(11 * rolling::RATE);
-  ASSERT(processor.append(samples).has_value());
+  int decodes = 0;
+  rolling::Processor processor(
+      [&](std::span<const float> audio, std::string_view, rolling::Speech) {
+        ++decodes;
+        ASSERT(audio.size() == rolling::TARGET);
+        return yx::ok(Words{
+            {0,                  rolling::RATE,      " first"},
+            {18 * rolling::RATE, 19 * rolling::RATE, " last" }
+        });
+      },
+      _nonzero_speech);
+  const std::vector<float> speech(19 * rolling::RATE, 1.0F);
+  const std::vector<float> silence(rolling::RATE, 0.0F);
+  ASSERT(processor.append(speech).has_value());
+  ASSERT(decodes == 0);
+  ASSERT(processor.append(silence).has_value());
+  ASSERT(decodes == 1);
   const auto transcript = processor.finish();
   ASSERT(transcript.has_value());
-  ASSERT(*transcript == " first");
+  ASSERT(*transcript == " first last");
+  ASSERT(decodes == 1);
+}
+
+void _overlap_reconciles_shifted_timestamps_and_carries_only_stable_context()
+{
+  int decodes = 0;
+  rolling::Processor processor(
+      [&](std::span<const float>, std::string_view prompt, rolling::Speech) {
+        ++decodes;
+        if (decodes == 1) {
+          ASSERT(prompt == "configured prompt");
+          return yx::ok(Words{
+              {0,                  rolling::RATE,      " stable"},
+              {26 * rolling::RATE, 27 * rolling::RATE, " go"    },
+              {27 * rolling::RATE, 28 * rolling::RATE, " go"    },
+              {29 * rolling::RATE, 30 * rolling::RATE, " tail"  }
+          });
+        }
+
+        ASSERT(prompt == "configured prompt stable");
+        return yx::ok(Words{
+            {rolling::RATE + 1600,       (2 * rolling::RATE) + 1600, " go"   },
+            {(2 * rolling::RATE) + 1600, (3 * rolling::RATE) + 1600, " go"   },
+            {4 * rolling::RATE,          5 * rolling::RATE,          " tail" },
+            {5 * rolling::RATE,          6 * rolling::RATE,          " final"}
+        });
+      },
+      _continuous, "configured prompt");
+
+  const std::vector<float> speech(31 * rolling::RATE);
+  ASSERT(processor.append(speech).has_value());
+  ASSERT(decodes == 1);
+  const auto transcript = processor.finish();
+  ASSERT(transcript.has_value());
+  ASSERT(*transcript == " stable go go tail final");
+  ASSERT(decodes == 2);
 }
 
 void _speech_after_long_silence_survives_window_advance()
 {
-  rolling::Processor processor([](std::span<const float> audio, std::string_view) {
-    if (audio.back() == 0.0F) {
-      return yx::ok(Words{});
-    }
-    return yx::ok(Words{
-        {audio.size() - rolling::RATE, audio.size(), " speech after silence"}
-    });
-  });
-  const std::vector<float> silence(30 * rolling::RATE);
+  int decodes = 0;
+  rolling::Processor processor(
+      [&](std::span<const float> audio, std::string_view, rolling::Speech) {
+        ++decodes;
+        return yx::ok(Words{
+            {audio.size() - rolling::RATE, audio.size(), " speech after silence"}
+        });
+      },
+      _nonzero_speech);
+  const std::vector<float> silence(60 * rolling::RATE);
   const std::vector<float> speech(rolling::RATE, 1.0F);
   ASSERT(processor.append(silence).has_value());
+  ASSERT(decodes == 0);
   ASSERT(processor.append(speech).has_value());
   const auto transcript = processor.finish();
   ASSERT(transcript.has_value());
   ASSERT(*transcript == " speech after silence");
+  ASSERT(decodes == 1);
 }
 
 void _short_recording_decodes_at_finish()
 {
-  rolling::Processor processor([](std::span<const float> audio, std::string_view) {
-    return yx::ok(Words{
-        {0, audio.size(), " short recording"}
-    });
-  });
-  const std::vector<float> samples(2 * rolling::RATE);
+  int decodes = 0;
+  rolling::Processor processor(
+      [&](std::span<const float> audio, std::string_view, rolling::Speech) {
+        ++decodes;
+        ASSERT(audio.size() == rolling::RATE / 2);
+        return yx::ok(Words{
+            {0, audio.size(), " short recording"}
+        });
+      },
+      _continuous);
+  const std::vector<float> samples(rolling::RATE / 2);
   ASSERT(processor.append(samples).has_value());
+  ASSERT(decodes == 0);
   const auto transcript = processor.finish();
   ASSERT(transcript.has_value());
   ASSERT(*transcript == " short recording");
+  ASSERT(decodes == 1);
 }
 
-void _worker_failure_transcribes_original_recording()
+void _missing_overlap_hypothesis_keeps_previous_words()
 {
-  runtime_test::reset_runtime();
-  runtime_test::write_recording_payload();
-  runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
-                           std::to_string(runtime_test::dead_pid()));
-  runtime_test::write_text(runtime_test::runtime_file("stream.failed"), "no confirmed boundary");
-  runtime_test::toggle_runtime();
-  ASSERT(runtime_test::state().stop_calls == 1);
-  ASSERT(runtime_test::state().transcribe_calls == 1);
-  ASSERT(runtime_test::state().copied_text == "transcript text");
-  ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
-  runtime_test::assert_lock_released();
+  int decodes = 0;
+  rolling::Processor processor(
+      [&](std::span<const float>, std::string_view, rolling::Speech) {
+        if (++decodes == 1) {
+          return yx::ok(Words{
+              {28 * rolling::RATE, 29 * rolling::RATE, " previous"}
+          });
+        }
+        return yx::ok(Words{
+            {5 * rolling::RATE, 6 * rolling::RATE, " new"}
+        });
+      },
+      _continuous);
+  const std::vector<float> samples(31 * rolling::RATE);
+  ASSERT(processor.append(samples).has_value());
+  const auto transcript = processor.finish();
+  ASSERT(transcript.has_value());
+  ASSERT(*transcript == " previous new");
 }
 
-void _completed_worker_uses_existing_delivery()
+void _decode_failure_is_propagated()
 {
-  runtime_test::reset_runtime();
-  runtime_test::write_recording_payload();
-  runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
-                           std::to_string(runtime_test::dead_pid()));
-  runtime_test::write_text(runtime_test::runtime_file("stream.txt"), " rolling transcript ");
-  runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
-  runtime_test::toggle_runtime();
-  ASSERT(runtime_test::state().stop_calls == 1);
-  ASSERT(runtime_test::state().transcribe_calls == 0);
-  ASSERT(runtime_test::state().copied_text == "rolling transcript");
-  ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
-  runtime_test::assert_lock_released();
-}
-
-void _cancel_rolling_recording_never_delivers()
-{
-  runtime_test::reset_runtime();
-  runtime_test::write_recording_payload();
-  runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
-                           std::to_string(runtime_test::dead_pid()));
-  runtime_test::cancel_runtime();
-  ASSERT(runtime_test::state().stop_calls == 1);
-  ASSERT(runtime_test::state().clipboard_calls == 0);
-  ASSERT(runtime_test::state().transcribe_calls == 0);
-  ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
+  rolling::Processor processor(
+      [](std::span<const float>, std::string_view, rolling::Speech) -> yx::Result<Words> {
+        return yx::fail(yx::ErrorCode::transcription, "decode failed");
+      },
+      _continuous);
+  const std::vector<float> samples(rolling::LIMIT);
+  const auto result = processor.append(samples);
+  ASSERT(!result.has_value());
+  ASSERT(result.error().code == yx::ErrorCode::transcription);
+  ASSERT(result.error().message == "decode failed");
 }
 
 } // namespace
 
 void run_test_stream()
 {
-  _repeated_words_survive_confirmed_segment_trimming();
-  _word_with_unstable_end_is_not_repeated();
+  _three_hours_of_continuous_speech_preserves_repeated_words();
+  _seals_on_silence_and_does_not_decode_overlap_twice();
+  _overlap_reconciles_shifted_timestamps_and_carries_only_stable_context();
   _speech_after_long_silence_survives_window_advance();
   _short_recording_decodes_at_finish();
-  _worker_failure_transcribes_original_recording();
-  _completed_worker_uses_existing_delivery();
-  _cancel_rolling_recording_never_delivers();
-  runtime_test::clean_runtime();
+  _missing_overlap_hypothesis_keeps_previous_words();
+  _decode_failure_is_propagated();
   std::cout << "test_stream passed\n";
 }
