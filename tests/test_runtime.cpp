@@ -2,6 +2,7 @@
 #include "platform/process.hpp"
 #include "runtime/context.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/stream/stream.hpp"
 #include "tests/tests.hpp"
 
 #include <filesystem>
@@ -31,11 +32,12 @@ void test_normal_toggle_flow()
   ASSERT(platform::is_process_running(read_recorded_pid()));
   assert_lock_released();
 
+  ASSERT(runtime::stream::active(runtime_dir()));
+  write_text(runtime_file("stream.txt"), " transcript text ");
+  write_text(runtime_file("stream.done"), "");
   toggle_runtime();
   ASSERT(state().stop_calls == 1);
-  ASSERT(state().transcribe_calls == 1);
-  ASSERT(state().saw_transcribing_state);
-  ASSERT(state().last_cancel_marker_path == cancel_marker_path().string());
+  ASSERT(state().transcribe_calls == 0);
   ASSERT(state().clipboard_calls == 1);
   ASSERT(state().copied_text == std::string("transcript text"));
   ASSERT(state().last_notification == std::string(constants::notifications::transcription_copied));
