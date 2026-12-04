@@ -45,10 +45,102 @@ void _growing_wav_preserves_partial_samples()
   ASSERT(platform::safe_delete_file(path).has_value());
 }
 
+void _finalized_wav_drains_last_samples_without_reading_metadata()
+{
+  const auto path = runtime_test::runtime_file("follow-final.wav");
+  const auto samples = audio_test::sample_triplet();
+  auto bytes = audio_test::pcm16_wav(samples);
+  const auto header = bytes.size() - (samples.size() * 2);
+  {
+    std::ofstream out(path, std::ios::binary);
+    audio_test::write_bytes(out, std::span<const std::uint8_t>(bytes).first(header + 2));
+  }
+  auto follower = engine::audio::WavFollower::open(path);
+  ASSERT(follower.has_value());
+  const auto first = follower->read();
+  ASSERT(first.has_value());
+  ASSERT(first->size() == 1);
+
+  // A trailing LIST chunk is not PCM.
+  const std::vector<std::uint8_t> metadata{'L', 'I', 'S', 'T', 4, 0, 0, 0, 'I', 'N', 'F', 'O'};
+  bytes.insert(bytes.end(), metadata.begin(), metadata.end());
+  audio_test::write_riff_size(bytes, static_cast<std::uint32_t>(bytes.size() - 8));
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    audio_test::write_bytes(out, bytes);
+  }
+  const auto tail = follower->read(true);
+  ASSERT(tail.has_value());
+  ASSERT(tail->size() == samples.size() - 1);
+  ASSERT((*tail)[0] == static_cast<float>(samples[1]) / 32768.0F);
+  ASSERT((*tail)[1] == static_cast<float>(samples[2]) / 32768.0F);
+  const auto eof = follower->read(true);
+  ASSERT(eof.has_value());
+  ASSERT(eof->empty());
+  ASSERT(platform::safe_delete_file(path).has_value());
+}
+
+void _truncated_finalized_wav_is_not_reported_as_complete()
+{
+  const auto path = runtime_test::runtime_file("follow-truncated.wav");
+  auto bytes = audio_test::pcm16_wav(audio_test::sample_triplet());
+  bytes.pop_back();
+  {
+    std::ofstream out(path, std::ios::binary);
+    audio_test::write_bytes(out, bytes);
+  }
+  auto follower = engine::audio::WavFollower::open(path);
+  ASSERT(follower.has_value());
+  const auto final = follower->read(true);
+  ASSERT(!final.has_value());
+  ASSERT(final.error().code == yx::ErrorCode::audio_format);
+  ASSERT(platform::safe_delete_file(path).has_value());
+}
+
+void _recovery_drains_complete_remaining_samples_without_rereading_prefix()
+{
+  const auto path = runtime_test::runtime_file("follow-recovery.wav");
+  const auto samples = audio_test::sample_triplet();
+  auto bytes = audio_test::pcm16_wav(samples);
+  const auto header = bytes.size() - samples.size() * 2;
+  audio_test::write_riff_size(bytes, 0xffffffffU);
+  {
+    std::ofstream out(path, std::ios::binary);
+    audio_test::write_bytes(out, std::span<const std::uint8_t>(bytes).first(header + 2));
+  }
+  auto follower = engine::audio::WavFollower::open(path);
+  ASSERT(follower.has_value());
+  const auto first = follower->read();
+  ASSERT(first.has_value());
+  ASSERT(first->size() == 1);
+  ASSERT((*first)[0] == static_cast<float>(samples[0]) / 32768.0F);
+
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    // Two complete samples plus a torn byte.
+    audio_test::write_bytes(out, std::span<const std::uint8_t>(bytes).subspan(header + 2));
+    out.put('x');
+  }
+  ASSERT(!follower->read(true).has_value());
+  ASSERT(follower->recover_tail().has_value());
+  const auto tail = follower->read(true);
+  ASSERT(tail.has_value());
+  ASSERT(tail->size() == 2);
+  ASSERT((*tail)[0] == static_cast<float>(samples[1]) / 32768.0F);
+  ASSERT((*tail)[1] == static_cast<float>(samples[2]) / 32768.0F);
+  const auto eof = follower->read(true);
+  ASSERT(eof.has_value());
+  ASSERT(eof->empty());
+  ASSERT(platform::safe_delete_file(path).has_value());
+}
+
 } // namespace
 
 void run_test_follow()
 {
   _growing_wav_preserves_partial_samples();
+  _finalized_wav_drains_last_samples_without_reading_metadata();
+  _truncated_finalized_wav_is_not_reported_as_complete();
+  _recovery_drains_complete_remaining_samples_without_rereading_prefix();
   std::cout << "test_follow passed\n";
 }
