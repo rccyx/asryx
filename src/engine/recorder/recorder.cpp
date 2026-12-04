@@ -24,6 +24,9 @@ bool _wait_until_exited(pid_t pid)
     }
 
     if (result == -1) {
+      if (errno == EINTR) {
+        continue;
+      }
       if (errno != ECHILD) {
         return false;
       }
