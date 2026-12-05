@@ -1,6 +1,7 @@
 #ifndef ASRYX_ENGINE_TRANSCRIPTION_VAD_SPEECH_HPP
 #define ASRYX_ENGINE_TRANSCRIPTION_VAD_SPEECH_HPP
 
+#include <cstddef>
 #include <string>
 
 namespace engine::transcription::vad {
