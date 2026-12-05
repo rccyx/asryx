@@ -22,12 +22,16 @@ The worker examines recent speech activity after the window reaches 20 seconds,
 then rechecks every two seconds. A window seals after at least 750 ms of
 trailing silence, or at a hard limit of 30 seconds. Continuous speech retains five seconds of PCM for the next window;
 verified silence permits a shorter overlap. Silence-only windows do not run
-Whisper.
+Whisper. Exact digital silence also bypasses Silero; nonzero samples are still
+inspected, without introducing a quiet-audio threshold.
 
-The decoder uses the regular Whisper quality settings, original PCM timestamps
-and the existing suspicious-output retry heuristic. VAD is external to the
-decoder so that removing silence does not distort timestamps used by the
-overlap merger.
+If recording stops before any window seals, use the original single-buffer
+Whisper path with default Silero VAD settings and no overlap processing.
+Silence does not invoke Whisper. For rolling windows, the decoder uses the
+regular Whisper quality settings, original PCM timestamps and the existing
+suspicious-output retry heuristic. VAD is external to these decodes so that
+removing silence does not distort the overlap timeline. The permissive retry
+requires at least one second of VAD-detected speech, as in the original path.
 
 The processor commits words outside the shared audio, then reconciles the
 remaining words with the next decode. It matches normalized words by both
@@ -55,6 +59,12 @@ drains available audio even if the recorder has already exited. If a crashed
 recorder left stale WAV lengths, the worker recovers complete PCM samples
 from its current offset, without reopening inference over the decoded prefix.
 An interrupted recording cannot recover samples the recorder never wrote.
+Before reporting normal completion, the worker checks its absolute PCM cursor
+against the finalized WAV reader. Speech-positive windows with no recovered
+words (including short utterances) and suspicious results surviving the
+existing retry retain the original audio. A clean silence-only recording
+reports `no output` and removes the active session without touching the
+clipboard. Empty output with a recovery warning retains the recording.
 
 ## Latency
 
@@ -69,6 +79,10 @@ window. A CPU or GPU must process windows at least as quickly as new audio
 arrives to keep the queue small. A slower model can accumulate backlog; a
 30-second inference window is not a guarantee of 30-second wall-clock latency.
 No second full-recording decode is started when rolling transcription fails.
+The Whisper audio context remains at its model default even for short tails
+and boundary replays. Shortening the encoder context is experimental and can
+change recognized words; it is not enabled. The worker reuses its PCM read
+buffer and precomputes normalized overlap words before alignment.
 
 ## Diagnostics
 
@@ -81,8 +95,14 @@ tail -f "$session/stream.err"
 cat "$session/transcript.txt"
 ```
 
-Successful delivery and explicit cancellation delete the active directory.
-On failure or interruption, the session is retained as a directory named
+The rolling log reports the wall time of each primary and retry inference,
+average Whisper encode/decode/prompt/batch/sample times per run, and cumulative
+VAD time since the previous decode. These component averages are not totals;
+use wall time for end-to-end latency.
+
+Successful delivery (clipboard and configured pipe target) and explicit
+cancellation, as well as clean no-output sessions, delete the active directory.
+On failure, recovery warning or interruption, the session is retained as a directory named
 `YYYY-MM-DD_HH-MM-SS` (with a suffix if necessary) under
 `~/.local/state/asryx/sessions/`, including the original `recording.wav`,
 any committed `transcript.txt`, and diagnostics. The next recording archives
