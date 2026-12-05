@@ -121,7 +121,7 @@ void _append(std::vector<Word>& out, std::span<const Word> words)
 }
 
 void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Word> next,
-          std::uint64_t middle, std::span<const Word> replay)
+          std::uint64_t middle, std::uint64_t previous_end, std::span<const Word> replay)
 {
   while (!old.empty() && !next.empty()) {
     // Preserve unmatched words whose acoustic intervals are distinct.
@@ -163,7 +163,16 @@ void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Wor
     result.unresolved = result.unresolved || left_support == right_support;
     const bool use_left = left_support == right_support ? begin + (end - begin) / 2 < middle
                                                         : left_support > right_support;
-    _append(result.words, use_left ? left : right);
+    // The older decode cannot refute words whose extent reaches audio it
+    // never saw. Coarse segment timestamps can otherwise make the entire
+    // newer tail look like a single conflicting overlap.
+    const bool crosses_end = std::ranges::any_of(
+        right, [previous_end](const Word& word) { return word.end > previous_end; });
+    if (crosses_end && left_support >= right_support) {
+      result.unverified_extent = true;
+      result.unresolved = true;
+    }
+    _append(result.words, use_left && !crosses_end ? left : right);
     old = old.subspan(i);
     next = next.subspan(j);
   }
@@ -174,7 +183,8 @@ void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Wor
 } // namespace
 
 Reconciliation reconcile(std::span<const Word> previous, std::span<const Word> current,
-                         std::uint64_t middle, std::span<const Word> replay)
+                         std::uint64_t middle, std::uint64_t previous_end,
+                         std::span<const Word> replay)
 {
   Reconciliation result;
   result.words.reserve(previous.size() + current.size());
@@ -182,15 +192,47 @@ Reconciliation reconcile(std::span<const Word> previous, std::span<const Word> c
   std::size_t i = 0;
   std::size_t j = 0;
   for (const auto& [left, right] : matches) {
-    _gap(result, previous.subspan(i, left - i), current.subspan(j, right - j), middle, replay);
+    _gap(result, previous.subspan(i, left - i), current.subspan(j, right - j), middle, previous_end,
+         replay);
     const auto& a = previous[left];
     const auto& b = current[right];
     result.words.push_back(!b.timed || (a.timed && _midpoint(a) < middle) ? a : b);
     i = left + 1;
     j = right + 1;
   }
-  _gap(result, previous.subspan(i), current.subspan(j), middle, replay);
+  _gap(result, previous.subspan(i), current.subspan(j), middle, previous_end, replay);
   return result;
+}
+
+bool has_new_words(std::span<const Word> previous, std::span<const Word> current,
+                   std::uint64_t previous_end)
+{
+  bool uncertain = false;
+  for (const auto& word : current) {
+    if (word.end <= previous_end) {
+      continue;
+    }
+    if (word.timed) {
+      return true;
+    }
+    uncertain = true;
+  }
+  if (!uncertain) {
+    return false;
+  }
+  // Coarse timestamps alone cannot prove new words were recovered. If every
+  // extending word matches the prior hypothesis, check the unseen audio.
+  const auto matches = _align(previous, current);
+  std::size_t cursor = 0;
+  for (std::size_t j = 0; j < current.size(); ++j) {
+    if (cursor < matches.size() && matches[cursor].second == j) {
+      ++cursor;
+    }
+    else if (current[j].end > previous_end) {
+      return true;
+    }
+  }
+  return false;
 }
 
 } // namespace engine::transcription::rolling
