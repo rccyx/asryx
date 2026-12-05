@@ -22,6 +22,8 @@ struct Word
   std::uint64_t begin;
   std::uint64_t end;
   std::string text;
+  std::vector<std::int32_t> tokens{};
+  bool timed = true;
 };
 
 struct Speech
@@ -31,31 +33,44 @@ struct Speech
 };
 
 using Inspect = std::function<yx::Result<Speech>(std::span<const float>)>;
-using Decode =
-    std::function<yx::Result<std::vector<Word>>(std::span<const float>, std::string_view, Speech)>;
+using Decode = std::function<yx::Result<std::vector<Word>>(std::span<const float>,
+                                                           std::span<const std::int32_t>, Speech)>;
 
 class Processor final
 {
 private:
   Decode _decode;
   Inspect _inspect;
-  std::string _base_prompt;
+  std::vector<std::int32_t> _base_prompt;
+  std::vector<std::int32_t> _history;
+  std::vector<float> _left_context;
   std::vector<float> _audio;
   std::vector<Word> _pending;
   std::string _committed;
   std::uint64_t _base = 0;
+  std::uint64_t _previous_end = 0;
+  std::size_t _retained = 0;
   std::uint64_t _next_check = TARGET;
   bool _sealed = false;
+  bool _ambiguous = false;
 
 public:
-  explicit Processor(Decode decode, Inspect inspect, std::string base_prompt = {});
+  explicit Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt = {});
   yx::Result<void> append(std::span<const float> samples);
   yx::Result<std::string> finish();
+  std::string take_committed();
+  [[nodiscard]] bool ambiguous() const
+  {
+    return _ambiguous;
+  }
 
 private:
-  [[nodiscard]] std::string _build_prompt() const;
+  [[nodiscard]] std::vector<std::int32_t> _build_prompt() const;
+  void _commit(const Word& word);
+  yx::Result<std::vector<Word>> _decode_words(std::span<const float> audio, std::uint64_t base,
+                                              Speech speech, bool replay = false);
   yx::Result<void> _seal(Speech speech, bool final);
-  void _merge(std::vector<Word> words, bool final);
+  yx::Result<void> _merge(std::vector<Word> words, std::uint64_t next_base, bool final);
 };
 
 } // namespace engine::transcription::rolling

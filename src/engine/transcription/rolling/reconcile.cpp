@@ -1,0 +1,179 @@
+#include "engine/transcription/rolling/reconcile.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <utility>
+
+namespace engine::transcription::rolling {
+
+namespace {
+
+constexpr std::uint64_t TOLERANCE = RATE * 3 / 4;
+
+std::uint64_t _midpoint(const Word& word)
+{
+  return word.begin + (word.end - word.begin) / 2;
+}
+
+std::uint64_t _distance(std::uint64_t left, std::uint64_t right)
+{
+  return left > right ? left - right : right - left;
+}
+
+std::string _normalize(std::string_view text)
+{
+  const auto letter = [](char ch) {
+    const auto byte = static_cast<unsigned char>(ch);
+    return std::isalnum(byte) != 0 || byte >= 0x80U;
+  };
+  while (!text.empty() && !letter(text.front())) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && !letter(text.back())) {
+    text.remove_suffix(1);
+  }
+  std::string result;
+  for (char ch : text) {
+    result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+  }
+  return result;
+}
+
+bool _matches(const Word& old, const Word& next)
+{
+  if (old.begin > next.end + TOLERANCE || next.begin > old.end + TOLERANCE) {
+    return false;
+  }
+  if (old.timed && next.timed && _distance(_midpoint(old), _midpoint(next)) > TOLERANCE) {
+    return false;
+  }
+  const auto normalized = _normalize(old.text);
+  return old.text == next.text || (!normalized.empty() && normalized == _normalize(next.text));
+}
+
+using Match = std::pair<std::size_t, std::size_t>;
+
+// Match acoustic occurrences in order. A gap can represent an insertion,
+// omission, or substitution; a matching anchor does not authorize deleting it.
+std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
+{
+  const auto stride = next.size() + 1;
+  std::vector<std::int64_t> scores((old.size() + 1) * stride);
+  const auto score = [&](std::size_t i, std::size_t j) -> std::int64_t& {
+    return scores[i * stride + j];
+  };
+  for (std::size_t i = old.size(); i-- > 0;) {
+    for (std::size_t j = next.size(); j-- > 0;) {
+      score(i, j) = std::max(score(i + 1, j), score(i, j + 1));
+      if (_matches(old[i], next[j])) {
+        const auto distance =
+            old[i].timed && next[j].timed
+                ? std::min(TOLERANCE, _distance(_midpoint(old[i]), _midpoint(next[j])))
+                : 0;
+        const auto weight = static_cast<std::int64_t>(1'000'000 - distance);
+        score(i, j) = std::max(score(i, j), weight + score(i + 1, j + 1));
+      }
+    }
+  }
+  std::vector<Match> matches;
+  for (std::size_t i = 0, j = 0; i < old.size() && j < next.size();) {
+    if (_matches(old[i], next[j])) {
+      const auto distance =
+          old[i].timed && next[j].timed
+              ? std::min(TOLERANCE, _distance(_midpoint(old[i]), _midpoint(next[j])))
+              : 0;
+      const auto weight = static_cast<std::int64_t>(1'000'000 - distance);
+      if (score(i, j) == weight + score(i + 1, j + 1)) {
+        matches.emplace_back(i++, j++);
+        continue;
+      }
+    }
+    if (score(i + 1, j) >= score(i, j + 1)) {
+      ++i;
+    }
+    else {
+      ++j;
+    }
+  }
+  return matches;
+}
+
+void _append(std::vector<Word>& out, std::span<const Word> words)
+{
+  out.insert(out.end(), words.begin(), words.end());
+}
+
+void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Word> next,
+          std::uint64_t middle, std::span<const Word> replay)
+{
+  while (!old.empty() && !next.empty()) {
+    // Preserve unmatched words whose acoustic intervals are distinct.
+    if (old.front().end <= next.front().begin) {
+      result.words.push_back(old.front());
+      old = old.subspan(1);
+      continue;
+    }
+    if (next.front().end <= old.front().begin) {
+      result.words.push_back(next.front());
+      next = next.subspan(1);
+      continue;
+    }
+
+    // Competing hypotheses for the same interval, possibly different word
+    // counts. Keep one complete hypothesis rather than splicing its words.
+    result.ambiguous = true;
+    const auto begin = std::min(old.front().begin, next.front().begin);
+    auto end = std::max(old.front().end, next.front().end);
+    std::size_t i = 1;
+    std::size_t j = 1;
+    while ((i < old.size() && old[i].begin < end) || (j < next.size() && next[j].begin < end)) {
+      if (i < old.size() && old[i].begin < end) {
+        end = std::max(end, old[i++].end);
+      }
+      if (j < next.size() && next[j].begin < end) {
+        end = std::max(end, next[j++].end);
+      }
+    }
+
+    const auto left = old.first(i);
+    const auto right = next.first(j);
+    const auto left_matches = _align(left, replay).size();
+    const auto right_matches = _align(right, replay).size();
+    // Compare the fraction supported by a boundary re-decode. Without
+    // agreement prefer the hypothesis with greater acoustic margin.
+    const auto left_support = left_matches * right.size();
+    const auto right_support = right_matches * left.size();
+    result.unresolved = result.unresolved || left_support == right_support;
+    const bool use_left = left_support == right_support ? begin + (end - begin) / 2 < middle
+                                                        : left_support > right_support;
+    _append(result.words, use_left ? left : right);
+    old = old.subspan(i);
+    next = next.subspan(j);
+  }
+  _append(result.words, old);
+  _append(result.words, next);
+}
+
+} // namespace
+
+Reconciliation reconcile(std::span<const Word> previous, std::span<const Word> current,
+                         std::uint64_t middle, std::span<const Word> replay)
+{
+  Reconciliation result;
+  result.words.reserve(previous.size() + current.size());
+  const auto matches = _align(previous, current);
+  std::size_t i = 0;
+  std::size_t j = 0;
+  for (const auto& [left, right] : matches) {
+    _gap(result, previous.subspan(i, left - i), current.subspan(j, right - j), middle, replay);
+    const auto& a = previous[left];
+    const auto& b = current[right];
+    result.words.push_back(!b.timed || (a.timed && _midpoint(a) < middle) ? a : b);
+    i = left + 1;
+    j = right + 1;
+  }
+  _gap(result, previous.subspan(i), current.subspan(j), middle, replay);
+  return result;
+}
+
+} // namespace engine::transcription::rolling

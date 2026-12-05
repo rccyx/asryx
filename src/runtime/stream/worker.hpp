@@ -8,7 +8,6 @@
 namespace runtime::stream::worker {
 struct Transcript
 {
-  std::string text;
   std::string warning;
 };
 

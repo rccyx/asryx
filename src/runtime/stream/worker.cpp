@@ -11,11 +11,14 @@
 #include "runtime/stream/stream.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <fcntl.h>
 #include <iostream>
 #include <iterator>
 #include <optional>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 
 namespace runtime::stream::worker {
@@ -57,14 +60,6 @@ yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInpu
                                                     asr::rolling::Speech speech)
 {
   // Keep Whisper timestamps on the original PCM timeline, including silence.
-  const auto prompt_tokens = asr::whisper::prompt_token_count(*input.ctx, input.prompt_override);
-  if (!prompt_tokens) {
-    return std::unexpected(prompt_tokens.error());
-  }
-  if (*prompt_tokens > 224) {
-    input.prompt_override = input.request->prompt;
-  }
-
   if (!asr::whisper::transcribe(input)) {
     return yx::fail(yx::ErrorCode::transcription, "rolling Whisper decode failed");
   }
@@ -73,6 +68,7 @@ yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInpu
   if (asr::vad::looks_suspicious(text, speech.seconds)) {
     input.permissive_no_speech = true;
     // Retry without carrying forward possibly hallucinated conversation context.
+    input.prompt_tokens = {};
     input.prompt_override = input.request->prompt;
     if (asr::whisper::transcribe(input) &&
         asr::vad::retry_is_better(text, asr::whisper::read_output(*input.ctx), speech.seconds))
@@ -87,7 +83,9 @@ yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInpu
                  [](asr::whisper::Word& word) {
                    return asr::rolling::Word{.begin = static_cast<std::uint64_t>(word.t0_cs) * 160,
                                              .end = static_cast<std::uint64_t>(word.t1_cs) * 160,
-                                             .text = std::move(word.text)};
+                                             .text = std::move(word.text),
+                                             .tokens = std::move(word.tokens),
+                                             .timed = word.timed};
                  });
   return yx::ok(std::move(decoded));
 }
@@ -144,21 +142,76 @@ yx::Result<engine::audio::WavFollower> _open_wav(const Path& dir, CaptureObserva
   return yx::fail(yx::ErrorCode::cancelled, "rolling transcription cancelled");
 }
 
+class TranscriptFile final
+{
+private:
+  int _fd;
+
+public:
+  explicit TranscriptFile(const Path& path)
+      : _fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600))
+  {
+  }
+  TranscriptFile(const TranscriptFile&) = delete;
+  TranscriptFile& operator=(const TranscriptFile&) = delete;
+  ~TranscriptFile()
+  {
+    if (_fd >= 0) {
+      ::close(_fd);
+    }
+  }
+  [[nodiscard]] bool valid() const
+  {
+    return _fd >= 0;
+  }
+
+  yx::Result<void> append(std::string_view text) const
+  {
+    while (!text.empty()) {
+      const auto bytes = ::write(_fd, text.data(), text.size());
+      if (bytes < 0 && errno == EINTR) {
+        continue;
+      }
+      if (bytes <= 0) {
+        return yx::fail(yx::ErrorCode::filesystem, "cannot save rolling transcript");
+      }
+      text.remove_prefix(static_cast<std::size_t>(bytes));
+    }
+    int status = 0;
+    do {
+      status = ::fdatasync(_fd);
+    } while (status < 0 && errno == EINTR);
+    if (status != 0) {
+      return yx::fail(yx::ErrorCode::filesystem, "cannot sync rolling transcript");
+    }
+    return yx::ok();
+  }
+};
+
 struct FollowInput
 {
   engine::audio::WavFollower wav;
   asr::rolling::Processor processor;
 };
 
-yx::Result<Transcript> _finish(asr::rolling::Processor& processor, std::string warning)
+yx::Result<Transcript> _finish(FollowInput& input, TranscriptFile& file, std::string warning)
 {
-  return processor.finish().transform([&warning](std::string text) {
-    return Transcript{.text = std::move(text), .warning = std::move(warning)};
-  });
+  YX_TRY(text, input.processor.finish());
+  YX_TRY(input.wav.sync());
+  YX_TRY(file.append(text));
+  if (input.processor.ambiguous()) {
+    warning += (warning.empty() ? "" : "; ");
+    warning += "unresolved overlap disagreement; review retained audio";
+  }
+  return yx::ok(Transcript{.warning = std::move(warning)});
 }
 
 yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObservation& capture)
 {
+  TranscriptFile file(dir / "transcript.txt");
+  if (!file.valid()) {
+    return yx::fail(yx::ErrorCode::filesystem, "cannot create rolling transcript");
+  }
   auto& [wav, processor] = input;
   std::string warning;
   while (!session::cancel_requested(dir)) {
@@ -186,7 +239,7 @@ yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObserv
       if (warning.empty()) {
         warning = audio.error().message;
       }
-      return _finish(processor, warning + "; transcript covers audio already read");
+      return _finish(input, file, warning + "; transcript covers audio already read");
     }
     if (!audio) {
       return std::unexpected(audio.error());
@@ -196,10 +249,15 @@ yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObserv
       if (!appended) {
         return std::unexpected(appended.error());
       }
+      const auto text = processor.take_committed();
+      if (!text.empty()) {
+        YX_TRY(wav.sync());
+        YX_TRY(file.append(text));
+      }
       continue;
     }
     if (finished) {
-      return _finish(processor, std::move(warning));
+      return _finish(input, file, std::move(warning));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
@@ -222,16 +280,19 @@ yx::Result<Transcript> compute(const Path& dir)
   if (!vad) {
     return std::unexpected(vad.error());
   }
+  YX_TRY(initial_prompt, asr::whisper::tokenize_prompt(*context, request->prompt));
   asr::rolling::Processor processor(
-      [&](std::span<const float> audio, std::string_view prompt, asr::rolling::Speech speech) {
+      [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
+          asr::rolling::Speech speech) {
         const auto start = std::chrono::steady_clock::now();
         auto decoded = _decode({.ctx = &*context,
                                 .request = &*request,
                                 .samples = audio,
                                 .use_vad = false,
                                 .permissive_no_speech = false,
-                                .prompt_override = std::string(prompt),
-                                .token_timestamps = true},
+                                .prompt_override = {},
+                                .token_timestamps = true,
+                                .prompt_tokens = prompt},
                                speech);
         if (decoded) {
           const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -248,7 +309,7 @@ yx::Result<Transcript> compute(const Path& dir)
               return asr::rolling::Speech{.end = activity.end, .seconds = activity.seconds};
             });
       },
-      request->prompt);
+      std::move(initial_prompt));
   CaptureObservation capture;
   auto wav = _open_wav(dir, capture);
   if (!wav) {

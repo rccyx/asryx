@@ -1,8 +1,10 @@
 #include "engine/transcription/rolling/rolling.hpp"
 
+#include "engine/transcription/rolling/reconcile.hpp"
+
 #include <algorithm>
-#include <cctype>
 #include <cstddef>
+#include <iterator>
 #include <utility>
 
 namespace engine::transcription::rolling {
@@ -12,87 +14,13 @@ namespace {
 constexpr std::uint64_t CHECK_STEP = 2 * RATE;
 constexpr std::uint64_t PROBE = 3 * RATE;
 constexpr std::uint64_t SILENCE = RATE * 3 / 4;
-constexpr std::uint64_t TIMESTAMP_TOLERANCE = RATE * 3 / 4;
-constexpr std::size_t MAX_CONTEXT_CHARS = 220;
-
-std::uint64_t _midpoint(const Word& word)
-{
-  return word.begin + ((word.end - word.begin) / 2);
-}
-
-std::uint64_t _distance(std::uint64_t a, std::uint64_t b)
-{
-  return a > b ? a - b : b - a;
-}
-
-std::string _normalize(std::string_view text)
-{
-  std::string result;
-  for (char ch : text) {
-    const auto byte = static_cast<unsigned char>(ch);
-    if (std::isalnum(byte) != 0 || byte >= 0x80U) {
-      result.push_back(static_cast<char>(std::tolower(byte)));
-    }
-  }
-  return result;
-}
-
-bool _matches(const Word& old, const Word& next)
-{
-  const auto normalized = _normalize(old.text);
-  return !normalized.empty() && normalized == _normalize(next.text) &&
-         _distance(_midpoint(old), _midpoint(next)) <= TIMESTAMP_TOLERANCE;
-}
-
-struct Seam
-{
-  std::size_t previous;
-  std::size_t current;
-};
-
-// Prefer a matching run near the middle of the shared audio. Time proximity
-// distinguishes a repeated spoken word from a duplicate decode of that word.
-Seam _seam(const std::vector<Word>& previous, const std::vector<Word>& current,
-           std::uint64_t middle, std::uint64_t overlap_end)
-{
-  if (current.empty() || current.front().begin >= overlap_end) {
-    return {.previous = previous.size(), .current = 0};
-  }
-
-  Seam seam{
-      .previous = static_cast<std::size_t>(std::ranges::count_if(
-          previous, [middle](const Word& word) { return _midpoint(word) < middle; })),
-      .current = static_cast<std::size_t>(std::ranges::count_if(
-          current, [middle](const Word& word) { return _midpoint(word) < middle; })),
-  };
-  std::size_t best_run = 0;
-  std::uint64_t best_distance = 2 * OVERLAP;
-
-  for (std::size_t i = 0; i < previous.size(); ++i) {
-    for (std::size_t j = 0; j < current.size() && current[j].begin < overlap_end; ++j) {
-      std::size_t run = 0;
-      while (i + run < previous.size() && j + run < current.size() &&
-             current[j + run].begin < overlap_end && _matches(previous[i + run], current[j + run]))
-      {
-        ++run;
-      }
-      for (std::size_t k = 0; k < run; ++k) {
-        const auto distance = _distance(_midpoint(previous[i + k]), middle) +
-                              _distance(_midpoint(previous[i + k]), _midpoint(current[j + k]));
-        if (run > best_run || (run == best_run && distance < best_distance)) {
-          seam = {.previous = i + k + 1, .current = j + k + 1};
-          best_run = run;
-          best_distance = distance;
-        }
-      }
-    }
-  }
-  return seam;
-}
+constexpr std::uint64_t GUARD = RATE * 3 / 4;
+constexpr std::uint64_t REPLAY_MARGIN = 2 * RATE;
+constexpr std::size_t MAX_CONTEXT_TOKENS = 224;
 
 } // namespace
 
-Processor::Processor(Decode decode, Inspect inspect, std::string base_prompt)
+Processor::Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt)
     : _decode(std::move(decode))
     , _inspect(std::move(inspect))
     , _base_prompt(std::move(base_prompt))
@@ -100,87 +28,122 @@ Processor::Processor(Decode decode, Inspect inspect, std::string base_prompt)
   _audio.reserve(LIMIT);
 }
 
-std::string Processor::_build_prompt() const
+std::vector<std::int32_t> Processor::_build_prompt() const
 {
-  std::string_view tail(_committed);
-  if (tail.size() > MAX_CONTEXT_CHARS) {
-    tail.remove_prefix(tail.size() - MAX_CONTEXT_CHARS);
-    while (!tail.empty() && (static_cast<unsigned char>(tail.front()) & 0xc0U) == 0x80U) {
-      tail.remove_prefix(1);
-    }
-    const auto space = tail.find(' ');
-    if (space != std::string_view::npos) {
-      tail.remove_prefix(space + 1);
-    }
-  }
-  std::string prompt = _base_prompt;
-  if (!prompt.empty() && !tail.empty() && prompt.back() != ' ' && tail.front() != ' ') {
-    prompt.push_back(' ');
-  }
-  prompt.append(tail);
+  auto prompt = _base_prompt;
+  const auto budget = MAX_CONTEXT_TOKENS - std::min(MAX_CONTEXT_TOKENS, prompt.size());
+  const auto tail = std::span(_history).last(std::min(budget, _history.size()));
+  prompt.insert(prompt.end(), tail.begin(), tail.end());
   return prompt;
 }
 
-void Processor::_merge(std::vector<Word> words, bool final)
+void Processor::_commit(const Word& word)
 {
-  const auto window_end = _base + _audio.size();
-  const auto next_base = final ? window_end : window_end - OVERLAP;
-  std::size_t skip = 0;
-
-  if (_sealed && !_pending.empty()) {
-    const auto seam = _seam(_pending, words, _base + (OVERLAP / 2), _base + OVERLAP);
-    for (std::size_t i = 0; i < seam.previous; ++i) {
-      _committed += _pending[i].text;
-    }
-    skip = seam.current;
+  _committed += word.text;
+  _history.insert(_history.end(), word.tokens.begin(), word.tokens.end());
+  if (_history.size() > MAX_CONTEXT_TOKENS) {
+    _history.erase(_history.begin(),
+                   _history.end() - static_cast<std::ptrdiff_t>(MAX_CONTEXT_TOKENS));
   }
-  else if (_sealed) {
-    // The previous window was silent in the overlap. Keep newly recognized speech.
-    skip = 0;
+}
+
+std::string Processor::take_committed()
+{
+  return std::exchange(_committed, {});
+}
+
+yx::Result<std::vector<Word>> Processor::_decode_words(std::span<const float> audio,
+                                                       std::uint64_t base, Speech speech,
+                                                       bool replay)
+{
+  const auto prompt = replay ? _base_prompt : _build_prompt();
+  auto decoded = _decode(audio, prompt, speech);
+  if (!decoded) {
+    return std::unexpected(decoded.error());
+  }
+  for (auto& word : *decoded) {
+    const auto limit = static_cast<std::uint64_t>(audio.size());
+    word.end = std::min(word.end, limit);
+    word.begin = std::min(word.begin, word.end);
+    word.begin += base;
+    word.end += base;
+  }
+  std::erase_if(*decoded, [](const Word& word) { return word.text.empty(); });
+  return decoded;
+}
+
+yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_base, bool final)
+{
+  if (_sealed && !_pending.empty()) {
+    // Only the previous shared region and its timestamp guard participate.
+    const auto split = std::find_if(words.begin(), words.end(), [&](const Word& word) {
+      return word.begin >= _previous_end + GUARD;
+    });
+    const auto count = static_cast<std::size_t>(split - words.begin());
+    const auto prefix = std::span<const Word>(words).first(count);
+    const auto middle = _base + (_previous_end - _base) / 2;
+    auto merged = reconcile(_pending, prefix, middle);
+    if (merged.ambiguous) {
+      // One localized re-decode of the disputed seam, with real audio on
+      // both sides. Do not reprocess a completed window or the whole session.
+      std::vector<float> boundary = _left_context;
+      const auto right =
+          std::min<std::uint64_t>(_audio.size(), _previous_end - _base + REPLAY_MARGIN);
+      boundary.insert(boundary.end(), _audio.begin(),
+                      _audio.begin() + static_cast<std::ptrdiff_t>(right));
+      YX_TRY(speech, _inspect(boundary));
+      YX_TRY(replay, _decode_words(boundary, _base - _left_context.size(), speech, true));
+      merged = reconcile(_pending, prefix, middle, replay);
+      _ambiguous = _ambiguous || merged.unresolved;
+    }
+    merged.words.insert(merged.words.end(), std::make_move_iterator(split),
+                        std::make_move_iterator(words.end()));
+    words = std::move(merged.words);
   }
 
   _pending.clear();
-  for (std::size_t i = skip; i < words.size(); ++i) {
-    auto& word = words[i];
-    if (final || word.end <= next_base) {
-      _committed += word.text;
-    }
-    else {
+  const auto cutoff = next_base > GUARD ? next_base - GUARD : 0;
+  // Once an uncertain word is encountered, retain the whole ordered tail.
+  bool pending = false;
+  for (auto& word : words) {
+    pending = pending || (!final && word.end > cutoff);
+    if (pending) {
       _pending.push_back(std::move(word));
     }
+    else {
+      _commit(word);
+    }
   }
+  return yx::ok();
 }
 
 yx::Result<void> Processor::_seal(Speech speech, bool final)
 {
+  const auto window_end = _base + _audio.size();
+  const auto silence = _audio.size() - std::min<std::uint64_t>(speech.end, _audio.size());
+  // On a verified pause, share only its tail. Active speech retains the
+  // complete five seconds, including an unfinished word at the hard cut.
+  const auto overlap = silence >= SILENCE ? std::min(OVERLAP, silence / 2) : OVERLAP;
+  const auto next_base = final ? window_end : window_end - overlap;
   std::vector<Word> words;
   if (speech.end != 0) {
-    auto decoded = _decode(_audio, _build_prompt(), speech);
-    if (!decoded) {
-      return std::unexpected(decoded.error());
-    }
-    const auto limit = static_cast<std::uint64_t>(_audio.size());
-    std::uint64_t prior_end = 0;
-    for (auto& word : *decoded) {
-      word.end = std::clamp(word.end, prior_end, limit);
-      word.begin = std::clamp(word.begin, prior_end, word.end);
-      prior_end = word.end;
-      word.begin += _base;
-      word.end += _base;
-    }
-    std::erase_if(*decoded, [](const Word& word) { return word.text.empty(); });
-    words = std::move(*decoded);
+    YX_TRY(decoded, _decode_words(_audio, _base, speech));
+    words = std::move(decoded);
   }
-
-  _merge(std::move(words), final);
+  YX_TRY(_merge(std::move(words), next_base, final));
   if (final) {
     _audio.clear();
     return yx::ok();
   }
 
-  const auto advance = _audio.size() - OVERLAP;
+  const auto advance = next_base - _base;
+  const auto margin = std::min(advance, REPLAY_MARGIN);
+  _left_context.assign(_audio.begin() + static_cast<std::ptrdiff_t>(advance - margin),
+                       _audio.begin() + static_cast<std::ptrdiff_t>(advance));
   _audio.erase(_audio.begin(), _audio.begin() + static_cast<std::ptrdiff_t>(advance));
-  _base += advance;
+  _base = next_base;
+  _previous_end = window_end;
+  _retained = _audio.size();
   _sealed = true;
   _next_check = TARGET;
   return yx::ok();
@@ -232,9 +195,9 @@ yx::Result<void> Processor::append(std::span<const float> samples)
 yx::Result<std::string> Processor::finish()
 {
   // The retained overlap alone is already decoded. Do not infer it again.
-  if (_sealed && _audio.size() == OVERLAP) {
+  if (_sealed && _audio.size() == _retained) {
     for (const auto& word : _pending) {
-      _committed += word.text;
+      _commit(word);
     }
   }
   else if (!_audio.empty()) {
