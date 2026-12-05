@@ -32,6 +32,8 @@ void _growing_wav_preserves_partial_samples()
   const auto first = follower->read();
   ASSERT(first.has_value());
   ASSERT(first->size() == 1);
+  ASSERT(follower->samples_read() == 1);
+  ASSERT(!follower->complete());
   ASSERT((*first)[0] == static_cast<float>(samples[0]) / 32768.0F);
   {
     std::ofstream out(path, std::ios::binary | std::ios::app);
@@ -60,6 +62,8 @@ void _finalized_wav_drains_last_samples_without_reading_metadata()
   const auto first = follower->read();
   ASSERT(first.has_value());
   ASSERT(first->size() == 1);
+  ASSERT(follower->samples_read() == 1);
+  ASSERT(!follower->complete());
 
   // A trailing LIST chunk is not PCM.
   const std::vector<std::uint8_t> metadata{'L', 'I', 'S', 'T', 4, 0, 0, 0, 'I', 'N', 'F', 'O'};
@@ -77,6 +81,8 @@ void _finalized_wav_drains_last_samples_without_reading_metadata()
   const auto eof = follower->read(true);
   ASSERT(eof.has_value());
   ASSERT(eof->empty());
+  ASSERT(follower->samples_read() == samples.size());
+  ASSERT(follower->complete());
   ASSERT(platform::safe_delete_file(path).has_value());
 }
 
@@ -94,6 +100,8 @@ void _truncated_finalized_wav_is_not_reported_as_complete()
   const auto final = follower->read(true);
   ASSERT(!final.has_value());
   ASSERT(final.error().code == yx::ErrorCode::audio_format);
+  ASSERT(!follower->complete());
+  ASSERT(follower->samples_read() == 0);
   ASSERT(platform::safe_delete_file(path).has_value());
 }
 
@@ -113,6 +121,8 @@ void _recovery_drains_complete_remaining_samples_without_rereading_prefix()
   const auto first = follower->read();
   ASSERT(first.has_value());
   ASSERT(first->size() == 1);
+  ASSERT(follower->samples_read() == 1);
+  ASSERT(!follower->complete());
   ASSERT((*first)[0] == static_cast<float>(samples[0]) / 32768.0F);
 
   {
@@ -131,6 +141,8 @@ void _recovery_drains_complete_remaining_samples_without_rereading_prefix()
   const auto eof = follower->read(true);
   ASSERT(eof.has_value());
   ASSERT(eof->empty());
+  ASSERT(follower->samples_read() == samples.size());
+  ASSERT(follower->complete());
   ASSERT(platform::safe_delete_file(path).has_value());
 }
 

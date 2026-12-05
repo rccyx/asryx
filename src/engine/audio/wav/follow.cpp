@@ -52,12 +52,14 @@ WavFollower::WavFollower(int fd, std::int64_t offset)
     , _data_start(offset)
     , _offset(offset)
 {
+  _bytes.reserve(65536);
 }
 WavFollower::WavFollower(WavFollower&& other) noexcept
     : _fd(std::exchange(other._fd, -1))
     , _data_start(other._data_start)
     , _offset(other._offset)
     , _data_end(other._data_end)
+    , _bytes(std::move(other._bytes))
 {
 }
 WavFollower::~WavFollower()
@@ -124,10 +126,10 @@ yx::Result<std::vector<float>> WavFollower::read(bool finalized)
   if (count == 0) {
     return yx::ok(std::vector<float>{});
   }
-  std::vector<std::uint8_t> bytes(count);
+  _bytes.resize(count);
   ssize_t n = 0;
   do {
-    n = ::pread(_fd, bytes.data(), count, _offset);
+    n = ::pread(_fd, _bytes.data(), count, _offset);
   } while (n < 0 && errno == EINTR);
   if (n < 0) {
     return yx::fail(yx::ErrorCode::audio_read,
@@ -140,9 +142,22 @@ yx::Result<std::vector<float>> WavFollower::read(bool finalized)
     }
     return yx::ok(std::vector<float>{});
   }
-  bytes.resize(static_cast<std::size_t>(n));
+  auto samples = decode_pcm16({.bytes = &_bytes, .offset = 0, .size = static_cast<std::size_t>(n)});
+  if (!samples) {
+    return std::unexpected(samples.error());
+  }
   _offset += n;
-  return decode_pcm16({.bytes = &bytes, .offset = 0, .size = bytes.size()});
+  return samples;
+}
+
+std::uint64_t WavFollower::samples_read() const
+{
+  return static_cast<std::uint64_t>(_offset - _data_start) / 2;
+}
+
+bool WavFollower::complete() const
+{
+  return _data_end && _offset == *_data_end;
 }
 
 yx::Result<void> WavFollower::sync() const

@@ -20,6 +20,7 @@ private:
   std::int64_t _data_start;
   std::int64_t _offset;
   std::optional<std::int64_t> _data_end;
+  std::vector<std::uint8_t> _bytes;
 
 public:
   explicit WavFollower(int fd, std::int64_t offset);
@@ -29,6 +30,8 @@ public:
   WavFollower& operator=(WavFollower&&) = delete;
   ~WavFollower();
   yx::Result<std::vector<float>> read(bool finalized = false);
+  [[nodiscard]] std::uint64_t samples_read() const;
+  [[nodiscard]] bool complete() const;
   yx::Result<void> recover_tail();
   yx::Result<void> sync() const;
 };
