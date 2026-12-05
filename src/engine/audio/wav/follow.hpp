@@ -30,6 +30,7 @@ public:
   ~WavFollower();
   yx::Result<std::vector<float>> read(bool finalized = false);
   yx::Result<void> recover_tail();
+  yx::Result<void> sync() const;
 };
 
 } // namespace engine::audio

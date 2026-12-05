@@ -23,7 +23,7 @@ yx::Result<std::int64_t> _data_offset(const std::vector<std::uint8_t>& head)
   {
     return yx::fail(yx::ErrorCode::audio_format, "growing WAV header is not available or invalid");
   }
-  
+
   bool format_ok = false;
   for (std::size_t pos = 12; pos + 8 <= head.size();) {
     const auto bytes = *read_u32_le(head, pos + 4);
@@ -143,6 +143,18 @@ yx::Result<std::vector<float>> WavFollower::read(bool finalized)
   bytes.resize(static_cast<std::size_t>(n));
   _offset += n;
   return decode_pcm16({.bytes = &bytes, .offset = 0, .size = bytes.size()});
+}
+
+yx::Result<void> WavFollower::sync() const
+{
+  int status = 0;
+  do {
+    status = ::fdatasync(_fd);
+  } while (status < 0 && errno == EINTR);
+  if (status != 0) {
+    return yx::fail(yx::ErrorCode::filesystem, "cannot sync recording");
+  }
+  return yx::ok();
 }
 
 yx::Result<void> WavFollower::recover_tail()
