@@ -1,3 +1,4 @@
+
 <p align="center">
   <a href="./assets/demo.gif">
     <img src="./assets/demo.gif" alt="asryx demo" width="100%">
@@ -127,57 +128,39 @@ Also, a dead process can't leave the application permanently stuck in a bad stat
 Every active transcription session is under:
 
 ```text
-$XDG_RUNTIME_DIR/asryx
+~/.local/state/asryx/sessions/active/
 ```
 
-If `$XDG_RUNTIME_DIR` is unavailable, it defaults to:
-
-```text
-/tmp/asryx-$UID
-```
-
-The runtime uses an atomic directory lock:
-
-```text
-lock/
-lock/pid
-```
-
-Why?
-
-Because creating a directory is an atomic filesystem operation. When several invocations arrive at the same time, only one can create `lock/` and become the active operation (guaranteed by the kernel).
-
-The winner writes its PID to `lock/pid`.
-
-The others inspect that PID. If its owner is still alive, they exit without touching the active session. If the owner is dead, the lock is stale, so it's removed and reclaimed.
+A kernel file lock at `~/.local/state/asryx/sessions/lock` serializes hotkey
+operations and releases automatically when the owner exits. Recorder and
+worker identities include the process start time and boot ID.
 
 ## Runtime files (Session files)
 
-A session may contain:
+| File | Purpose |
+| --- | --- |
+| `recording.wav` | Original captured PCM audio. |
+| `transcript.txt` | Stable rolling transcript, appended as windows finish. |
+| `rec.pid` / `stream.pid` | Recorder and worker identities. |
+| `rec.err` / `stream.err` | Recorder and worker diagnostics. |
+| `state` / `cancel` | Session state and cancellation request. |
+| `error.log` | Failure details. |
 
-| File        | Purpose                                                              |
-| ----------- | -------------------------------------------------------------------- |
-| `lock/`     | Prevents two operations from controlling the session simultaneously. |
-| `lock/pid`  | Identifies the `asryx` process that owns the current operation.      |
-| `rec.pid`   | Identifies the active PipeWire or ALSA recorder.                     |
-| `rec.wav`   | Contains the temporary captured audio.                               |
-| `rec.err`   | Captures errors written by the recorder.                             |
-| `state`     | Records whether the session is recording or transcribing.            |
-| `cancel`    | Requests that active inference abort.                                |
-| `error.log` | Preserves the actual failure when something goes wrong.              |
-
-All of these files are disposable session state, except `error.log`, since it's retained after a failure so the evidence doesn't disappear with the cleanup and you know what happened.
+Successful delivery and cancellation delete the session. Failures retain
+the original WAV and any transcript in a timestamped sibling directory.
+On the next recording, archives older than 10 days are removed.
+See [rolling transcription](docs/rolling.md).
 
 ## Recording and transcription
 
-The first invocation cleans any abandoned payload from an older dead session, reads the configuration, checks that the selected models are installed, and starts a native recorder.
+The first invocation retains any abandoned payload from an older dead session, reads the configuration, checks that the selected models are installed, and starts a native recorder.
 
 PipeWire is preferred. ALSA is the fallback.
 
 The recorder writes a normal 16 kHz mono PCM WAV file to:
 
 ```text
-rec.wav
+recording.wav
 ```
 
 Its PID goes into `rec.pid`, its errors go into `rec.err`, and the session flips to a `recording` state.
@@ -210,9 +193,7 @@ The parser verifies that the file is a structurally valid stream, finds its form
 
 The implementation is strict (doesn't feed partially written, truncated, empty, or incorrectly aligned audio).
 
-On the second press, after the WAV has been validated and decoded, it initializes a Whisper context directly inside the current process.
-
-There is no IPC layer and no client/server boundary, it's all in process.
+The background worker initializes one Whisper context and decodes sealed windows as the recording grows. The second press drains the remaining audio and delivers the accumulated transcript.
 
 One inference backend is selected when the binary is compiled:
 
@@ -224,7 +205,7 @@ Vulkan
 
 The CPU build chooses a bounded thread count based on the machine instead of consuming every logical core it can find. GPU builds use the selected GPU backend with a smaller CPU helper pool.
 
-After a successful transcription and delivery, `rec.wav` is deleted along with the rest of the disposable session.
+After a successful transcription and delivery, `recording.wav` is deleted along with the rest of the disposable session unless an interruption or unresolved seam requires recovery.
 
 ### VAD safety net
 
@@ -290,7 +271,7 @@ Quite a refresher from exceptions to say the least.
 
 Also, there's a bit of perf gains here, since errors are handled at compile-time as value types rather than runtime exceptions, keeping the execution path extremely tight.
 
-Every failure is known. Been running this for a long time at this point, never seen a failure. But in the rare case it happens there's a log file `$XDG_RUNTIME_DIR/asryx/error.log` that shows the failure.
+Every failure is known. Been running this for a long time at this point, never seen a failure. But in the rare case it happens there's a log file `~/.local/state/asryx/sessions/<timestamp>/error.log` that shows the failure.
 
 Every step is accounted for. So you know exactly what happened in case it happens.
 
@@ -324,7 +305,7 @@ yx::Result<TranscriptionContext> _build_context(const std::filesystem::path& run
 Failures are classified into useful notifications, while the real internal error is written to:
 
 ```text
-$XDG_RUNTIME_DIR/asryx/error.log
+~/.local/state/asryx/sessions/<timestamp>/error.log
 ```
 
 If the recorder produced anything in `rec.err`, that output is included too.
@@ -766,7 +747,7 @@ piped and copied to clipboard.
 ```
 
 > [!NOTE]
-> If your custom pipe command fails or exits non-zero, it catches it, writes the error to the runtime `error.log`, and ensures the text isn't lost by keeping it in the clipboard, notifying you with `copied to clipboard (pipe failed)`.
+> If your custom pipe command fails or exits non-zero, it catches it, reports the error, and ensures the text isn't lost by keeping it in the clipboard, notifying you with `copied to clipboard (pipe failed)`.
 
 ## Models
 
@@ -779,9 +760,35 @@ piped and copied to clipboard.
 | large-v3-turbo     | 1.5 GiB | ~2.3 GB | ~8x            |
 | large-v1 / v2 / v3 | 2.9 GiB | ~3.9 GB | 1x             |
 
-Speed is relative to large on CPU.
+Speed is approximate and relative to large on CPU.
 
-`base.en` is the default. It starts quickly and covers the default English offline transcription path.
+`base.en` is the default. It starts quickly and covers the default English path.
+
+### Quantization
+
+Quantization reduces the numerical precision of a model's weights. Instead of representing weights using 16-bit floating-point numbers, we can represent them using roughly 4, 5, or 8 bits, depending on the quantization format.
+
+This reduces disk/memory consumption and potentially inference time, at the cost of some numerical precision and possibly transcription accuracy.
+
+For example, you can install `medium.en`, quantize it, and use the quantized version:
+
+```bash
+asryx --model install medium.en
+asryx --model quantize medium.en q5_0
+asryx --model use medium.en-q5_0
+```
+
+I personally run asryx on a consumer laptop without a dedicated GPU. A quantized `medium.en` is my daily driver.
+
+Test different models on your own machine though, there's no size fits all thing, each rig is different.
+
+A quantized medium model might give you substantially better transcription quality than an unquantized base model while remaining fast enough for rolling transcription.
+
+You don't need to understand neural networks to experiment with quantization. Just install a model, quantize it, use it, and see how well it performs on your hardware.
+
+See [Quantization](/docs/quantization.md) for the supported formats and further details.
+
+### Model storage
 
 `ggml-silero-v6.2.0.bin` is installed alongside the transcription models and used automatically for voice activity detection.
 
@@ -795,10 +802,9 @@ Examples:
 
 ```text
 ~/.local/share/asryx/models/ggml-base.en.bin
+~/.local/share/asryx/models/ggml-medium.en-q5_0.bin
 ~/.local/share/asryx/models/ggml-silero-v6.2.0.bin
 ```
-
-Want smaller/faster local copies of any of these? See [Quantization](/docs/quantization.md).
 
 ## Configuration
 
@@ -952,7 +958,7 @@ This simply removes the owned files and folders:
 ~/.local/bin/asryx
 ~/.local/share/asryx/
 ~/.asryx.conf
-$XDG_RUNTIME_DIR/asryx
+~/.local/state/asryx/
 ```
 
 > [!NOTE]

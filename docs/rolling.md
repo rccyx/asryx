@@ -20,8 +20,8 @@ the entire recording as floating-point samples in the process.
 
 The worker examines recent speech activity after the window reaches 20 seconds,
 then rechecks every two seconds. A window seals after at least 750 ms of
-trailing silence, or at a hard limit of 30 seconds. Each sealed window retains
-five seconds of PCM for the next window. Silence-only windows do not run
+trailing silence, or at a hard limit of 30 seconds. Continuous speech retains five seconds of PCM for the next window;
+verified silence permits a shorter overlap. Silence-only windows do not run
 Whisper.
 
 The decoder uses the regular Whisper quality settings, original PCM timestamps
@@ -31,13 +31,14 @@ overlap merger.
 
 The processor commits words outside the shared audio, then reconciles the
 remaining words with the next decode. It matches normalized words by both
-sequence and absolute sample time, choosing an anchor near the middle of the
-overlap. If no reliable text anchor exists, it uses temporal ownership.
-Actual repeated spoken words remain distinct when their timestamps differ.
+sequence and absolute sample time, retaining unmatched words with distinct
+acoustic intervals. Conflicting shared intervals trigger one bounded local
+re-decode with audio on either side. Unresolved disagreements retain the
+recording for review rather than silently discarding the evidence.
 
 The first window receives the configured prompt. Subsequent windows also
-receive up to 220 bytes of stable transcript context, with UTF-8-safe
-truncation and the existing 224-token prompt ceiling. Pending overlap words are
+receive the original Whisper token IDs from stable text, within the existing
+224-token prompt budget. Pending overlap words are
 not included in the context. A suspicious result is retried without accumulated
 conversation context.
 
@@ -59,7 +60,9 @@ An interrupted recording cannot recover samples the recorder never wrote.
 
 The maximum inference window is 30 seconds of audio, including up to five
 seconds of overlap. The audio buffer is bounded independently of the total
-session duration. The accumulated transcript and the WAV grow with the session.
+session duration. Committed text is appended to disk and released from memory at each seal.
+The WAV and transcript grow linearly on disk; the entire text is read once
+for delivery. At 16 kHz mono PCM16, the WAV uses about 115 MB per hour.
 
 The final wait is bounded by unread audio, queued inference, and the remaining
 window. A CPU or GPU must process windows at least as quickly as new audio
@@ -72,21 +75,22 @@ No second full-recording decode is started when rolling transcription fails.
 While recording:
 
 ```sh
-runtime_dir="${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/asryx}"
-runtime_dir="${runtime_dir:-/tmp/asryx-$(id -u)}"
-tail -f "$runtime_dir/stream.err"
+session="$HOME/.local/state/asryx/sessions/active"
+tail -f "$session/stream.err"
+# Read the stable transcript before stopping:
+cat "$session/transcript.txt"
 ```
 
-For systems without XDG_RUNTIME_DIR, the directory is
-`/tmp/asryx-$(id -u)` instead. A completed window logs its sample count and
-inference time. Failure logs are written to the session's `error.log`.
-If rolling transcription fails, the original recording is retained as
-`failed-<timestamp>.wav` in the runtime directory, and the failure log contains
-its path. Move that file elsewhere before logging out if recovery is needed.
-If capture was interrupted, the worker still delivers the captured transcript
-when possible and saves matching `interrupted-<timestamp>.wav` and
-`interrupted-<timestamp>.txt` files. See `error.log` for the warning and
-recorder diagnostics.
+Successful delivery and explicit cancellation delete the active directory.
+On failure or interruption, the session is retained as a directory named
+`YYYY-MM-DD_HH-MM-SS` (with a suffix if necessary) under
+`~/.local/state/asryx/sessions/`, including the original `recording.wav`,
+any committed `transcript.txt`, and diagnostics. The next recording archives
+an abandoned active directory from a previous boot and deletes retained
+sessions older than 10 days. No cleanup timer or daemon is required.
+Each committed prefix and the corresponding audio are synced before
+continuing. A crash can still lose samples the recorder never wrote; a
+crashed recorder's original WAV may need its length fields repaired.
 
 ## Testing
 
