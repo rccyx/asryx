@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <filesystem>
 #include <iterator>
-#include <numeric>
 #include <string>
 #include <utility>
 
@@ -112,7 +111,13 @@ whisper_full_params _transcription_params(const TranscribeInput& input, whisper_
 
   const std::string& active_prompt =
       input.prompt_override.empty() ? input.request->prompt : input.prompt_override;
-  params.initial_prompt = active_prompt.empty() ? nullptr : active_prompt.c_str();
+  if (input.prompt_tokens.empty()) {
+    params.initial_prompt = active_prompt.empty() ? nullptr : active_prompt.c_str();
+  }
+  else {
+    params.prompt_tokens = input.prompt_tokens.data();
+    params.prompt_n_tokens = static_cast<int>(input.prompt_tokens.size());
+  }
 
   params.vad = input.use_vad;
   params.vad_model_path = input.request->vad_model_path.c_str();
@@ -169,6 +174,18 @@ yx::Result<int> prompt_token_count(const Context& ctx, const std::string& prompt
   return yx::ok(-count);
 }
 
+yx::Result<std::vector<std::int32_t>> tokenize_prompt(const Context& ctx, const std::string& prompt)
+{
+  YX_TRY(count, prompt_token_count(ctx, prompt));
+  std::vector<std::int32_t> tokens(static_cast<std::size_t>(count));
+  if (count != 0 &&
+      whisper_tokenize(ctx._state->ctx.get(), prompt.c_str(), tokens.data(), count) != count)
+  {
+    return yx::fail(yx::ErrorCode::transcription, "cannot tokenize configured prompt");
+  }
+  return yx::ok(std::move(tokens));
+}
+
 bool transcribe(const TranscribeInput& input)
 {
   whisper_context* const ctx = input.ctx->_state->ctx.get();
@@ -206,7 +223,6 @@ std::vector<Word> read_words(const Context& ctx)
     const int n_tokens = whisper_full_n_tokens(raw, s);
 
     std::vector<Word> seg_words;
-    bool has_token_ts = false;
 
     for (int t = 0; t < n_tokens; ++t) {
       const whisper_token_data data = whisper_full_get_token_data(raw, s, t);
@@ -219,46 +235,37 @@ std::vector<Word> read_words(const Context& ctx)
         continue;
       }
 
-      if (data.t1 > data.t0 || data.t0 > seg_t0) {
-        has_token_ts = true;
-      }
-
+      const bool timed =
+          data.t0 >= seg_t0 && data.t1 >= data.t0 && (data.t1 > data.t0 || data.t0 > seg_t0);
+      const auto t0 = timed ? std::clamp<std::int64_t>(data.t0, seg_t0, seg_t1) : seg_t0;
+      const auto t1 = timed ? std::clamp<std::int64_t>(data.t1, t0, seg_t1) : seg_t1;
       std::string piece(raw_text);
-      const std::int64_t t0 = std::clamp<std::int64_t>(data.t0, seg_t0, seg_t1);
-      const std::int64_t t1 = std::clamp<std::int64_t>(data.t1, t0, seg_t1);
-
       const bool starts_word =
           seg_words.empty() || static_cast<unsigned char>(piece.front()) <= 0x20U;
       if (starts_word) {
-        if (seg_words.empty() && !words.empty() &&
-            static_cast<unsigned char>(piece.front()) > 0x20U)
-        {
-          piece.insert(piece.begin(), ' ');
-        }
-        seg_words.push_back({t0, t1, std::move(piece)});
+        seg_words.push_back({t0, t1, std::move(piece), {data.id}, timed});
       }
       else {
-        seg_words.back().t1_cs = std::max(seg_words.back().t1_cs, t1);
-        seg_words.back().text += piece;
+        auto& word = seg_words.back();
+        word.t0_cs = std::min(word.t0_cs, t0);
+        word.t1_cs = std::max(word.t1_cs, t1);
+        word.text += piece;
+        word.tokens.push_back(data.id);
+        word.timed = word.timed && timed;
       }
     }
 
-    if (!seg_words.empty() && !has_token_ts && seg_t1 > seg_t0) {
-      const auto total_chars = std::accumulate(
-          seg_words.begin(), seg_words.end(), std::size_t{0},
-          [](std::size_t total, const Word& word) { return total + word.text.size(); });
-      if (total_chars > 0) {
-        std::size_t cursor = 0;
-        const std::int64_t span = seg_t1 - seg_t0;
-        const auto timestamp_at = [seg_t0, span, total_chars](std::size_t offset) {
-          return seg_t0 + ((span * static_cast<std::int64_t>(offset)) /
-                           static_cast<std::int64_t>(total_chars));
-        };
-        for (auto& w : seg_words) {
-          w.t0_cs = timestamp_at(cursor);
-          cursor += w.text.size();
-          w.t1_cs = timestamp_at(cursor);
-        }
+    // Whisper can collapse a suffix of token times onto the segment end,
+    // especially on a short final window. Those are not independent word
+    // locations. Use the real segment extent for sequence alignment instead
+    // of fabricating timestamps or treating every collapsed word as new.
+    const auto collapsed =
+        std::ranges::count_if(seg_words, [](const Word& word) { return word.t0_cs == word.t1_cs; });
+    if (collapsed > 1) {
+      for (auto& word : seg_words) {
+        word.t0_cs = seg_t0;
+        word.t1_cs = seg_t1;
+        word.timed = false;
       }
     }
 

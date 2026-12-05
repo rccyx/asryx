@@ -22,6 +22,8 @@ struct Word
   std::int64_t t0_cs;
   std::int64_t t1_cs;
   std::string text;
+  std::vector<std::int32_t> tokens;
+  bool timed;
 };
 
 class Context final
@@ -39,6 +41,7 @@ private:
 
   friend yx::Result<Context> load_context(const std::string& model_path);
   friend yx::Result<int> prompt_token_count(const Context& ctx, const std::string& prompt);
+  friend yx::Result<std::vector<std::int32_t>> tokenize_prompt(const Context&, const std::string&);
   friend bool transcribe(const TranscribeInput& input);
   friend std::string read_output(const Context& ctx);
   friend std::vector<Word> read_words(const Context& ctx);
@@ -56,6 +59,7 @@ struct TranscribeInput
   std::string prompt_override;
   bool fast_decode = false;
   bool token_timestamps = false;
+  std::span<const std::int32_t> prompt_tokens{};
 };
 
 struct SpeechInput
@@ -66,6 +70,8 @@ struct SpeechInput
 
 yx::Result<Context> load_context(const std::string& model_path);
 yx::Result<int> prompt_token_count(const Context& ctx, const std::string& prompt);
+yx::Result<std::vector<std::int32_t>> tokenize_prompt(const Context& ctx,
+                                                      const std::string& prompt);
 bool transcribe(const TranscribeInput& input);
 std::string read_output(const Context& ctx);
 std::vector<Word> read_words(const Context& ctx);
