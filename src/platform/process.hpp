@@ -3,6 +3,8 @@
 
 #include "error.hpp"
 
+#include <istream>
+#include <optional>
 #include <string>
 #include <sys/types.h>
 #include <vector>
@@ -17,6 +19,9 @@ yx::Result<bool> run_process_blocking(const std::vector<std::string>& argv);
 yx::Result<bool> run_process_with_stdin(const std::vector<std::string>& argv,
                                         const std::string& input);
 bool is_process_running(pid_t pid);
+std::string boot_id();
+yx::Result<std::string> process_identity(pid_t pid);
+std::optional<pid_t> read_live_process(std::istream& input);
 yx::Result<bool> stop_process(pid_t pid, int sig = 2);
 
 } // namespace platform
