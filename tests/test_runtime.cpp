@@ -33,7 +33,7 @@ void test_normal_toggle_flow()
   assert_lock_released();
 
   ASSERT(runtime::stream::active(runtime_dir()));
-  write_text(runtime_file("stream.txt"), " transcript text ");
+  write_text(runtime_file("transcript.txt"), " transcript text ");
   write_text(runtime_file("stream.done"), "");
   toggle_runtime();
   ASSERT(state().stop_calls == 1);
@@ -134,7 +134,7 @@ void test_pipe_failure_keeps_clipboard_copy()
   ASSERT(state().copied_text == std::string("transcript text"));
   ASSERT(read_text(pipe_fail_marker_path()) == std::string("transcript text\n"));
   ASSERT(state().last_notification == std::string(constants::notifications::pipe_failed));
-  ASSERT(std::filesystem::exists(runtime_file(std::string(constants::runtime::error_log_file))));
+  ASSERT(!std::filesystem::exists(runtime_dir()));
   ASSERT(!runtime_payload_exists());
   assert_lock_released();
 }
@@ -149,7 +149,7 @@ void test_runtime_failure_logs_exact_error_and_notifies_short_message()
 
   ASSERT(!toggled.has_value());
   ASSERT(state().last_notification == std::string(constants::notifications::audio_parse_failed));
-  ASSERT(read_text(runtime_file(std::string(constants::runtime::error_log_file))) ==
+  ASSERT(read_text(retained_session() / std::string(constants::runtime::error_log_file)) ==
          "error: invalid wav format: block alignment is zero\n");
   ASSERT(!runtime_payload_exists());
   assert_lock_released();

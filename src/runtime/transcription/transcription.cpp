@@ -6,8 +6,11 @@
 #include "model/model.hpp"
 #include "platform/process.hpp"
 #include "runtime/session/session.hpp"
+#include "runtime/session/storage.hpp"
 
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <string>
 #include <sys/types.h>
 #include <utility>
@@ -57,24 +60,29 @@ yx::Result<TranscriptionContext> _build_context(const std::filesystem::path& run
 
 yx::Result<void> deliver(const DeliveryInput& input)
 {
-  const auto& [runtime_dir, config, output] = input;
+  const auto& [runtime_dir, config, output, retain] = input;
+  const auto cleanup = [&]() -> yx::Result<void> {
+    if (!retain) {
+      return session::clean_payload(runtime_dir);
+    }
+    return session::retain(runtime_dir).transform([](const std::filesystem::path& path) {
+      std::cerr << "session retained: " << path << '\n';
+      yx::ignore_failure(engine::send_notification("copied; review retained session"));
+    });
+  };
   const auto copied = engine::copy_to_clipboard(output);
   if (!copied) {
     return std::unexpected(copied.error());
   }
 
   if (!*copied) {
-    yx::ignore_failure(
-        session::write_log(runtime_dir, "clipboard copy failed! transcript was not copied.\n"));
-    yx::ignore_failure(
-        engine::send_notification(std::string(constants::notifications::clipboard_failed)));
-    return session::clean_payload(runtime_dir);
+    return yx::fail(yx::ErrorCode::clipboard, "clipboard copy failed; transcript was not copied");
   }
 
   if (config.pipe_to.empty()) {
     yx::ignore_failure(
         engine::send_notification(std::string(constants::notifications::transcription_copied)));
-    return session::clean_payload(runtime_dir);
+    return cleanup();
   }
 
   const auto piped = platform::run_process_with_stdin({"sh", "-c", config.pipe_to}, output);
@@ -83,15 +91,14 @@ yx::Result<void> deliver(const DeliveryInput& input)
   }
 
   if (!*piped) {
-    yx::ignore_failure(session::write_log(
-        runtime_dir, "pipe target failed! transcript was copied to clipboard.\n"));
+    std::cerr << "pipe target failed; transcript was copied to clipboard\n";
     yx::ignore_failure(
         engine::send_notification(std::string(constants::notifications::pipe_failed)));
-    return session::clean_payload(runtime_dir);
+    return cleanup();
   }
 
   yx::ignore_failure(engine::send_notification(std::string(constants::notifications::pipe_copied)));
-  return session::clean_payload(runtime_dir);
+  return cleanup();
 }
 
 yx::Result<void> stop_and_transcribe(const std::filesystem::path& runtime_dir, pid_t rec_pid)
@@ -143,6 +150,14 @@ yx::Result<void> transcribe_stopped(const std::filesystem::path& runtime_dir)
     return session::clean_payload(runtime_dir);
   }
 
+  std::ofstream saved(runtime_dir / "transcript.txt");
+  if (!(saved << output) || !saved.flush()) {
+    return yx::fail(yx::ErrorCode::filesystem, "cannot save transcript");
+  }
+  saved.close();
+  if (!saved) {
+    return yx::fail(yx::ErrorCode::filesystem, "cannot close transcript");
+  }
   return deliver({.runtime_dir = runtime_dir, .config = context->config, .output = output});
 }
 

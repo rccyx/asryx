@@ -31,13 +31,9 @@ yx::Result<std::filesystem::path> get_home_relative_path(const std::string& rel_
 
 std::filesystem::path get_runtime_directory()
 {
-  const char* const runtime_root = std::getenv("XDG_RUNTIME_DIR");
-  if (runtime_root && *runtime_root != '\0') {
-    return std::filesystem::path(runtime_root) / std::string(constants::runtime::dir_name);
-  }
-
-  return std::filesystem::path(constants::runtime::fallback_tmp_root) /
-         (std::string(constants::runtime::dir_name) + "-" + std::to_string(getuid()));
+  const auto home = _require_home_path();
+  return home ? *home / constants::runtime::state_dir_rel / "sessions" / "active"
+              : std::filesystem::path{};
 }
 
 bool is_owned_path(const std::filesystem::path& path)
@@ -50,7 +46,6 @@ bool is_owned_path(const std::filesystem::path& path)
 
   std::vector<std::filesystem::path> allowed =
       constants::paths::owned_home_paths(std::filesystem::weakly_canonical(*home_path));
-  allowed.push_back(get_runtime_directory());
 
   for (const auto& prefix : allowed) {
     const std::filesystem::path canonical_prefix = std::filesystem::weakly_canonical(prefix);

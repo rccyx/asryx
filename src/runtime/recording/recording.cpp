@@ -6,6 +6,7 @@
 #include "model/model.hpp"
 #include "platform/process.hpp"
 #include "runtime/session/session.hpp"
+#include "runtime/session/storage.hpp"
 #include "runtime/stream/stream.hpp"
 
 #include <filesystem>
@@ -16,8 +17,7 @@ namespace runtime::recording {
 
 yx::Result<void> start(const std::filesystem::path& runtime_dir)
 {
-  const auto config =
-      session::clean_payload(runtime_dir).and_then([] { return config::load_config(); });
+  const auto config = config::load_config();
   if (!config) {
     return std::unexpected(config.error());
   }
@@ -35,6 +35,7 @@ yx::Result<void> start(const std::filesystem::path& runtime_dir)
                         config->model);
   }
 
+  YX_TRY(session::prepare(runtime_dir));
   const auto wav_path = session::recorder_wav_path(runtime_dir);
   const auto err_path = session::recorder_error_path(runtime_dir);
   return model::validate_vad_model()
@@ -49,6 +50,7 @@ yx::Result<void> start(const std::filesystem::path& runtime_dir)
 
         const auto pid_written = session::write_recorder_pid(runtime_dir, pid);
         if (!pid_written) {
+          yx::ignore_failure(engine::stop_recording(pid));
           return std::unexpected(pid_written.error());
         }
 

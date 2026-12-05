@@ -6,6 +6,7 @@
 #include "platform/fs.hpp"
 #include "platform/process.hpp"
 #include "runtime/session/session.hpp"
+#include "runtime/session/storage.hpp"
 #include "runtime/stream/worker.hpp"
 #include "runtime/transcription/transcription.hpp"
 
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <sstream>
 #include <thread>
 
 namespace runtime::stream {
@@ -24,8 +26,10 @@ using Path = std::filesystem::path;
 std::optional<pid_t> _worker_pid(const Path& dir)
 {
   std::ifstream in(dir / "stream.pid");
-  pid_t pid = 0;
-  return (in >> pid) && pid > 0 ? std::optional(pid) : std::nullopt;
+  std::string line;
+  std::getline(in, line);
+  std::istringstream record(line);
+  return platform::read_live_process(record);
 }
 
 yx::Result<void> _write_text(const Path& file, const std::string& text)
@@ -47,48 +51,13 @@ yx::Result<void> _await_worker(const Path& dir)
   while (!std::filesystem::exists(dir / "stream.done") &&
          !std::filesystem::exists(dir / "stream.failed"))
   {
-    if (session::cancel_requested(dir) || !pid || !platform::is_process_running(*pid)) {
+    if (session::cancel_requested(dir) || !pid || _worker_pid(dir) != pid) {
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
   // Stop before cleanup can remove files still used by the worker.
   return cancel_worker(dir);
-}
-
-yx::Result<void> _retain_interrupted(const Path& dir, const std::string& output)
-{
-  std::ifstream warnings(dir / "stream.warning");
-  std::string warning;
-  std::getline(warnings, warning);
-  if (std::filesystem::exists(dir / "stream.interrupted")) {
-    warning = "recorder exited before stop" + (warning.empty() ? std::string{} : "; " + warning);
-  }
-  const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
-  const auto base = dir / ("interrupted-" + std::to_string(stamp));
-  const Path wav_path = base.string() + ".wav";
-  const Path text_path = base.string() + ".txt";
-  const auto saved = _write_text(text_path, output);
-  if (!saved) {
-    return saved;
-  }
-
-  std::error_code error;
-  std::filesystem::rename(session::recorder_wav_path(dir), wav_path, error);
-  if (error) {
-    return yx::fail(yx::ErrorCode::filesystem,
-                    "cannot retain interrupted recording: " + error.message());
-  }
-
-  const auto log = session::write_log(dir, "warning: " + warning + "\n" +
-                                               "recording retained: " + wav_path.string() + "\n" +
-                                               "transcript retained: " + text_path.string() + "\n" +
-                                               session::recorder_error_text(dir));
-  if (!log) {
-    return std::unexpected(log.error());
-  }
-  yx::ignore_failure(engine::send_notification("recording interrupted; captured audio retained"));
-  return yx::ok();
 }
 
 yx::Result<void> _deliver(const Path& dir)
@@ -104,7 +73,7 @@ yx::Result<void> _deliver(const Path& dir)
                     "rolling transcription failed: " +
                         (message.empty() ? "worker exited without a transcript" : message));
   }
-  std::ifstream in(dir / "stream.txt", std::ios::binary);
+  std::ifstream in(dir / "transcript.txt", std::ios::binary);
   if (!in) {
     return yx::fail(yx::ErrorCode::transcription, "cannot read rolling transcript");
   }
@@ -113,16 +82,23 @@ yx::Result<void> _deliver(const Path& dir)
     return yx::fail(yx::ErrorCode::transcription, "cannot read rolling transcript");
   }
   const auto trimmed = session::trim(output);
-  if (std::filesystem::exists(dir / "stream.interrupted") ||
-      std::filesystem::exists(dir / "stream.warning"))
-  {
-    const auto retained = _retain_interrupted(dir, trimmed);
-    if (!retained) {
-      return retained;
+  const bool interrupted = std::filesystem::exists(dir / "stream.interrupted") ||
+                           std::filesystem::exists(dir / "stream.warning");
+  if (interrupted) {
+    std::ifstream warnings(dir / "stream.warning");
+    std::string warning;
+    std::getline(warnings, warning);
+    if (std::filesystem::exists(dir / "stream.interrupted")) {
+      warning = "recorder exited before stop; " + warning;
     }
+    YX_TRY(
+        session::write_log(dir, "warning: " + warning + "\n" + session::recorder_error_text(dir)));
   }
   if (trimmed.empty()) {
     yx::ignore_failure(engine::send_notification("no output"));
+    if (interrupted) {
+      return session::retain(dir).transform([](const Path&) {});
+    }
     return session::clean_payload(dir);
   }
   const auto cfg = config::load_config();
@@ -132,13 +108,14 @@ yx::Result<void> _deliver(const Path& dir)
   if (session::cancel_requested(dir)) {
     return session::clean_payload(dir);
   }
-  return transcription::deliver({.runtime_dir = dir, .config = *cfg, .output = trimmed});
+  return transcription::deliver(
+      {.runtime_dir = dir, .config = *cfg, .output = trimmed, .retain = interrupted});
 }
 } // namespace
 
 bool active(const Path& dir)
 {
-  return std::filesystem::exists(dir / "stream.pid");
+  return session::current_boot(dir) && std::filesystem::exists(dir / "stream.pid");
 }
 
 std::optional<pid_t> live_recorder_pid(const Path& dir)
@@ -146,10 +123,10 @@ std::optional<pid_t> live_recorder_pid(const Path& dir)
   // Keep the capture PID alongside the worker PID. A missing primary PID
   // file must not prevent the controller from stopping its own recorder.
   std::ifstream in(dir / "stream.pid");
-  pid_t worker = 0;
-  pid_t recorder = 0;
-  if ((in >> worker >> recorder) && recorder > 0) {
-    return platform::is_process_running(recorder) ? std::optional(recorder) : std::nullopt;
+  std::string line;
+  if (std::getline(in, line) && std::getline(in, line)) {
+    std::istringstream record(line);
+    return platform::read_live_process(record);
   }
   return session::live_recorder_pid(dir);
 }
@@ -161,8 +138,12 @@ yx::Result<void> start(const Path& dir, pid_t recorder)
   if (!child) {
     return std::unexpected(child.error());
   }
-  const auto saved = _write_text(dir / "stream.pid",
-                                 std::to_string(*child) + "\n" + std::to_string(recorder) + "\n");
+  const auto worker = platform::process_identity(*child);
+  const auto capture = platform::process_identity(recorder);
+  const auto saved =
+      worker && capture
+          ? _write_text(dir / "stream.pid", *worker + "\n" + *capture + "\n")
+          : yx::Result<void>(yx::fail(yx::ErrorCode::process, "cannot identify rolling processes"));
   if (!saved) {
     yx::ignore_failure(platform::stop_process(*child, SIGKILL));
     yx::ignore_failure(platform::wait_process(*child));
@@ -180,34 +161,19 @@ yx::Result<void> cancel_worker(const Path& dir)
   if (!stopped) {
     return std::unexpected(stopped.error());
   }
-  for (int i = 0; i < 50 && platform::is_process_running(*pid); ++i) {
+  for (int i = 0; i < 50 && _worker_pid(dir) == pid; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  if (platform::is_process_running(*pid)) {
+  if (_worker_pid(dir) == pid) {
     const auto killed = platform::stop_process(*pid, SIGKILL);
     if (!killed) {
       return std::unexpected(killed.error());
     }
-    while (platform::is_process_running(*pid)) {
+    for (int i = 0; i < 200 && _worker_pid(dir) == pid; ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-  }
-  return yx::ok();
-}
-
-yx::Result<void> clean(const Path& dir)
-{
-  const auto stopped = cancel_worker(dir);
-  if (!stopped) {
-    return stopped;
-  }
-  for (const auto* name : {"stream.pid", "stream.stopping", "stream.finish", "stream.txt",
-                           "stream.done", "stream.failed", "stream.failed.tmp", "stream.err",
-                           "stream.txt.tmp", "stream.interrupted", "stream.warning"})
-  {
-    const auto deleted = platform::safe_delete_file(dir / name);
-    if (!deleted) {
-      return deleted;
+    if (_worker_pid(dir) == pid) {
+      return yx::fail(yx::ErrorCode::process, "rolling worker did not exit; session retained");
     }
   }
   return yx::ok();
@@ -249,6 +215,9 @@ yx::Result<void> stop_and_deliver(const Path& dir)
 yx::Result<int> run_worker()
 {
   const auto dir = platform::get_runtime_directory();
+  if (dir.empty()) {
+    return yx::fail(yx::ErrorCode::filesystem, "HOME environment variable not set");
+  }
   const auto transcript = worker::compute(dir);
   if (session::cancel_requested(dir)) {
     return yx::ok(0);
@@ -273,16 +242,6 @@ yx::Result<int> run_worker()
     if (!warning) {
       return std::unexpected(warning.error());
     }
-  }
-  const auto written = _write_text(dir / "stream.txt.tmp", transcript->text);
-  if (!written) {
-    return std::unexpected(written.error());
-  }
-  std::error_code error;
-  std::filesystem::rename(dir / "stream.txt.tmp", dir / "stream.txt", error);
-  if (error) {
-    return yx::fail(yx::ErrorCode::filesystem,
-                    "cannot publish rolling transcript: " + error.message());
   }
   return _write_text(dir / "stream.done", "").transform([] { return 0; });
 }

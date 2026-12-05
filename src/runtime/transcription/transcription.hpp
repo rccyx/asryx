@@ -15,6 +15,7 @@ struct DeliveryInput
   std::filesystem::path runtime_dir;
   config::Config config;
   std::string output;
+  bool retain = false;
 };
 
 yx::Result<void> deliver(const DeliveryInput& input);

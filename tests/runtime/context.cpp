@@ -4,7 +4,9 @@
 #include "constants/constants.hpp"
 #include "error.hpp"
 #include "platform/fs.hpp"
+#include "platform/process.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/session/session.hpp"
 #include "runtime/stream/stream.hpp"
 #include "tests/model_store.hpp"
 
@@ -17,15 +19,6 @@
 #include <unistd.h>
 
 namespace runtime_test {
-
-namespace {
-
-void _delete_if_exists(const std::filesystem::path& path)
-{
-  yx::ignore_failure(platform::safe_delete_file(path));
-}
-
-} // namespace
 
 TestState& state()
 {
@@ -49,17 +42,17 @@ std::filesystem::path runtime_file(const std::string& name)
 
 std::filesystem::path lock_dir()
 {
-  return runtime_dir() / std::string(constants::runtime::lock_dir_name);
+  return runtime_dir().parent_path() / std::string(constants::runtime::lock_dir_name);
 }
 
 std::filesystem::path pipe_output_path()
 {
-  return runtime_dir() / "pipe.out";
+  return runtime_dir().parent_path() / "pipe.out";
 }
 
 std::filesystem::path pipe_fail_marker_path()
 {
-  return runtime_dir() / "pipe-failed.out";
+  return runtime_dir().parent_path() / "pipe-failed.out";
 }
 
 std::filesystem::path cancel_marker_path()
@@ -74,21 +67,9 @@ pid_t dead_pid()
 
 void clean_runtime()
 {
-  ASSERT(runtime::stream::clean(runtime_dir()).has_value());
-  yx::ignore_failure(platform::safe_delete_directory(lock_dir()));
-  yx::ignore_failure(
-      platform::safe_delete_file(runtime_file(std::string(constants::runtime::recorder_pid_file))));
-  yx::ignore_failure(
-      platform::safe_delete_file(runtime_file(std::string(constants::runtime::recorder_wav_file))));
-  yx::ignore_failure(platform::safe_delete_file(
-      runtime_file(std::string(constants::runtime::recorder_error_file))));
-  yx::ignore_failure(platform::safe_delete_file(cancel_marker_path()));
-  yx::ignore_failure(
-      platform::safe_delete_file(runtime_file(std::string(constants::runtime::state_file))));
-  yx::ignore_failure(
-      platform::safe_delete_file(runtime_file(std::string(constants::runtime::error_log_file))));
-  _delete_if_exists(pipe_output_path());
-  _delete_if_exists(pipe_fail_marker_path());
+  ASSERT(runtime::stream::cancel_worker(runtime_dir()).has_value());
+  ASSERT(runtime::session::release_lock(runtime_dir()).has_value());
+  ASSERT(platform::safe_delete_directory(runtime_dir().parent_path()).has_value());
   state() = TestState{};
 }
 
@@ -139,15 +120,34 @@ void reset_config(const std::string& pipe_to)
 
 void write_pid_file(pid_t pid)
 {
+  write_text(runtime_file("boot"), platform::boot_id());
+  const auto identity = platform::process_identity(pid);
   write_text(runtime_file(std::string(constants::runtime::recorder_pid_file)),
-             std::to_string(pid) + "\n");
+             identity.value_or(std::to_string(pid) + " 0 dead") + "\n");
 }
 
 void write_lock_pid(pid_t pid)
 {
-  std::filesystem::create_directories(lock_dir());
-  write_text(lock_dir() / std::string(constants::runtime::pid_file_name),
-             std::to_string(pid) + "\n");
+  ASSERT(runtime::session::acquire_lock(runtime_dir()).value_or(false));
+  if (pid != getpid()) {
+    ASSERT(runtime::session::release_lock(runtime_dir()).has_value());
+  }
+  else if (std::filesystem::exists(runtime_dir())) {
+    write_text(runtime_file("boot"), platform::boot_id());
+  }
+}
+
+std::filesystem::path retained_session()
+{
+  std::filesystem::path result;
+  for (const auto& entry : std::filesystem::directory_iterator(runtime_dir().parent_path())) {
+    if (entry.is_directory() && entry.path() != runtime_dir()) {
+      ASSERT(result.empty());
+      result = entry.path();
+    }
+  }
+  ASSERT(!result.empty());
+  return result;
 }
 
 bool runtime_payload_exists()
@@ -191,13 +191,13 @@ void cancel_runtime()
 
 void delete_lock()
 {
-  const auto deleted = platform::safe_delete_directory(lock_dir());
-  ASSERT(deleted.has_value());
+  ASSERT(runtime::session::release_lock(runtime_dir()).has_value());
 }
 
 void assert_lock_released()
 {
-  ASSERT(!std::filesystem::exists(lock_dir()));
+  ASSERT(runtime::session::acquire_lock(runtime_dir()).value_or(false));
+  ASSERT(runtime::session::release_lock(runtime_dir()).has_value());
 }
 
 void write_recording_payload()

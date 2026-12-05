@@ -138,6 +138,7 @@ void _recovery_drains_complete_remaining_samples_without_rereading_prefix()
 
 void run_test_follow()
 {
+  std::filesystem::create_directories(runtime_test::runtime_dir());
   _growing_wav_preserves_partial_samples();
   _finalized_wav_drains_last_samples_without_reading_metadata();
   _truncated_finalized_wav_is_not_reported_as_complete();
