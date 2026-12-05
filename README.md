@@ -42,6 +42,9 @@ When done, hit `Alt + W` again, it launches, stops recording, feeds the audio bu
 
 Optional [advanced options](#advanced) also exists (GPU acceleration, quantization, build tuning). Comes with caveats though.
 
+## Architecture 
+<img width="1600" height="1612" alt="image" src="https://github.com/user-attachments/assets/82f42591-afcf-489c-9609-499d1f3c2edb" />
+
 ## My issues with the ecosystem
 
 ### One
