@@ -139,6 +139,68 @@ void _clipboard_failure_retains_recording_and_transcript()
   runtime_test::assert_lock_released();
 }
 
+void _empty_rolling_result_discards_clean_silence()
+{
+  runtime_test::reset_runtime();
+  for (int i = 0; i < 4; ++i) {
+    runtime_test::write_recording_payload();
+    runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
+                             std::to_string(runtime_test::dead_pid()));
+    runtime_test::write_text(runtime_test::runtime_file("transcript.txt"), " \t");
+    runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
+    runtime_test::toggle_runtime();
+    ASSERT(runtime_test::state().clipboard_calls == 0);
+    ASSERT(runtime_test::state().last_notification == "no output");
+    ASSERT(!std::filesystem::exists(runtime_test::runtime_dir()));
+    for (const auto& entry :
+         std::filesystem::directory_iterator(runtime_test::runtime_dir().parent_path()))
+    {
+      ASSERT(!entry.is_directory());
+    }
+    runtime_test::assert_lock_released();
+  }
+}
+
+void _empty_result_with_warning_retains_audio()
+{
+  runtime_test::reset_runtime();
+  runtime_test::write_recording_payload();
+  runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
+                           std::to_string(runtime_test::dead_pid()));
+  runtime_test::write_text(runtime_test::runtime_file("transcript.txt"), "");
+  runtime_test::write_text(runtime_test::runtime_file("stream.warning"),
+                           "speech detected but no words recovered");
+  runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
+  runtime_test::toggle_runtime();
+  ASSERT(runtime_test::state().clipboard_calls == 0);
+  ASSERT(runtime_test::state().last_notification == "no output");
+  const auto saved = runtime_test::retained_session();
+  ASSERT(runtime_test::read_text(saved / "recording.wav") == "fake wav\n");
+  ASSERT(runtime_test::read_text(saved / "error.log").find("no words recovered") !=
+         std::string::npos);
+  ASSERT(!std::filesystem::exists(runtime_test::runtime_dir()));
+  runtime_test::assert_lock_released();
+}
+
+void _warning_delivers_partial_text_but_retains_audio()
+{
+  runtime_test::reset_runtime();
+  runtime_test::write_recording_payload();
+  runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
+                           std::to_string(runtime_test::dead_pid()));
+  runtime_test::write_text(runtime_test::runtime_file("transcript.txt"), " captured prefix ");
+  runtime_test::write_text(runtime_test::runtime_file("stream.warning"),
+                           "speech detected but no words recovered");
+  runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
+  runtime_test::toggle_runtime();
+  ASSERT(runtime_test::state().copied_text == "captured prefix");
+  const auto saved = runtime_test::retained_session();
+  ASSERT(runtime_test::read_text(saved / "recording.wav") == "fake wav\n");
+  ASSERT(runtime_test::read_text(saved / "error.log").find("no words recovered") !=
+         std::string::npos);
+  ASSERT(!std::filesystem::exists(runtime_test::runtime_dir()));
+}
+
 void _prior_boot_session_is_preserved_and_only_expired_archives_are_deleted()
 {
   runtime_test::reset_runtime();
@@ -186,6 +248,9 @@ void run_test_stream_lifecycle()
   _cancel_interrupted_session_discards_without_delivering();
   _cancel_rolling_recording_never_delivers();
   _clipboard_failure_retains_recording_and_transcript();
+  _empty_rolling_result_discards_clean_silence();
+  _empty_result_with_warning_retains_audio();
+  _warning_delivers_partial_text_but_retains_audio();
   _prior_boot_session_is_preserved_and_only_expired_archives_are_deleted();
   runtime_test::clean_runtime();
   std::cout << "test_stream_lifecycle passed\n";

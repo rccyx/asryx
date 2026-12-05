@@ -92,9 +92,12 @@ yx::Result<void> deliver(const DeliveryInput& input)
 
   if (!*piped) {
     std::cerr << "pipe target failed; transcript was copied to clipboard\n";
+    YX_TRY(session::write_log(runtime_dir, "warning: pipe target failed; transcript copied\n"));
+    YX_TRY(saved, session::retain(runtime_dir));
+    std::cerr << "session retained: " << saved << '\n';
     yx::ignore_failure(
         engine::send_notification(std::string(constants::notifications::pipe_failed)));
-    return cleanup();
+    return yx::ok();
   }
 
   yx::ignore_failure(engine::send_notification(std::string(constants::notifications::pipe_copied)));

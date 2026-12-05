@@ -120,6 +120,7 @@ void test_empty_transcription_does_not_route()
 
   ASSERT(state().clipboard_calls == 0);
   ASSERT(state().last_notification == std::string("no output"));
+  ASSERT(!runtime_payload_exists());
   ASSERT(!std::filesystem::exists(pipe_output_path()));
 }
 
@@ -134,6 +135,9 @@ void test_pipe_failure_keeps_clipboard_copy()
   ASSERT(state().copied_text == std::string("transcript text"));
   ASSERT(read_text(pipe_fail_marker_path()) == std::string("transcript text\n"));
   ASSERT(state().last_notification == std::string(constants::notifications::pipe_failed));
+  const auto retained = retained_session();
+  ASSERT(read_text(retained / "recording.wav") == "fake wav\n");
+  ASSERT(read_text(retained / "transcript.txt") == "transcript text\n");
   ASSERT(!std::filesystem::exists(runtime_dir()));
   ASSERT(!runtime_payload_exists());
   assert_lock_released();
