@@ -18,6 +18,7 @@ constexpr std::uint64_t SILENCE = RATE * 3 / 4;
 constexpr std::uint64_t GUARD = RATE * 3 / 4;
 constexpr std::uint64_t REPLAY_MARGIN = 2 * RATE;
 constexpr std::size_t MAX_CONTEXT_TOKENS = 224;
+constexpr std::size_t MAX_HISTORY_BYTES = 220;
 
 } // namespace
 
@@ -34,19 +35,25 @@ Processor::Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> b
 std::vector<std::int32_t> Processor::_build_prompt() const
 {
   auto prompt = _base_prompt;
-  const auto budget = MAX_CONTEXT_TOKENS - std::min(MAX_CONTEXT_TOKENS, prompt.size());
-  const auto tail = std::span(_history).last(std::min(budget, _history.size()));
-  prompt.insert(prompt.end(), tail.begin(), tail.end());
+  for (const auto& word : _history) {
+    prompt.insert(prompt.end(), word.tokens.begin(), word.tokens.end());
+  }
   return prompt;
 }
 
 void Processor::_commit(const Word& word)
 {
   _committed += word.text;
-  _history.insert(_history.end(), word.tokens.begin(), word.tokens.end());
-  if (_history.size() > MAX_CONTEXT_TOKENS) {
-    _history.erase(_history.begin(),
-                   _history.end() - static_cast<std::ptrdiff_t>(MAX_CONTEXT_TOKENS));
+  // Preserve the short textual history of the original rolling path,
+  // while carrying its native token IDs rather than retokenizing.
+  _history.push_back({word.text.size(), word.tokens});
+  _history_bytes += word.text.size();
+  _history_tokens += word.tokens.size();
+  const auto budget = MAX_CONTEXT_TOKENS - std::min(MAX_CONTEXT_TOKENS, _base_prompt.size());
+  while (_history_bytes > MAX_HISTORY_BYTES || _history_tokens > budget) {
+    _history_bytes -= _history.front().bytes;
+    _history_tokens -= _history.front().tokens.size();
+    _history.pop_front();
   }
 }
 
@@ -57,10 +64,10 @@ std::string Processor::take_committed()
 
 yx::Result<std::vector<Word>> Processor::_decode_words(std::span<const float> audio,
                                                        std::uint64_t base, Speech speech,
-                                                       bool replay)
+                                                       DecodePurpose purpose)
 {
-  const auto prompt = replay ? _base_prompt : _build_prompt();
-  auto decoded = _decode(audio, prompt, speech);
+  const auto prompt = purpose == DecodePurpose::primary ? _build_prompt() : _base_prompt;
+  auto decoded = _decode(audio, prompt, speech, purpose);
   if (!decoded) {
     return std::unexpected(decoded.error());
   }
@@ -85,7 +92,7 @@ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_b
     const auto count = static_cast<std::size_t>(split - words.begin());
     const auto prefix = std::span<const Word>(words).first(count);
     const auto middle = _base + (_previous_end - _base) / 2;
-    auto merged = reconcile(_pending, prefix, middle);
+    auto merged = reconcile(_pending, prefix, middle, _previous_end);
     if (merged.ambiguous) {
       // One localized re-decode of the disputed seam, with real audio on
       // both sides. Do not reprocess a completed window or the whole session.
@@ -95,9 +102,13 @@ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_b
       boundary.insert(boundary.end(), _audio.begin(),
                       _audio.begin() + static_cast<std::ptrdiff_t>(right));
       YX_TRY(speech, _inspect(boundary));
-      YX_TRY(replay, _decode_words(boundary, _base - _left_context.size(), speech, true));
-      merged = reconcile(_pending, prefix, middle, replay);
+      if (speech.end != 0) {
+        YX_TRY(replay,
+               _decode_words(boundary, _base - _left_context.size(), speech, DecodePurpose::seam));
+        merged = reconcile(_pending, prefix, middle, _previous_end, replay);
+      }
       _ambiguous = _ambiguous || merged.unresolved;
+      _unverified_extent = _unverified_extent || merged.unverified_extent;
     }
     merged.words.insert(merged.words.end(), std::make_move_iterator(split),
                         std::make_move_iterator(words.end()));
@@ -120,6 +131,34 @@ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_b
   return yx::ok();
 }
 
+yx::Result<std::vector<Word>> Processor::_recover_tail(std::vector<Word> words, Speech speech)
+{
+  if (!_sealed || words.empty() || speech.end <= _retained ||
+      has_new_words(_pending, words, _previous_end))
+  {
+    return yx::ok(std::move(words));
+  }
+
+  // The whole window contains speech but the output appears to cover only
+  // previously decoded audio. Recheck the unseen PCM independently of the
+  // overlap. VAD padding at the seam is not evidence of missing speech.
+  YX_TRY(unseen, _inspect(std::span<const float>(_audio).subspan(_retained)));
+  if (unseen.end == 0) {
+    return yx::ok(std::move(words));
+  }
+  YX_TRY(retry, _decode_words(_audio, _base, speech, DecodePurpose::tail_retry));
+  if (has_new_words(_pending, retry, _previous_end)) {
+    // Recover new speech without throwing away distinct words from the
+    // first hypothesis.
+    auto merged = reconcile(words, retry, _previous_end, _previous_end);
+    _ambiguous = _ambiguous || merged.unresolved;
+    _unverified_extent = _unverified_extent || merged.unverified_extent;
+    return yx::ok(std::move(merged.words));
+  }
+  _missing_speech = true;
+  return yx::ok(std::move(words));
+}
+
 yx::Result<void> Processor::_seal(Speech speech, bool final)
 {
   const auto window_end = _base + _audio.size();
@@ -135,7 +174,8 @@ yx::Result<void> Processor::_seal(Speech speech, bool final)
                         return std::ranges::all_of(
                             word.text, [](unsigned char ch) { return std::isspace(ch) != 0; });
                       });
-    words = std::move(decoded);
+    YX_TRY(recovered, _recover_tail(std::move(decoded), speech));
+    words = std::move(recovered);
   }
   YX_TRY(_merge(std::move(words), next_base, final));
   if (final) {
@@ -144,6 +184,13 @@ yx::Result<void> Processor::_seal(Speech speech, bool final)
     return yx::ok();
   }
 
+  // A wholly silent window separates speech runs. Do not feed stale
+  // conversation tokens into a new utterance after a long pause.
+  if (speech.end == 0) {
+    _history.clear();
+    _history_bytes = 0;
+    _history_tokens = 0;
+  }
   const auto advance = next_base - _base;
   const auto margin = std::min(advance, REPLAY_MARGIN);
   _left_context.assign(_audio.begin() + static_cast<std::ptrdiff_t>(advance - margin),

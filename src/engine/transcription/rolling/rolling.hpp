@@ -4,6 +4,7 @@
 #include "error.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <span>
 #include <string>
@@ -32,10 +33,17 @@ struct Speech
   double seconds;
 };
 
+enum class DecodePurpose
+{
+  primary,
+  seam,
+  tail_retry,
+};
+
 using Standalone = std::function<yx::Result<std::string>(std::span<const float>)>;
 using Inspect = std::function<yx::Result<Speech>(std::span<const float>)>;
-using Decode = std::function<yx::Result<std::vector<Word>>(std::span<const float>,
-                                                           std::span<const std::int32_t>, Speech)>;
+using Decode = std::function<yx::Result<std::vector<Word>>(
+    std::span<const float>, std::span<const std::int32_t>, Speech, DecodePurpose purpose)>;
 
 class Processor final
 {
@@ -44,7 +52,14 @@ private:
   Inspect _inspect;
   Standalone _standalone;
   std::vector<std::int32_t> _base_prompt;
-  std::vector<std::int32_t> _history;
+  struct HistoryWord
+  {
+    std::size_t bytes;
+    std::vector<std::int32_t> tokens;
+  };
+  std::deque<HistoryWord> _history;
+  std::size_t _history_bytes = 0;
+  std::size_t _history_tokens = 0;
   std::vector<float> _left_context;
   std::vector<float> _audio;
   std::vector<Word> _pending;
@@ -56,6 +71,7 @@ private:
   bool _sealed = false;
   bool _ambiguous = false;
   bool _missing_speech = false;
+  bool _unverified_extent = false;
 
 public:
   explicit Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt = {},
@@ -71,6 +87,10 @@ public:
   {
     return _missing_speech;
   }
+  [[nodiscard]] bool unverified_extent() const
+  {
+    return _unverified_extent;
+  }
   [[nodiscard]] bool ambiguous() const
   {
     return _ambiguous;
@@ -80,7 +100,9 @@ private:
   [[nodiscard]] std::vector<std::int32_t> _build_prompt() const;
   void _commit(const Word& word);
   yx::Result<std::vector<Word>> _decode_words(std::span<const float> audio, std::uint64_t base,
-                                              Speech speech, bool replay = false);
+                                              Speech speech,
+                                              DecodePurpose purpose = DecodePurpose::primary);
+  yx::Result<std::vector<Word>> _recover_tail(std::vector<Word> words, Speech speech);
   yx::Result<void> _seal(Speech speech, bool final);
   yx::Result<void> _merge(std::vector<Word> words, std::uint64_t next_base, bool final);
 };
