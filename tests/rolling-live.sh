@@ -31,7 +31,7 @@ export PATH="$root/bin:$PATH"
 export ASRYX_TEST_AUDIO="$audio"
 export ASRYX_TEST_WRITTEN="$root/written"
 export ASRYX_TEST_CLIPBOARD="$root/clipboard"
-session="$XDG_RUNTIME_DIR/asryx"
+session="$HOME/.local/state/asryx/sessions/active"
 
 cleanup() {
   if [[ -e "$root/stream.pid.saved" ]]; then
@@ -95,7 +95,7 @@ chmod +x "$root/bin/"*
 
 # Before stop, at least one speech window must already have been decoded.
 deadline=$((SECONDS + 180))
-until [[ -f "$ASRYX_TEST_WRITTEN" ]] && grep -q '^rolling: decoded ' "$session/stream.err"; do
+until [[ -f "$ASRYX_TEST_WRITTEN" ]] && [[ -s "$session/transcript.txt" ]]; do
   if [[ -f "$session/stream.failed" ]]; then
     cat "$session/stream.failed" >&2
     exit 1
@@ -115,8 +115,8 @@ if [[ "$mode" != normal ]]; then
       mv -- "$root/worker-only" "$session/stream.pid"
       mv -- "$session/rec.pid" "$root/rec.pid.saved"
       ;;
-    recorder-exit) kill -TERM "$(cat "$session/rec.pid")" ;;
-    recorder-crash) kill -KILL "$(cat "$session/rec.pid")" ;;
+    recorder-exit) kill -TERM "$(cut -d " " -f 1 "$session/rec.pid")" ;;
+    recorder-crash) kill -KILL "$(cut -d " " -f 1 "$session/rec.pid")" ;;
   esac
   deadline=$((SECONDS + 180))
   until grep -q '^rolling: recorder unavailable;' "$session/stream.err"; do
@@ -138,17 +138,21 @@ fi
 [[ "$("$binary" status)" == idle ]]
 [[ -s "$ASRYX_TEST_CLIPBOARD" ]]
 [[ ! -e "$session/stream.pid" ]]
-[[ ! -e "$session/rec.wav" ]]
+[[ ! -e "$session" ]]
 
 if [[ "$mode" == recorder-exit || "$mode" == recorder-crash ]]; then
   shopt -s nullglob
-  retained_wav=("$session"/interrupted-*.wav)
-  retained_text=("$session"/interrupted-*.txt)
-  [[ ${#retained_wav[@]} -eq 1 && ${#retained_text[@]} -eq 1 ]]
-  cmp -- "${retained_text[0]}" "$ASRYX_TEST_CLIPBOARD"
-  grep -q 'recorder exited before stop' "$session/error.log"
+  retained=("${session%/*}"/????-??-??_??-??-??*)
+  [[ ${#retained[@]} -eq 1 ]]
+  retained_wav=("${retained[0]}/recording.wav")
+  python3 - "$ASRYX_TEST_CLIPBOARD" "${retained[0]}/transcript.txt" <<'PYTEXT'
+import pathlib
+import sys
+assert pathlib.Path(sys.argv[1]).read_text().strip() == pathlib.Path(sys.argv[2]).read_text().strip()
+PYTEXT
+  grep -q 'recorder exited before stop' "${retained[0]}/error.log"
   if [[ "$mode" == recorder-crash ]]; then
-    grep -q 'recovered available PCM' "$session/error.log"
+    grep -q 'recovered available PCM' "${retained[0]}/error.log"
     # The killed writer never captured its final 200 ms. Compare only the
     # samples it actually wrote, and leave the retained original unchanged.
     python3 - "$audio" "$root/expected-audio.wav" "${retained_wav[0]}" <<'PY'

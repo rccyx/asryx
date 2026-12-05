@@ -6,14 +6,22 @@ if [[ $# -ne 2 ]]; then
   exit 2
 fi
 
+binary="$(realpath "$1")"
 runtime_root="$(mktemp -d)"
 trap 'rm -rf -- "$runtime_root"' EXIT
-session="$runtime_root/asryx"
-mkdir "$session"
-cp -- "$2" "$session/rec.wav"
+model_dir="$HOME/.local/share/asryx/models"
+mkdir -p "$runtime_root/home/.local/share/asryx"
+ln -s "$model_dir" "$runtime_root/home/.local/share/asryx/models"
+if [[ -f "$HOME/.asryx.conf" ]]; then
+  cp -- "$HOME/.asryx.conf" "$runtime_root/home/.asryx.conf"
+fi
+export HOME="$runtime_root/home"
+session="$HOME/.local/state/asryx/sessions/active"
+mkdir -p "$session"
+cp -- "$2" "$session/recording.wav"
 touch "$session/stream.finish"
 
-if ! XDG_RUNTIME_DIR="$runtime_root" "$1" transcription-worker; then
+if ! "$binary" transcription-worker; then
   if [[ -f "$session/stream.failed" ]]; then
     cat "$session/stream.failed" >&2
   fi
@@ -25,5 +33,5 @@ if [[ ! -f "$session/stream.done" ]]; then
   exit 1
 fi
 
-cat "$session/stream.txt"
+cat "$session/transcript.txt"
 printf '\n'
