@@ -17,8 +17,7 @@ ASRYX_MODELS_DIR_REL="${ASRYX_SHARE_DIR_REL}/models"
 ASRYX_ASRYX_BIN_REL=".local/bin/asryx"
 ASRYX_WHISPER_DIR_REL="${ASRYX_DEPS_DIR_REL}/whisper.cpp"
 ASRYX_LIBASSERT_DIR_REL="${ASRYX_DEPS_DIR_REL}/libassert"
-ASRYX_RUNTIME_DIR_NAME="asryx"
-ASRYX_RUNTIME_TMP_ROOT="/tmp"
+ASRYX_STATE_DIR_REL=".local/state/asryx"
 
 _asryx_home_path() {
   printf '%s/%s\n' "${HOME}" "$1"
@@ -26,8 +25,4 @@ _asryx_home_path() {
 
 _asryx_config_path() {
   _asryx_home_path "${ASRYX_CONFIG_FILE}"
-}
-
-_asryx_runtime_fallback_dir() {
-  printf '%s/%s-%s\n' "${ASRYX_RUNTIME_TMP_ROOT}" "${ASRYX_RUNTIME_DIR_NAME}" "$(id -u)"
 }

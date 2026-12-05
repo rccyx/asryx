@@ -15,12 +15,8 @@ main() {
     "$(_asryx_home_path "${ASRYX_ASRYX_BIN_REL}")"
     "$(_asryx_home_path "${ASRYX_SHARE_DIR_REL}")"
     "$(_asryx_config_path)"
-    "$(_asryx_runtime_fallback_dir)"
+    "$(_asryx_home_path "${ASRYX_STATE_DIR_REL}")"
   )
-
-  if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
-    owned+=("${XDG_RUNTIME_DIR}/${ASRYX_RUNTIME_DIR_NAME}")
-  fi
 
   local path=""
   for path in "${owned[@]}"; do
