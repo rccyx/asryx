@@ -39,16 +39,38 @@ std::string _normalize(std::string_view text)
   return result;
 }
 
-bool _matches(const Word& old, const Word& next)
+struct AlignmentWord
 {
+  const Word* word;
+  std::string normalized;
+  std::uint64_t midpoint;
+};
+
+std::vector<AlignmentWord> _prepare(std::span<const Word> words)
+{
+  std::vector<AlignmentWord> prepared;
+  prepared.reserve(words.size());
+  for (const auto& word : words) {
+    prepared.push_back({&word, _normalize(word.text), _midpoint(word)});
+  }
+  return prepared;
+}
+
+std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right)
+{
+  const auto& old = *left.word;
+  const auto& next = *right.word;
   if (old.begin > next.end + TOLERANCE || next.begin > old.end + TOLERANCE) {
-    return false;
+    return 0;
   }
-  if (old.timed && next.timed && _distance(_midpoint(old), _midpoint(next)) > TOLERANCE) {
-    return false;
+  const auto distance = old.timed && next.timed ? _distance(left.midpoint, right.midpoint) : 0;
+  if (distance > TOLERANCE) {
+    return 0;
   }
-  const auto normalized = _normalize(old.text);
-  return old.text == next.text || (!normalized.empty() && normalized == _normalize(next.text));
+  if (old.text != next.text && (left.normalized.empty() || left.normalized != right.normalized)) {
+    return 0;
+  }
+  return static_cast<std::int64_t>(1'000'000 - distance);
 }
 
 using Match = std::pair<std::size_t, std::size_t>;
@@ -57,6 +79,11 @@ using Match = std::pair<std::size_t, std::size_t>;
 // omission, or substitution; a matching anchor does not authorize deleting it.
 std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
 {
+  if (old.empty() || next.empty()) {
+    return {};
+  }
+  const auto left = _prepare(old);
+  const auto right = _prepare(next);
   const auto stride = next.size() + 1;
   std::vector<std::int64_t> scores((old.size() + 1) * stride);
   const auto score = [&](std::size_t i, std::size_t j) -> std::int64_t& {
@@ -65,24 +92,14 @@ std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
   for (std::size_t i = old.size(); i-- > 0;) {
     for (std::size_t j = next.size(); j-- > 0;) {
       score(i, j) = std::max(score(i + 1, j), score(i, j + 1));
-      if (_matches(old[i], next[j])) {
-        const auto distance =
-            old[i].timed && next[j].timed
-                ? std::min(TOLERANCE, _distance(_midpoint(old[i]), _midpoint(next[j])))
-                : 0;
-        const auto weight = static_cast<std::int64_t>(1'000'000 - distance);
+      if (const auto weight = _weight(left[i], right[j]); weight != 0) {
         score(i, j) = std::max(score(i, j), weight + score(i + 1, j + 1));
       }
     }
   }
   std::vector<Match> matches;
   for (std::size_t i = 0, j = 0; i < old.size() && j < next.size();) {
-    if (_matches(old[i], next[j])) {
-      const auto distance =
-          old[i].timed && next[j].timed
-              ? std::min(TOLERANCE, _distance(_midpoint(old[i]), _midpoint(next[j])))
-              : 0;
-      const auto weight = static_cast<std::int64_t>(1'000'000 - distance);
+    if (const auto weight = _weight(left[i], right[j]); weight != 0) {
       if (score(i, j) == weight + score(i + 1, j + 1)) {
         matches.emplace_back(i++, j++);
         continue;
