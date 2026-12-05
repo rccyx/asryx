@@ -67,7 +67,6 @@ yx::Result<void> deliver(const DeliveryInput& input)
     }
     return session::retain(runtime_dir).transform([](const std::filesystem::path& path) {
       std::cerr << "session retained: " << path << '\n';
-      yx::ignore_failure(engine::send_notification("copied; review retained session"));
     });
   };
   const auto copied = engine::copy_to_clipboard(output);
@@ -76,7 +75,7 @@ yx::Result<void> deliver(const DeliveryInput& input)
   }
 
   if (!*copied) {
-    return yx::fail(yx::ErrorCode::clipboard, "clipboard copy failed; transcript was not copied");
+    return yx::fail(yx::ErrorCode::clipboard, "clipboard copy failed (transcript was not copied)");
   }
 
   if (config.pipe_to.empty()) {
@@ -91,8 +90,8 @@ yx::Result<void> deliver(const DeliveryInput& input)
   }
 
   if (!*piped) {
-    std::cerr << "pipe target failed; transcript was copied to clipboard\n";
-    YX_TRY(session::write_log(runtime_dir, "warning: pipe target failed; transcript copied\n"));
+    std::cerr << "pipe target failed (transcript was copied to clipboard)\n";
+    YX_TRY(session::write_log(runtime_dir, "warning: pipe target failed (transcript copied)\n"));
     YX_TRY(saved, session::retain(runtime_dir));
     std::cerr << "session retained: " << saved << '\n';
     yx::ignore_failure(

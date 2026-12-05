@@ -89,7 +89,8 @@ yx::Result<void> _deliver(const Path& dir)
     std::string warning;
     std::getline(warnings, warning);
     if (std::filesystem::exists(dir / "stream.interrupted")) {
-      warning = "recorder exited before stop; " + warning;
+      warning = warning.empty() ? "recorder exited before stop"
+                                : "recorder exited before stop. " + warning;
     }
     YX_TRY(
         session::write_log(dir, "warning: " + warning + "\n" + session::recorder_error_text(dir)));
@@ -173,7 +174,7 @@ yx::Result<void> cancel_worker(const Path& dir)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (_worker_pid(dir) == pid) {
-      return yx::fail(yx::ErrorCode::process, "rolling worker did not exit; session retained");
+      return yx::fail(yx::ErrorCode::process, "rolling worker did not exit (recording preserved)");
     }
   }
   return yx::ok();
@@ -234,7 +235,7 @@ yx::Result<int> run_worker()
                       "cannot publish rolling failure: " + error.message());
     }
     yx::ignore_failure(
-        engine::send_notification("rolling transcription failed; recording retained"));
+        engine::send_notification(std::string(constants::notifications::transcription_failed)));
     return yx::ok(1);
   }
   if (!transcript->warning.empty()) {

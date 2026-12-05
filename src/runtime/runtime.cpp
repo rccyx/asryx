@@ -81,7 +81,7 @@ void _handle_runtime_error(const std::filesystem::path& runtime_dir, const yx::E
         const auto stopped = engine::stop_recording(*recorder);
         if (!stopped || !*stopped) {
           yx::ignore_failure(session::write_log(
-              runtime_dir, content.str() + "\nrecorder still running; session retained\n"));
+              runtime_dir, content.str() + "\nrecorder still running (recording preserved)\n"));
           yx::ignore_failure(engine::send_notification(_notification_for(error)));
           yx::ignore_failure(session::release_lock(runtime_dir));
           return;
@@ -96,7 +96,7 @@ void _handle_runtime_error(const std::filesystem::path& runtime_dir, const yx::E
         std::cerr << "session retained: " << archive->string() << '\n';
       }
       else {
-        std::cerr << archive.error().message << "; session retained: " << runtime_dir << '\n';
+        std::cerr << archive.error().message << "\nsession retained: " << runtime_dir << '\n';
       }
     }
     else {
