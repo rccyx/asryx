@@ -1,3 +1,4 @@
+#include "constants/constants.hpp"
 #include "platform/fs.hpp"
 #include "platform/process.hpp"
 #include "runtime/context.hpp"
@@ -45,6 +46,9 @@ void _completed_worker_uses_existing_delivery()
   ASSERT(runtime_test::state().stop_calls == 1);
   ASSERT(runtime_test::state().transcribe_calls == 0);
   ASSERT(runtime_test::state().copied_text == "rolling transcript");
+  ASSERT(runtime_test::state().notification_calls == 1);
+  ASSERT(runtime_test::state().last_notification == constants::notifications::transcription_copied);
+  ASSERT(!std::filesystem::exists(runtime_test::runtime_dir()));
   ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
   runtime_test::assert_lock_released();
 }
@@ -65,6 +69,8 @@ void _interrupted_session_delivers_instead_of_starting_a_new_recording()
   ASSERT(runtime_test::state().transcribe_calls == 0);
   ASSERT(runtime_test::state().clipboard_calls == 1);
   ASSERT(runtime_test::state().copied_text == "captured prefix");
+  ASSERT(runtime_test::state().notification_calls == 1);
+  ASSERT(runtime_test::state().last_notification == constants::notifications::transcription_copied);
   ASSERT(runtime_test::runtime_status() == "idle");
   ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
   const auto retained = runtime_test::retained_session();
@@ -194,6 +200,8 @@ void _warning_delivers_partial_text_but_retains_audio()
   runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
   runtime_test::toggle_runtime();
   ASSERT(runtime_test::state().copied_text == "captured prefix");
+  ASSERT(runtime_test::state().notification_calls == 1);
+  ASSERT(runtime_test::state().last_notification == constants::notifications::transcription_copied);
   const auto saved = runtime_test::retained_session();
   ASSERT(runtime_test::read_text(saved / "recording.wav") == "fake wav\n");
   ASSERT(runtime_test::read_text(saved / "error.log").find("no words recovered") !=

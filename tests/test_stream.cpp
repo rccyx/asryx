@@ -12,6 +12,7 @@ namespace {
 
 namespace rolling = engine::transcription::rolling;
 using Words = std::vector<rolling::Word>;
+using Purpose = rolling::DecodePurpose;
 
 yx::Result<rolling::Speech> _continuous(std::span<const float> audio)
 {
@@ -32,7 +33,7 @@ void _three_hours_of_continuous_speech_preserves_repeated_words()
   constexpr std::uint64_t DURATION = std::uint64_t{3} * 60 * 60;
   std::uint64_t decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t>, rolling::Speech) {
+      [&](std::span<const float> audio, std::span<const std::int32_t>, rolling::Speech, Purpose) {
         ++decodes;
         ASSERT(audio.size() <= rolling::LIMIT);
         const auto start = static_cast<std::uint64_t>(audio.front());
@@ -72,7 +73,7 @@ void _seals_on_silence_and_does_not_decode_overlap_twice()
 {
   int decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t>, rolling::Speech) {
+      [&](std::span<const float> audio, std::span<const std::int32_t>, rolling::Speech, Purpose) {
         ++decodes;
         ASSERT(audio.size() == rolling::TARGET);
         return yx::ok(Words{
@@ -99,7 +100,7 @@ void _overlap_reconciles_shifted_timestamps_and_carries_only_stable_context()
 {
   int decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float>, std::span<const std::int32_t> prompt, rolling::Speech) {
+      [&](std::span<const float>, std::span<const std::int32_t> prompt, rolling::Speech, Purpose) {
         ++decodes;
         if (decodes == 1) {
           ASSERT(std::ranges::equal(prompt, std::vector<std::int32_t>{11, 12}));
@@ -134,7 +135,7 @@ void _speech_after_long_silence_survives_window_advance()
 {
   int decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t>, rolling::Speech) {
+      [&](std::span<const float> audio, std::span<const std::int32_t>, rolling::Speech, Purpose) {
         ++decodes;
         return yx::ok(Words{
             {audio.size() - rolling::RATE, audio.size(), " speech after silence"}
@@ -158,7 +159,7 @@ void _short_recording_decodes_at_finish()
 {
   int decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t>, rolling::Speech) {
+      [&](std::span<const float> audio, std::span<const std::int32_t>, rolling::Speech, Purpose) {
         ++decodes;
         ASSERT(audio.size() == rolling::RATE / 2);
         return yx::ok(Words{
@@ -179,7 +180,7 @@ void _missing_overlap_hypothesis_keeps_previous_words()
 {
   int decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech) {
+      [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech, Purpose) {
         if (++decodes == 1) {
           return yx::ok(Words{
               {28 * rolling::RATE, 29 * rolling::RATE, " previous"}
@@ -202,19 +203,19 @@ void _unmatched_negation_survives_agreeing_anchors()
 {
   int decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech) {
+      [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech, Purpose) {
         const auto sec = rolling::RATE;
         if (++decodes == 1) {
           return yx::ok(Words{
-              {26 * sec,        26 * sec + 3000, " Do"    },
-              {26 * sec + 4000, 26 * sec + 7000, " not"   },
-              {27 * sec,        28 * sec,        " deploy"}
+              {26 * sec, 26 * sec + 3000, " Do"    },
+              {27 * sec, 28 * sec,        " deploy"}
           });
         }
         return yx::ok(Words{
-            {sec,     sec + 3000, " Do"      },
-            {2 * sec, 3 * sec,    " deploy"  },
-            {5 * sec, 6 * sec,    " tomorrow"}
+            {sec,        sec + 3000, " Do"      },
+            {sec + 4000, sec + 7000, " not"     },
+            {2 * sec,    3 * sec,    " deploy"  },
+            {5 * sec,    6 * sec,    " tomorrow"}
         });
       },
       _continuous);
@@ -228,8 +229,10 @@ void _conflicting_boundary_is_replayed_with_both_sides()
   const auto sec = rolling::RATE;
   int decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t> prompt, rolling::Speech) {
+      [&](std::span<const float> audio, std::span<const std::int32_t> prompt, rolling::Speech,
+          Purpose purpose) {
         ++decodes;
+        ASSERT((purpose == Purpose::seam) == (decodes == 3));
         if (decodes == 1) {
           return yx::ok(Words{
               {0, sec, " prefix", {17}},
@@ -257,12 +260,12 @@ void _conflicting_boundary_is_replayed_with_both_sides()
   ASSERT(decodes == 3);
 }
 
-void _unresolved_boundary_preserves_a_coherent_hypothesis_and_reports_warning()
+void _tied_boundary_preserves_a_coherent_hypothesis()
 {
   const auto sec = rolling::RATE;
   int decodes = 0;
   rolling::Processor processor(
-      [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech) {
+      [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech, Purpose) {
         if (++decodes == 1) {
           return yx::ok(Words{
               {27 * sec, 28 * sec, " production"}
@@ -270,7 +273,8 @@ void _unresolved_boundary_preserves_a_coherent_hypothesis_and_reports_warning()
         }
         if (decodes == 2) {
           return yx::ok(Words{
-              {2 * sec, 3 * sec, " staging"}
+              {2 * sec, 3 * sec, " staging"},
+              {5 * sec, 6 * sec, " final"  }
           });
         }
         return yx::ok(Words{
@@ -281,8 +285,9 @@ void _unresolved_boundary_preserves_a_coherent_hypothesis_and_reports_warning()
   ASSERT(processor.append(std::vector<float>(31 * sec)).has_value());
   const auto transcript = processor.finish();
   ASSERT(transcript.has_value());
-  ASSERT(*transcript == " staging" || *transcript == " production");
+  ASSERT(*transcript == " staging final" || *transcript == " production final");
   ASSERT(processor.ambiguous());
+  ASSERT(!processor.missing_speech());
   ASSERT(decodes == 3);
 }
 
@@ -302,7 +307,7 @@ void _collapsed_tail_timestamps_do_not_duplicate_a_matching_phrase()
       {25 * sec, 31 * sec, " do",      {}, false},
       {25 * sec, 31 * sec, " more",    {}, false}
   };
-  const auto seam = rolling::reconcile(old, next, 27 * sec);
+  const auto seam = rolling::reconcile(old, next, 27 * sec, 30 * sec);
   ASSERT(seam.words.size() == 5);
   ASSERT(seam.words.back().text == " more");
   ASSERT(!seam.ambiguous);
@@ -311,7 +316,7 @@ void _collapsed_tail_timestamps_do_not_duplicate_a_matching_phrase()
 void _decode_failure_is_propagated()
 {
   rolling::Processor processor(
-      [](std::span<const float>, std::span<const std::int32_t>, rolling::Speech)
+      [](std::span<const float>, std::span<const std::int32_t>, rolling::Speech, Purpose)
           -> yx::Result<Words> { return yx::fail(yx::ErrorCode::transcription, "decode failed"); },
       _continuous);
   const std::vector<float> samples(rolling::LIMIT);
@@ -333,7 +338,7 @@ void run_test_stream()
   _missing_overlap_hypothesis_keeps_previous_words();
   _unmatched_negation_survives_agreeing_anchors();
   _conflicting_boundary_is_replayed_with_both_sides();
-  _unresolved_boundary_preserves_a_coherent_hypothesis_and_reports_warning();
+  _tied_boundary_preserves_a_coherent_hypothesis();
   _collapsed_tail_timestamps_do_not_duplicate_a_matching_phrase();
   _decode_failure_is_propagated();
   std::cout << "test_stream passed\n";
