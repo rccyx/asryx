@@ -32,6 +32,7 @@ struct Speech
   double seconds;
 };
 
+using Standalone = std::function<yx::Result<std::string>(std::span<const float>)>;
 using Inspect = std::function<yx::Result<Speech>(std::span<const float>)>;
 using Decode = std::function<yx::Result<std::vector<Word>>(std::span<const float>,
                                                            std::span<const std::int32_t>, Speech)>;
@@ -41,6 +42,7 @@ class Processor final
 private:
   Decode _decode;
   Inspect _inspect;
+  Standalone _standalone;
   std::vector<std::int32_t> _base_prompt;
   std::vector<std::int32_t> _history;
   std::vector<float> _left_context;
@@ -53,12 +55,22 @@ private:
   std::uint64_t _next_check = TARGET;
   bool _sealed = false;
   bool _ambiguous = false;
+  bool _missing_speech = false;
 
 public:
-  explicit Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt = {});
+  explicit Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt = {},
+                     Standalone standalone = {});
   yx::Result<void> append(std::span<const float> samples);
   yx::Result<std::string> finish();
   std::string take_committed();
+  [[nodiscard]] std::uint64_t audio_end() const
+  {
+    return _base + _audio.size();
+  }
+  [[nodiscard]] bool missing_speech() const
+  {
+    return _missing_speech;
+  }
   [[nodiscard]] bool ambiguous() const
   {
     return _ambiguous;

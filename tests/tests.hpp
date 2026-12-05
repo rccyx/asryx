@@ -9,6 +9,7 @@ void run_test_lock();
 void run_test_process();
 void run_test_runtime();
 void run_test_stream();
+void run_test_stream_coverage();
 void run_test_stream_lifecycle();
 void run_test_follow();
 

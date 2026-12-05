@@ -59,6 +59,8 @@ void _three_hours_of_continuous_speech_preserves_repeated_words()
   const auto transcript = processor.finish();
   ASSERT(transcript.has_value());
   ASSERT(decodes == 432);
+  ASSERT(processor.audio_end() == DURATION * rolling::RATE);
+  ASSERT(!processor.missing_speech());
   std::string expected;
   for (std::uint64_t i = 0; i < DURATION; ++i) {
     expected += " go";
@@ -88,6 +90,8 @@ void _seals_on_silence_and_does_not_decode_overlap_twice()
   const auto transcript = processor.finish();
   ASSERT(transcript.has_value());
   ASSERT(*transcript == " first last");
+  ASSERT(processor.audio_end() == rolling::TARGET);
+  ASSERT(processor.finish().value().empty());
   ASSERT(decodes == 1);
 }
 
@@ -145,6 +149,8 @@ void _speech_after_long_silence_survives_window_advance()
   const auto transcript = processor.finish();
   ASSERT(transcript.has_value());
   ASSERT(*transcript == " speech after silence");
+  ASSERT(processor.audio_end() == 61 * rolling::RATE);
+  ASSERT(!processor.missing_speech());
   ASSERT(decodes == 1);
 }
 

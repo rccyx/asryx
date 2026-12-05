@@ -3,6 +3,7 @@
 #include "engine/transcription/rolling/reconcile.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <iterator>
 #include <utility>
@@ -20,9 +21,11 @@ constexpr std::size_t MAX_CONTEXT_TOKENS = 224;
 
 } // namespace
 
-Processor::Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt)
+Processor::Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt,
+                     Standalone standalone)
     : _decode(std::move(decode))
     , _inspect(std::move(inspect))
+    , _standalone(std::move(standalone))
     , _base_prompt(std::move(base_prompt))
 {
   _audio.reserve(LIMIT);
@@ -128,10 +131,15 @@ yx::Result<void> Processor::_seal(Speech speech, bool final)
   std::vector<Word> words;
   if (speech.end != 0) {
     YX_TRY(decoded, _decode_words(_audio, _base, speech));
+    _missing_speech = _missing_speech || std::ranges::all_of(decoded, [](const Word& word) {
+                        return std::ranges::all_of(
+                            word.text, [](unsigned char ch) { return std::isspace(ch) != 0; });
+                      });
     words = std::move(decoded);
   }
   YX_TRY(_merge(std::move(words), next_base, final));
   if (final) {
+    _base = window_end;
     _audio.clear();
     return yx::ok();
   }
@@ -194,11 +202,22 @@ yx::Result<void> Processor::append(std::span<const float> samples)
 
 yx::Result<std::string> Processor::finish()
 {
+  // No seam exists before the first seal. Preserve the original VAD-enabled
+  // whole-buffer decode for this bounded recording, using the loaded model.
+  if (!_sealed && !_audio.empty() && _standalone) {
+    YX_TRY(text, _standalone(_audio));
+    _base += _audio.size();
+    _audio.clear();
+    return yx::ok(std::move(text));
+  }
   // The retained overlap alone is already decoded. Do not infer it again.
   if (_sealed && _audio.size() == _retained) {
     for (const auto& word : _pending) {
       _commit(word);
     }
+    _pending.clear();
+    _base += _audio.size();
+    _audio.clear();
   }
   else if (!_audio.empty()) {
     const auto speech = _inspect(_audio);
@@ -210,7 +229,7 @@ yx::Result<std::string> Processor::finish()
       return std::unexpected(done.error());
     }
   }
-  return yx::ok(std::move(_committed));
+  return yx::ok(take_committed());
 }
 
 } // namespace engine::transcription::rolling

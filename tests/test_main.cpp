@@ -70,6 +70,7 @@ int main(int argc, char* argv[])
     run_test_process();
     run_test_runtime();
     run_test_stream();
+    run_test_stream_coverage();
     run_test_stream_lifecycle();
     run_test_follow();
 
