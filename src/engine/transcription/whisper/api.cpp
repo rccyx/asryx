@@ -190,8 +190,22 @@ bool transcribe(const TranscribeInput& input)
 {
   whisper_context* const ctx = input.ctx->_state->ctx.get();
   auto params = _transcription_params(input, ctx);
-  return whisper_full(ctx, params, input.samples.data(), static_cast<int>(input.samples.size())) ==
-         0;
+  if (input.timings != nullptr) {
+    whisper_reset_timings(ctx);
+  }
+  const bool success =
+      whisper_full(ctx, params, input.samples.data(), static_cast<int>(input.samples.size())) == 0;
+  if (input.timings != nullptr) {
+    const std::unique_ptr<whisper_timings> timings(whisper_get_timings(ctx));
+    if (timings) {
+      *input.timings = {.encode_ms = timings->encode_ms,
+                        .decode_ms = timings->decode_ms,
+                        .prompt_ms = timings->prompt_ms,
+                        .batchd_ms = timings->batchd_ms,
+                        .sample_ms = timings->sample_ms};
+    }
+  }
+  return success;
 }
 
 std::string read_output(const Context& ctx)

@@ -49,6 +49,15 @@ private:
   std::unique_ptr<_context_state> _state;
 };
 
+struct Timings
+{
+  float encode_ms = 0.0F;
+  float decode_ms = 0.0F;
+  float prompt_ms = 0.0F;
+  float batchd_ms = 0.0F;
+  float sample_ms = 0.0F;
+};
+
 struct TranscribeInput
 {
   Context* ctx;
@@ -60,6 +69,7 @@ struct TranscribeInput
   bool fast_decode = false;
   bool token_timestamps = false;
   std::span<const std::int32_t> prompt_tokens{};
+  Timings* timings = nullptr;
 };
 
 struct SpeechInput
@@ -76,6 +86,12 @@ bool transcribe(const TranscribeInput& input);
 std::string read_output(const Context& ctx);
 std::vector<Word> read_words(const Context& ctx);
 double detected_speech_seconds(const SpeechInput& input);
+enum class SpeechMode
+{
+  rolling,
+  standard,
+};
+
 struct SpeechActivity
 {
   std::size_t end;
@@ -95,14 +111,15 @@ public:
 private:
   explicit VadContext(std::unique_ptr<_vad_state> state);
   friend yx::Result<VadContext> load_vad_context(const std::string& model_path);
-  friend yx::Result<SpeechActivity> speech_activity(const VadContext& ctx,
-                                                    std::span<const float> samples);
+  friend yx::Result<SpeechActivity>
+  speech_activity(const VadContext& ctx, std::span<const float> samples, SpeechMode mode);
 
   std::unique_ptr<_vad_state> _state;
 };
 
 yx::Result<VadContext> load_vad_context(const std::string& model_path);
-yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples);
+yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples,
+                                           SpeechMode mode = SpeechMode::rolling);
 
 } // namespace engine::transcription::whisper
 

@@ -103,11 +103,19 @@ yx::Result<VadContext> load_vad_context(const std::string& model_path)
   return yx::ok(VadContext(std::move(state)));
 }
 
-yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples)
+yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples,
+                                           SpeechMode mode)
 {
+  // Digital silence contains no speech. Avoid a neural-network pass without
+  // applying an amplitude threshold that could discard quiet words.
+  if (std::ranges::all_of(samples, [](float sample) { return sample == 0.0F; })) {
+    return yx::ok(SpeechActivity{.end = 0, .seconds = 0.0});
+  }
   auto params = whisper_vad_default_params();
-  params.min_speech_duration_ms = 100;
-  params.min_silence_duration_ms = 300;
+  if (mode == SpeechMode::rolling) {
+    params.min_speech_duration_ms = 100;
+    params.min_silence_duration_ms = 300;
+  }
   const _vad_segments segments(whisper_vad_segments_from_samples(
       ctx._state->ctx.get(), params, samples.data(), static_cast<int>(samples.size())));
   if (!segments) {
