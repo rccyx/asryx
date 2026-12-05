@@ -1,3 +1,4 @@
+# asryx
 
 <p align="center">
   <a href="./assets/demo.gif">
@@ -41,6 +42,9 @@ When done, hit `Alt + W` again, it launches, stops recording, feeds the audio bu
 
 Optional [advanced options](#advanced) also exists (GPU acceleration, quantization, build tuning). Comes with caveats though.
 
+## Architecture 
+<img width="1600" height="1612" alt="image" src="https://github.com/user-attachments/assets/82f42591-afcf-489c-9609-499d1f3c2edb" />
+
 ## My issues with the ecosystem
 
 ### One
@@ -71,7 +75,7 @@ An many more questions.
 So, the codebase is written in a way that's easily parseable (reads like pseudocode + no 3k LOC files doing 50 different things).
 
 <details>
-<summary><strong>Plus, here's the mechanism explaining why I made it and how everything works</strong></summary>
+<summary><strong>Plus, here's the mechanism explaining why and how everything works</strong></summary>
 
 <br/>
 
@@ -111,9 +115,11 @@ The binary starts when you invoke it, performs one operation, and exits.
 asryx
 ```
 
-On the first press, it starts recording and transcribes audio while you speak.
+On the first press, it starts recording and exits.
 
-On the second press, it stops the recorder and delivers the transcript after the worker finishes the remaining audio.
+Meaning, while you're talking, `asryx` itself isn't running. Only the native recorder remains, that's `pw-record` or `arecord`.
+
+On the second press, it stops recording, loads the weights into memory (base.en, large-v1, etc + VAD), transcribes the captured audio, delivers the result, cleans the session, and exits again.
 
 ## Runtime and locking
 
@@ -128,39 +134,57 @@ Also, a dead process can't leave the application permanently stuck in a bad stat
 Every active transcription session is under:
 
 ```text
-~/.local/state/asryx/sessions/active/
+$XDG_RUNTIME_DIR/asryx
 ```
 
-A kernel file lock at `~/.local/state/asryx/sessions/lock` serializes hotkey
-operations and releases automatically when the owner exits. Recorder and
-worker identities include the process start time and boot ID.
+If `$XDG_RUNTIME_DIR` is unavailable, it defaults to:
+
+```text
+/tmp/asryx-$UID
+```
+
+The runtime uses an atomic directory lock:
+
+```text
+lock/
+lock/pid
+```
+
+Why?
+
+Because creating a directory is an atomic filesystem operation. When several invocations arrive at the same time, only one can create `lock/` and become the active operation (guaranteed by the kernel).
+
+The winner writes its PID to `lock/pid`.
+
+The others inspect that PID. If its owner is still alive, they exit without touching the active session. If the owner is dead, the lock is stale, so it's removed and reclaimed.
 
 ## Runtime files (Session files)
 
-| File | Purpose |
-| --- | --- |
-| `recording.wav` | Original captured PCM audio. |
-| `transcript.txt` | Stable rolling transcript, appended as windows finish. |
-| `rec.pid` / `stream.pid` | Recorder and worker identities. |
-| `rec.err` / `stream.err` | Recorder and worker diagnostics. |
-| `state` / `cancel` | Session state and cancellation request. |
-| `error.log` | Failure details. |
+A session may contain:
 
-Successful delivery and cancellation delete the session. Failures retain
-the original WAV and any transcript in a timestamped sibling directory.
-On the next recording, archives older than 10 days are removed.
-See [rolling transcription](docs/rolling.md).
+| File        | Purpose                                                              |
+| ----------- | -------------------------------------------------------------------- |
+| `lock/`     | Prevents two operations from controlling the session simultaneously. |
+| `lock/pid`  | Identifies the `asryx` process that owns the current operation.      |
+| `rec.pid`   | Identifies the active PipeWire or ALSA recorder.                     |
+| `rec.wav`   | Contains the temporary captured audio.                               |
+| `rec.err`   | Captures errors written by the recorder.                             |
+| `state`     | Records whether the session is recording or transcribing.            |
+| `cancel`    | Requests that active inference abort.                                |
+| `error.log` | Preserves the actual failure when something goes wrong.              |
+
+All of these files are disposable session state, except `error.log`, since it's retained after a failure so the evidence doesn't disappear with the cleanup and you know what happened.
 
 ## Recording and transcription
 
-The first invocation retains any abandoned payload from an older dead session, reads the configuration, checks that the selected models are installed, and starts a native recorder.
+The first invocation cleans any abandoned payload from an older dead session, reads the configuration, checks that the selected models are installed, and starts a native recorder.
 
 PipeWire is preferred. ALSA is the fallback.
 
 The recorder writes a normal 16 kHz mono PCM WAV file to:
 
 ```text
-recording.wav
+rec.wav
 ```
 
 Its PID goes into `rec.pid`, its errors go into `rec.err`, and the session flips to a `recording` state.
@@ -193,7 +217,9 @@ The parser verifies that the file is a structurally valid stream, finds its form
 
 The implementation is strict (doesn't feed partially written, truncated, empty, or incorrectly aligned audio).
 
-The background worker initializes one Whisper context and decodes sealed windows as the recording grows. The second press drains the remaining audio and delivers the accumulated transcript.
+On the second press, after the WAV has been validated and decoded, it initializes a Whisper context directly inside the current process.
+
+There is no IPC layer and no client/server boundary, it's all in process.
 
 One inference backend is selected when the binary is compiled:
 
@@ -205,7 +231,7 @@ Vulkan
 
 The CPU build chooses a bounded thread count based on the machine instead of consuming every logical core it can find. GPU builds use the selected GPU backend with a smaller CPU helper pool.
 
-After a successful transcription and delivery, `recording.wav` is deleted along with the rest of the disposable session unless an interruption or unresolved seam requires recovery.
+After a successful transcription and delivery, `rec.wav` is deleted along with the rest of the disposable session.
 
 ### VAD safety net
 
@@ -271,7 +297,7 @@ Quite a refresher from exceptions to say the least.
 
 Also, there's a bit of perf gains here, since errors are handled at compile-time as value types rather than runtime exceptions, keeping the execution path extremely tight.
 
-Every failure is known. Been running this for a long time at this point, never seen a failure. But in the rare case it happens there's a log file `~/.local/state/asryx/sessions/<timestamp>/error.log` that shows the failure.
+Every failure is known. Been running this for a long time at this point, never seen a failure. But in the rare case it happens there's a log file `$XDG_RUNTIME_DIR/asryx/error.log` that shows the failure.
 
 Every step is accounted for. So you know exactly what happened in case it happens.
 
@@ -305,7 +331,7 @@ yx::Result<TranscriptionContext> _build_context(const std::filesystem::path& run
 Failures are classified into useful notifications, while the real internal error is written to:
 
 ```text
-~/.local/state/asryx/sessions/<timestamp>/error.log
+$XDG_RUNTIME_DIR/asryx/error.log
 ```
 
 If the recorder produced anything in `rec.err`, that output is included too.
@@ -351,13 +377,11 @@ flowchart LR
 
 ### Three
 
-I don't want to deal with Python venv hell or run containers. 
-
-Nor do I want a CLI with 70 flags to memorize, a new "best" model dropping every other week from the 8th provider, or a README that requires me to weigh options for "hybrid CTC/DTC decoders, 0.6B vs 1B parameter counts, EOU detection, RNN..." I genuinely have no time for this on a Monday morning.
+I don't want to deal with Python venv hell or run containers. Nor do I want a CLI with 70 flags to memorize, a new "best" model dropping every other week from the 8th provider, or a README that requires me to weigh options for "hybrid CTC/DTC decoders, 0.6B vs 1B parameter counts, EOU detection, RNN..." I have no time for this.
 
 All I want is to press a key, talk for 15 minutes straight walking around, and have my transcription magically copied to my clipboard as fast and accurately as humanly possible, and most importantly, never break.
 
-Maybe I'll paste it later, or [pipe](https://man7.org/linux/man-pages/man2/pipe.2.html) it to another program, the unix way.
+Maybe I'll paste it later, or [pipe](https://man7.org/linux/man-pages/man2/pipe.2.html) it to another program.
 
 I don't want to read, configure, tweak anything. I just want to run one command, and it just works.
 
@@ -391,17 +415,17 @@ When you hit the toggle again, the recorder stops, the model loads instantly int
 
 When transcription finishes, the transcript is copied, the model context is released, the temporary audio is removed, and the process exits.
 
-The footprint returns back to zero.
+The footprint returns to zero.
 
 `asryx status` starts, checks the runtime, prints the result, and exits in 1.1ms (on average across 1,000 runs.)
 
 It prints either "recording", "transcribing" or "idle".
 
-So why even mention it? What's this for? 
+Why even mention it? What's this for? 
 
-This output can be used for status surfaces such as Waybar or Polybar, [control centers](https://github.com/rccyx/ctrlyx) (dropping soon), or even high frequency tmux/shell loops every few milliseconds without impacting system load or CPU thermals.
+This output can be used for status surfaces such as Waybar or Polybar, [control centers](https://github.com/rccyx/ctrlyx), or even high frequency tmux/shell loops every few milliseconds without impacting system load or CPU thermals.
 
-The control plane here is in the same low-millisecond world as classic native Linux utilities:
+The control plane here still lives in the same low-millisecond world as classic native Linux utilities:
 
 ```
 /usr/bin/true           0.22ms  (Bare-metal process spawn floor)
@@ -434,7 +458,7 @@ But size doesn't matter, my issue is bloat and unsophistication.
 
 These are usually bloated, they have to bind or rely on heavy deps, and mostly, or realistically, chosen because LLMs know Rust better than C++ with the alibi of "memory safety and cargo ecosystem", which means more supply chain attacks. `arrayref` got hit in August 2026.
 
-When I look at these codebases, I'm flabbergasted. The program does everything for everyone (LLM feature creep fatigue) which means it does nothing for no one.
+When I look at these codebases, I'm flabbergasted. The software does everything for everyone (LLM feature creep fatigue) which means it does nothing for no one.
 
 I open a file and see a single 2.5k line file with CLI dispatching, config loading, 200 lines of manual flag overrides (copy-pasted), daemon PID management, inline DSP resampling, notifications wired straight to a status bar's JSON format (hardcoded), an update checker, first launch macOS setup, and more.
 
@@ -442,7 +466,7 @@ That's all I need to know. Not even Gemini 3 Pro has enough context to understan
 
 #### Python
 
-Aside from env hell, and aside from README hell, and all the hurdles you have to go through to set it up, it takes seconds just to run `import pytorch` and initialize it into memory before touching an audio file or doing anything. By the time Python loads, `asryx` has probably finished processing a 5 second sentence (cold).
+Aside from env hell, and aside from README hell, and all the hurdles you have to go through to set it up, it takes seconds just to run `import pytorch` and initialize it into memory before touching an audio file or doing anything. By the time Python loads, `asryx` has probably finished processing a 5s sentence (cold).
 
 Also, Python `faster-whisper` and similar setups pull anywhere from 150 MB to 4 GB+ of PyTorch, CTranslate2 bindings, NumPy, and CUDA runtimes before they're even ready to run.
 
@@ -452,7 +476,7 @@ Most of these AI and transcription setups make you run a background server (API 
 
 #### SaaS
 
-No.
+I'm definitely not sending my voice to a server.
 
 ## Installation
 
@@ -524,7 +548,7 @@ Model downloads pull from [Hugging Face](https://huggingface.co/ggerganov/whispe
 
 None of this is required. 
 
-The intended UX for 99% of use cases is running `./package/install`, setting a [keybind](#keybind), and forgetting the program even exists for a year. 
+The intended UX for 99% of use cases is running `./package/install`, setting a [keybind](#keybind), and forgetting the software even exists for a year. 
 
 But just in case:
 
@@ -545,7 +569,7 @@ If you hear sound, see notifications, and have installed a non-TTY distro, you p
 > The build requires a **C++23** capable compiler and CMake >= 3.25. On old distros, install either Clang 19+ or GCC 14+ before running `./package/install`.
 
 > [!NOTE]
-> C++23 support is universal at this point. Ubuntu 26, Arch, Fedora, NixOS, or Debian Trixie automatically ship with compilers that work out of the box.
+> C++23 support is universal at this point. Ubuntu 26, Arch, Fedora, NixOS, or Debian Trixie (which is the current stable) automatically ship with compilers that work out of the box.
 
 ### Checks
 
@@ -747,7 +771,7 @@ piped and copied to clipboard.
 ```
 
 > [!NOTE]
-> If your custom pipe command fails or exits non-zero, it catches it, reports the error, and ensures the text isn't lost by keeping it in the clipboard, notifying you with `copied to clipboard (pipe failed)`.
+> If your custom pipe command fails or exits non-zero, it catches it, writes the error to the runtime `error.log`, and ensures the text isn't lost by keeping it in the clipboard, notifying you with `copied to clipboard (pipe failed)`.
 
 ## Models
 
@@ -760,35 +784,9 @@ piped and copied to clipboard.
 | large-v3-turbo     | 1.5 GiB | ~2.3 GB | ~8x            |
 | large-v1 / v2 / v3 | 2.9 GiB | ~3.9 GB | 1x             |
 
-Speed is approximate and relative to large on CPU.
+Speed is relative to large on CPU.
 
-`base.en` is the default. It starts quickly and covers the default English path.
-
-### Quantization
-
-Quantization reduces the numerical precision of a model's weights. Instead of representing weights using 16-bit floating-point numbers, we can represent them using roughly 4, 5, or 8 bits, depending on the quantization format.
-
-This reduces disk/memory consumption and potentially inference time, at the cost of some numerical precision and possibly transcription accuracy.
-
-For example, you can install `medium.en`, quantize it, and use the quantized version:
-
-```bash
-asryx --model install medium.en
-asryx --model quantize medium.en q5_0
-asryx --model use medium.en-q5_0
-```
-
-I personally run asryx on a consumer laptop without a dedicated GPU. A quantized `medium.en` is my daily driver.
-
-Test different models on your own machine though, there's no size fits all thing, each rig is different.
-
-A quantized medium model might give you substantially better transcription quality than an unquantized base model while remaining fast enough for rolling transcription.
-
-You don't need to understand neural networks to experiment with quantization. Just install a model, quantize it, use it, and see how well it performs on your hardware.
-
-See [Quantization](/docs/quantization.md) for the supported formats and further details.
-
-### Model storage
+`base.en` is the default. It starts quickly and covers the default English offline transcription path.
 
 `ggml-silero-v6.2.0.bin` is installed alongside the transcription models and used automatically for voice activity detection.
 
@@ -802,9 +800,10 @@ Examples:
 
 ```text
 ~/.local/share/asryx/models/ggml-base.en.bin
-~/.local/share/asryx/models/ggml-medium.en-q5_0.bin
 ~/.local/share/asryx/models/ggml-silero-v6.2.0.bin
 ```
+
+Want smaller/faster local copies of any of these? See [Quantization](/docs/quantization.md).
 
 ## Configuration
 
@@ -946,7 +945,7 @@ Invalid model and language values are rejected before recording starts.
 
 ## Uninstallation
 
-Your system goes back to the **exact state** it was in before you installed the project.
+Your system goes back to the **exact state** it was in **before** you touched the **project**.
 
 ```bash
 ./package/uninstall
@@ -958,7 +957,7 @@ This simply removes the owned files and folders:
 ~/.local/bin/asryx
 ~/.local/share/asryx/
 ~/.asryx.conf
-~/.local/state/asryx/
+$XDG_RUNTIME_DIR/asryx
 ```
 
 > [!NOTE]
