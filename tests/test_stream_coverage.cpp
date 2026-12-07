@@ -246,10 +246,8 @@ void _seven_minutes_fifty_seconds_preserves_exact_final_words()
         Words words;
         for (std::uint64_t i = 0; i < audio.size() / sec; ++i) {
           const auto absolute = start + i;
-          words.push_back({i * sec, (i + 1) * sec,
-                           absolute == DURATION - 2   ? " npm"
-                           : absolute == DURATION - 1 ? " provenance"
-                                                      : " word"});
+          const char* const ending = absolute == DURATION - 1 ? " provenance" : " word";
+          words.push_back({i * sec, (i + 1) * sec, absolute == DURATION - 2 ? " npm" : ending});
         }
         return yx::ok(std::move(words));
       },
@@ -265,8 +263,11 @@ void _seven_minutes_fifty_seconds_preserves_exact_final_words()
     std::ranges::fill(audio, static_cast<float>(i));
     ASSERT(processor.append(audio).has_value());
     output += processor.take_committed();
-    expected += i == DURATION - 2 ? " npm" : i == DURATION - 1 ? " provenance" : " word";
+    if (i < DURATION - 2) {
+      expected += " word";
+    }
   }
+  expected += " npm provenance";
   output += processor.finish().value();
   ASSERT(output == expected);
   ASSERT(processor.audio_end() == DURATION * sec);

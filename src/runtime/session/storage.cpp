@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 
 namespace runtime::session {
@@ -29,20 +30,22 @@ std::string _timestamp()
 
 bool _archive_name(const std::string& name)
 {
-  if (name.size() < 19) {
+  constexpr std::string_view STAMP_PATTERN = "0000-00-00_00-00-00";
+  constexpr auto STAMP_SIZE = STAMP_PATTERN.size();
+  if (name.size() < STAMP_SIZE) {
     return false;
   }
-  for (std::size_t i = 0; i < 19; ++i) {
-    const char expected = (i == 4 || i == 7 || i == 13 || i == 16) ? '-' : (i == 10 ? '_' : '0');
+  for (std::size_t i = 0; i < STAMP_SIZE; ++i) {
+    const char expected = STAMP_PATTERN[i];
     if (expected == '0' ? (name[i] < '0' || name[i] > '9') : name[i] != expected) {
       return false;
     }
   }
-  if (name.size() == 19) {
+  if (name.size() == STAMP_SIZE) {
     return true;
   }
-  return name[19] == '-' && name.size() > 20 &&
-         name.find_first_not_of("0123456789", 20) == std::string::npos;
+  return name[STAMP_SIZE] == '-' && name.size() > STAMP_SIZE + 1 &&
+         name.find_first_not_of("0123456789", STAMP_SIZE + 1) == std::string::npos;
 }
 
 } // namespace

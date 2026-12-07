@@ -51,10 +51,10 @@ bool _transcribe(asr::whisper::TranscribeInput input, std::string_view attempt)
 {
   asr::whisper::Timings timings;
   input.timings = &timings;
-  const auto start = std::chrono::steady_clock::now();
+  const auto started = std::chrono::steady_clock::now();
   const bool success = asr::whisper::transcribe(input);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::steady_clock::now() - start);
+      std::chrono::steady_clock::now() - started);
   std::clog << "rolling: whisper " << attempt << ", " << input.samples.size() << " samples, wall "
             << elapsed.count() << " ms, average per run (ms): encode " << timings.encode_ms
             << ", decode " << timings.decode_ms << ", prompt " << timings.prompt_ms << ", batch "
@@ -66,9 +66,9 @@ bool _transcribe(asr::whisper::TranscribeInput input, std::string_view attempt)
 yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInput input,
                                                     asr::rolling::Speech speech, Purpose purpose)
 {
-  const std::string_view attempt = purpose == Purpose::seam         ? "seam"
-                                   : purpose == Purpose::tail_retry ? "tail recovery"
-                                                                    : "primary";
+  const std::string_view window_attempt =
+      purpose == Purpose::tail_retry ? "tail recovery" : "primary";
+  const std::string_view attempt = purpose == Purpose::seam ? "seam" : window_attempt;
   if (!_transcribe(input, attempt)) {
     return yx::fail(yx::ErrorCode::transcription, "rolling Whisper decode failed");
   }
@@ -163,6 +163,8 @@ public:
   }
   TranscriptFile(const TranscriptFile&) = delete;
   TranscriptFile& operator=(const TranscriptFile&) = delete;
+  TranscriptFile(TranscriptFile&&) = delete;
+  TranscriptFile& operator=(TranscriptFile&&) = delete;
   ~TranscriptFile()
   {
     if (_fd >= 0) {
@@ -174,7 +176,7 @@ public:
     return _fd >= 0;
   }
 
-  yx::Result<void> append(std::string_view text) const
+  [[nodiscard]] yx::Result<void> append(std::string_view text) const
   {
     while (!text.empty()) {
       const auto bytes = ::write(_fd, text.data(), text.size());
@@ -203,7 +205,7 @@ struct FollowInput
   asr::rolling::Processor processor;
 };
 
-yx::Result<Transcript> _finish(FollowInput& input, TranscriptFile& file, std::string warning)
+yx::Result<Transcript> _finish(FollowInput& input, const TranscriptFile& file, std::string warning)
 {
   YX_TRY(text, input.processor.finish());
   if (input.processor.audio_end() != input.wav.samples_read()) {

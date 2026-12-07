@@ -198,7 +198,8 @@ yx::Result<void> WavFollower::recover_tail()
 
   // The known recording format is mono PCM16. A crashed writer may leave
   // stale length fields or a single incomplete sample at the end.
-  _data_end = _offset + ((stat.st_size - _offset) & ~std::int64_t{1});
+  const auto remaining = stat.st_size - _offset;
+  _data_end = stat.st_size - (remaining % 2);
   return yx::ok();
 }
 

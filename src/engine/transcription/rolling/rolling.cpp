@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstddef>
 #include <iterator>
+#include <numeric>
 #include <utility>
 
 namespace engine::transcription::rolling {
@@ -91,7 +92,7 @@ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_b
     });
     const auto count = static_cast<std::size_t>(split - words.begin());
     const auto prefix = std::span<const Word>(words).first(count);
-    const auto middle = _base + (_previous_end - _base) / 2;
+    const auto middle = std::midpoint(_base, _previous_end);
     auto merged = reconcile(_pending, prefix, middle, _previous_end);
     if (merged.ambiguous) {
       // One localized re-decode of the disputed seam, with real audio on

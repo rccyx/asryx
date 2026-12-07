@@ -2,18 +2,21 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
+#include <numeric>
 #include <utility>
 
 namespace engine::transcription::rolling {
 
 namespace {
 
-constexpr std::uint64_t TOLERANCE = RATE * 3 / 4;
-
-std::uint64_t _midpoint(const Word& word)
+struct AlignmentWord
 {
-  return word.begin + (word.end - word.begin) / 2;
-}
+  const Word* word;
+  std::string_view normalized;
+};
+
+constexpr std::uint64_t TOLERANCE = RATE * 3 / 4;
 
 std::uint64_t _distance(std::uint64_t left, std::uint64_t right)
 {
@@ -32,28 +35,19 @@ std::string _normalize(std::string_view text)
   while (!text.empty() && !letter(text.back())) {
     text.remove_suffix(1);
   }
-  std::string result;
-  for (char ch : text) {
-    result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-  }
-  return result;
+  std::string normalized(text);
+  std::ranges::transform(normalized, normalized.begin(), [](char ch) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  });
+  return normalized;
 }
 
-struct AlignmentWord
+std::vector<std::string> _normalize_words(std::span<const Word> words)
 {
-  const Word* word;
-  std::string normalized;
-  std::uint64_t midpoint;
-};
-
-std::vector<AlignmentWord> _prepare(std::span<const Word> words)
-{
-  std::vector<AlignmentWord> prepared;
-  prepared.reserve(words.size());
-  for (const auto& word : words) {
-    prepared.push_back({&word, _normalize(word.text), _midpoint(word)});
-  }
-  return prepared;
+  std::vector<std::string> normalized;
+  normalized.reserve(words.size());
+  std::ranges::transform(words, std::back_inserter(normalized), _normalize, &Word::text);
+  return normalized;
 }
 
 std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right)
@@ -63,7 +57,9 @@ std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right)
   if (old.begin > next.end + TOLERANCE || next.begin > old.end + TOLERANCE) {
     return 0;
   }
-  const auto distance = old.timed && next.timed ? _distance(left.midpoint, right.midpoint) : 0;
+  const auto distance = old.timed && next.timed ? _distance(std::midpoint(old.begin, old.end),
+                                                            std::midpoint(next.begin, next.end))
+                                                : 0;
   if (distance > TOLERANCE) {
     return 0;
   }
@@ -82,24 +78,28 @@ std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
   if (old.empty() || next.empty()) {
     return {};
   }
-  const auto left = _prepare(old);
-  const auto right = _prepare(next);
+  const auto left = _normalize_words(old);
+  const auto right = _normalize_words(next);
+  const auto weight_at = [&](std::size_t i, std::size_t j) {
+    return _weight({.word = &old[i], .normalized = left[i]},
+                   {.word = &next[j], .normalized = right[j]});
+  };
   const auto stride = next.size() + 1;
   std::vector<std::int64_t> scores((old.size() + 1) * stride);
   const auto score = [&](std::size_t i, std::size_t j) -> std::int64_t& {
-    return scores[i * stride + j];
+    return scores[(i * stride) + j];
   };
   for (std::size_t i = old.size(); i-- > 0;) {
     for (std::size_t j = next.size(); j-- > 0;) {
       score(i, j) = std::max(score(i + 1, j), score(i, j + 1));
-      if (const auto weight = _weight(left[i], right[j]); weight != 0) {
+      if (const auto weight = weight_at(i, j); weight != 0) {
         score(i, j) = std::max(score(i, j), weight + score(i + 1, j + 1));
       }
     }
   }
   std::vector<Match> matches;
   for (std::size_t i = 0, j = 0; i < old.size() && j < next.size();) {
-    if (const auto weight = _weight(left[i], right[j]); weight != 0) {
+    if (const auto weight = weight_at(i, j); weight != 0) {
       if (score(i, j) == weight + score(i + 1, j + 1)) {
         matches.emplace_back(i++, j++);
         continue;
@@ -161,7 +161,7 @@ void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Wor
     const auto left_support = left_matches * right.size();
     const auto right_support = right_matches * left.size();
     result.unresolved = result.unresolved || left_support == right_support;
-    const bool use_left = left_support == right_support ? begin + (end - begin) / 2 < middle
+    const bool use_left = left_support == right_support ? std::midpoint(begin, end) < middle
                                                         : left_support > right_support;
     // The older decode cannot refute words whose extent reaches audio it
     // never saw. Coarse segment timestamps can otherwise make the entire
@@ -196,7 +196,7 @@ Reconciliation reconcile(std::span<const Word> previous, std::span<const Word> c
          replay);
     const auto& a = previous[left];
     const auto& b = current[right];
-    result.words.push_back(!b.timed || (a.timed && _midpoint(a) < middle) ? a : b);
+    result.words.push_back(!b.timed || (a.timed && std::midpoint(a.begin, a.end) < middle) ? a : b);
     i = left + 1;
     j = right + 1;
   }

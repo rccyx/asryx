@@ -6,7 +6,6 @@
 #include "runtime/session/storage.hpp"
 #include "runtime/stream/stream.hpp"
 
-#include <array>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -26,6 +25,36 @@ namespace runtime::session {
 
 namespace {
 
+class SessionLock final
+{
+private:
+  int _fd = -1;
+
+public:
+  [[nodiscard]] bool held() const
+  {
+    return _fd >= 0;
+  }
+
+  void hold(int fd)
+  {
+    _fd = fd;
+  }
+
+  void release()
+  {
+    if (held()) {
+      close(std::exchange(_fd, -1));
+    }
+  }
+};
+
+SessionLock& _session_lock()
+{
+  static SessionLock lock;
+  return lock;
+}
+
 std::filesystem::path _lock_dir_path(const std::filesystem::path& runtime_dir)
 {
   return runtime_dir.parent_path() / std::string(constants::runtime::lock_dir_name);
@@ -35,8 +64,6 @@ std::filesystem::path _state_path(const std::filesystem::path& runtime_dir)
 {
   return runtime_dir / std::string(constants::runtime::state_file);
 }
-
-int _lock_fd = -1;
 
 yx::Result<void> _create_directory(const std::filesystem::path& path)
 {
@@ -153,7 +180,8 @@ yx::Result<bool> acquire_lock(const std::filesystem::path& runtime_dir)
     return yx::fail(yx::ErrorCode::filesystem, "cannot create session state directory");
   }
   YX_TRY(_create_directory(runtime_dir.parent_path()));
-  if (_lock_fd >= 0) {
+  auto& lock = _session_lock();
+  if (lock.held()) {
     return yx::ok(false);
   }
   const int fd =
@@ -169,16 +197,14 @@ yx::Result<bool> acquire_lock(const std::filesystem::path& runtime_dir)
     }
     return yx::fail(yx::ErrorCode::filesystem, "cannot acquire session lock");
   }
-  _lock_fd = fd;
+  lock.hold(fd);
   return yx::ok(true);
 }
 
 yx::Result<void> release_lock(const std::filesystem::path& runtime_dir)
 {
   (void)runtime_dir;
-  if (_lock_fd >= 0) {
-    close(std::exchange(_lock_fd, -1));
-  }
+  _session_lock().release();
   return yx::ok();
 }
 

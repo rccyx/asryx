@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <iostream>
 #include <libassert/assert.hpp>
-#include <string_view>
 #include <utility>
 
 namespace {
@@ -207,8 +206,8 @@ void _unmatched_negation_survives_agreeing_anchors()
         const auto sec = rolling::RATE;
         if (++decodes == 1) {
           return yx::ok(Words{
-              {26 * sec, 26 * sec + 3000, " Do"    },
-              {27 * sec, 28 * sec,        " deploy"}
+              {26 * sec, (26 * sec) + 3000, " Do"    },
+              {27 * sec, 28 * sec,          " deploy"}
           });
         }
         return yx::ok(Words{

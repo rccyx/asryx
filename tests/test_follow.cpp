@@ -110,7 +110,7 @@ void _recovery_drains_complete_remaining_samples_without_rereading_prefix()
   const auto path = runtime_test::runtime_file("follow-recovery.wav");
   const auto samples = audio_test::sample_triplet();
   auto bytes = audio_test::pcm16_wav(samples);
-  const auto header = bytes.size() - samples.size() * 2;
+  const auto header = bytes.size() - (samples.size() * 2);
   audio_test::write_riff_size(bytes, 0xffffffffU);
   {
     std::ofstream out(path, std::ios::binary);
