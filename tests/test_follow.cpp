@@ -65,7 +65,7 @@ void _finalized_wav_drains_last_samples_without_reading_metadata()
   ASSERT(follower->samples_read() == 1);
   ASSERT(!follower->complete());
 
-  // A trailing LIST chunk is not PCM.
+  // a trailing LIST chunk is not PCM.
   const std::vector<std::uint8_t> metadata{'L', 'I', 'S', 'T', 4, 0, 0, 0, 'I', 'N', 'F', 'O'};
   bytes.insert(bytes.end(), metadata.begin(), metadata.end());
   audio_test::write_riff_size(bytes, static_cast<std::uint32_t>(bytes.size() - 8));
@@ -127,7 +127,7 @@ void _recovery_drains_complete_remaining_samples_without_rereading_prefix()
 
   {
     std::ofstream out(path, std::ios::binary | std::ios::app);
-    // Two complete samples plus a torn byte.
+    // two complete samples plus a torn byte.
     audio_test::write_bytes(out, std::span<const std::uint8_t>(bytes).subspan(header + 2));
     out.put('x');
   }

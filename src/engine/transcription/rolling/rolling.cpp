@@ -45,7 +45,7 @@ std::vector<std::int32_t> Processor::_build_prompt() const
 void Processor::_commit(const Word& word)
 {
   _committed += word.text;
-  // Preserve the short textual history of the original rolling path,
+  // preserve the short textual history of the original rolling path,
   // while carrying its native token IDs rather than retokenizing.
   _history.push_back({word.text.size(), word.tokens});
   _history_bytes += word.text.size();
@@ -86,7 +86,7 @@ yx::Result<std::vector<Word>> Processor::_decode_words(std::span<const float> au
 yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_base, bool final)
 {
   if (_sealed && !_pending.empty()) {
-    // Only the previous shared region and its timestamp guard participate.
+    // only the previous shared region and its timestamp guard participate.
     const auto split = std::find_if(words.begin(), words.end(), [&](const Word& word) {
       return word.begin >= _previous_end + GUARD;
     });
@@ -96,7 +96,7 @@ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_b
     auto merged = reconcile(_pending, prefix, middle, _previous_end);
     if (merged.ambiguous) {
       // One localized re-decode of the disputed seam, with real audio on
-      // both sides. Do not reprocess a completed window or the whole session.
+      // both sides. Don't reprocess a completed window or the whole session.
       std::vector<float> boundary = _left_context;
       const auto right =
           std::min<std::uint64_t>(_audio.size(), _previous_end - _base + REPLAY_MARGIN);

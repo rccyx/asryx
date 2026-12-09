@@ -71,8 +71,8 @@ std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right)
 
 using Match = std::pair<std::size_t, std::size_t>;
 
-// Match acoustic occurrences in order. A gap can represent an insertion,
-// omission, or substitution; a matching anchor does not authorize deleting it.
+// match acoustic occurrences in order, since a gap can represent an insertion,
+// omission, or substitution, a matching anchor does not authorize deleting it.
 std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
 {
   if (old.empty() || next.empty()) {
@@ -124,7 +124,7 @@ void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Wor
           std::uint64_t middle, std::uint64_t previous_end, std::span<const Word> replay)
 {
   while (!old.empty() && !next.empty()) {
-    // Preserve unmatched words whose acoustic intervals are distinct.
+    // preserve unmatched words whose acoustic intervals are distinct.
     if (old.front().end <= next.front().begin) {
       result.words.push_back(old.front());
       old = old.subspan(1);
@@ -136,7 +136,7 @@ void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Wor
       continue;
     }
 
-    // Competing hypotheses for the same interval, possibly different word
+    // competing hypotheses for the same interval, possibly different word
     // counts. Keep one complete hypothesis rather than splicing its words.
     result.ambiguous = true;
     const auto begin = std::min(old.front().begin, next.front().begin);
@@ -156,7 +156,7 @@ void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Wor
     const auto right = next.first(j);
     const auto left_matches = _align(left, replay).size();
     const auto right_matches = _align(right, replay).size();
-    // Compare the fraction supported by a boundary re-decode. Without
+    // compare the fraction supported by a boundary re-decode. Without
     // agreement prefer the hypothesis with greater acoustic margin.
     const auto left_support = left_matches * right.size();
     const auto right_support = right_matches * left.size();
@@ -220,7 +220,7 @@ bool has_new_words(std::span<const Word> previous, std::span<const Word> current
   if (!uncertain) {
     return false;
   }
-  // Coarse timestamps alone cannot prove new words were recovered. If every
+  // NOTE: coarse timestamps alone cannot prove new words were recovered. If every
   // extending word matches the prior hypothesis, check the unseen audio.
   const auto matches = _align(previous, current);
   std::size_t cursor = 0;

@@ -101,7 +101,7 @@ yx::Result<std::vector<float>> WavFollower::read(bool finalized)
     return yx::fail(yx::ErrorCode::audio_read, "cannot follow growing WAV size");
   }
   if (finalized && !_data_end) {
-    // The writer has closed. Its exact data extent is now authoritative,
+    // in this branch, the writer has closed. Its exact data extent is now authoritative,
     // whereas the live RIFF/data sizes may have been placeholders.
     std::vector<std::uint8_t> sizes(8);
     if (::pread(_fd, sizes.data(), 4, 4) != 4 ||
@@ -174,7 +174,7 @@ yx::Result<void> WavFollower::sync() const
 
 yx::Result<void> WavFollower::recover_tail()
 {
-  // Only called after capture has stopped and strict finalization failed.
+  // only called after capture has stopped and strict finalization failed.
   struct stat stat{};
   if (::fstat(_fd, &stat) != 0 || stat.st_size < _offset) {
     return yx::fail(yx::ErrorCode::audio_read, "cannot recover remaining PCM");
@@ -190,13 +190,13 @@ yx::Result<void> WavFollower::recover_tail()
     if (static_cast<std::int64_t>(riff_size) + 8 == stat.st_size && data_size % 2 == 0 &&
         end <= stat.st_size)
     {
-      // Do not consume metadata from a correctly bounded data chunk.
+      // Don't consume metadata from a correctly bounded data chunk.
       _data_end = std::max(_offset, end);
       return yx::ok();
     }
   }
 
-  // The known recording format is mono PCM16. A crashed writer may leave
+  //  the known recording format is mono PCM16. A crashed writer may leave
   // stale length fields or a single incomplete sample at the end.
   const auto remaining = stat.st_size - _offset;
   _data_end = stat.st_size - (remaining % 2);
