@@ -10,22 +10,22 @@
 
 ## Overview
 
-Ultra-lightweight C++ speech recognition program, offline and native for Linux.  But not like any other though:
+Ultra-lightweight C++ speech recognition program, offline and native for Linux. 
 
 This is a [CLI](#cli) that's also a stateless toggle (you can [keybind](#keybind) to Hyprland, Sway, i3, GNOME, KDE, etc).
 
 Runs local transcription against [GGML Whisper](https://github.com/ggml-org/whisper.cpp), linked in [process](/src/engine/transcription/whisper/api.cpp).
 
 > [!IMPORTANT]
-> Since `v3`, I implemented a rolling transcription [architecture](#architecture). You can speak for 11, 2, 57 minutes or 2 hours straight and have the entire transcript in a few seconds. Transcription runs while you speak.
+> Since `v3`, I implemented a [rolling transcription model](#architecture). You can speak for 11, 2, 57 minutes or 2 hours straight and have the entire transcript in a few seconds. Transcription runs while you speak (survives crashes too).
 
-Daemonless, and there is no ASR server, permanent background daemon, hosted API, cloud, Python/PyTorch abstractions, pip, cargo, npm, Docker, GUIs, dashboards, subscriptions, telemetry, etc.
+Daemonless. There is no ASR server, permanent background daemon, hosted API, cloud, Python/PyTorch abstractions, pip, cargo, npm, Docker, GUIs, dashboards, subscriptions, telemetry, etc.
 
 Nothing but bare metal and open weights.
 
-Runs on the CPU by default (AVX2/AVX-512 on supported hardware). [GPU](docs/gpu.md) is supported of course.
+Runs on the CPU by default (AVX2/AVX-512 on supported hardware). [GPU](docs/gpu.md) is also supported (opt in).
 
-The final ELF binary is ~2.1mb. 
+The final ELF binary is ~2.3mb. 
 
 Not 2 Gigs of Torch, 600MB of electron or 70MB of Rust crates/bindings. Here's my issue with [bloat](#my-issues-with-the-ecosystem).
 
@@ -39,17 +39,17 @@ The transcription runs against locally downloaded [GGML models](https://huggingf
 
 Daemonless as in, when you're not in a recording or transcription session, the process doesn't exist in memory. No need for background Docker, listeners, daemons, HTTP ports, etc.
 
-You press a key once, say you hit `Alt + W` (or whatever keybind you set the toggle to), it launches, tells Linux to record audio, starts a background transcription worker, and the controller exits.
+You press a key once, say you hit `Alt + W` (or whatever [keybind](#keybind) you set the toggle to), it launches, tells Linux to record audio, starts a background transcription worker, and the controller exits.
 
 You get a native Linux notification, it says "recording...".
 
 You can walk around and talk (no need to press and hold anything) as long as you want. The worker transcribes what you have already said while you continue talking and retries on suspicious output. 
 
-The transcription is made to be **extremely reliable.** Reliability is the word.
+The transcription is made to be **extremely reliable.** 
 
 You can spend 20 minutes in a complete zen flow state, talking through an idea you might never be able to articulate again. The last thing you want when you hit the keybind is some "Sorry, something went wrong" or "Hey, Hey, Hey"/"Thank you for watching" hallucinated message.
 
-Twenty minutes of pure unadulted alpha gone to dust.
+Twenty minutes of pure unadulterated alpha gone to dust.
 
 The program writes the original audio to disk as you speak and progressively saves the transcription alongside it. If inference fails, the recorder crashes, clipboard delivery fails, pkill, shutdown, etc, the captured audio and any committed text are retained locally for recovery (10 days).
 
@@ -67,37 +67,10 @@ Optional [advanced options](#advanced) also exists (GPU acceleration, quantizati
 
 <img width="1600" height="1612" alt="image" src="https://github.com/user-attachments/assets/82f42591-afcf-489c-9609-499d1f3c2edb" />
 
-## My issues with the ecosystem
-
-### One
-
-The Unix philosophy is nonexistent, especially for Linux, what happened to "do one thing and do it well"?
-
-Almost every tool I see is trying to support every workflow, OS, inference engine, deployment topology, cloud provider, hypothetical user requirement, trying to max out the most theoretical market imaginable, serving everyone, yet no one.
-
-This program is made by a [Linux power user](https://github.com/rccyx/osyx) for Linux power users.
-
-### Two
-
-I don't trust black box tools, things I can't audit or fully understand the workings of.
-
-I'm not fond of supply chain attacks either.
-
-I prefer to compile it on my own machine if possible, but before this I need to read the code, if it's not readable, I'm not using it.
-
-Also, I ask:
-
-- How do I remove this later? What if I don't like it? 
-- What does it actually do to my machine? Can I trace the calls it makes in code? What's it doing? Can I parse the code logic? 
-- Is it badly architected and going to blow up randomly? 
-- Does removal just mean `cargo uninstall <BINARY>` while orphan directories are scattered deep inside `~/.cache`, `~/.config`, or `/tmp`? 
-
-An many more questions.
-
-So, the codebase is written in a way that's easily parseable (reads like pseudocode + no 3k LOC files doing 50 different things).
+<br/>
 
 <details>
-<summary><strong>Plus, here's the mechanism explaining why and how everything works</strong></summary>
+<summary><strong>Read the mechanism of why and how everything works</strong></summary>
 
 <br/>
 
@@ -107,13 +80,9 @@ There's no macOS or Windows support, no GUIs, and no permanently running asryx p
 
 It simply follows a strict bare metal philosophy to make everything intuitively fast.
 
-Even on my own daily driver, I don't even use a top bar to maximize speed. So I defintely won't click a GUI to transcribe my voice. By the way, I'm building a distro, no really, this actually belongs to it. I create my own programs, Rust CLIs doing basically eveyrthing, C++ control center, power menu, boot setup, you can even control the machine with vision (not a bash script degen, 100k+ LOC, [check it out](https://github.com/rccyx/osyx)).
-
-But anyway, the thing is:
-
 When I use a machine, I just want to get straight to the point. Everything on my desktop comes through notifications, like getting a heads-up when my battery runs low for example. I switch between workspaces super fast and wanted a speech recognition tool that fit that exact workflow.
 
-"If I'm curt with you it's because time is a factor. I think fast, I talk fast, and I need you guys to act fast if you wanna get out of this. So, pretty please... with sugar on top. Clean the...build this tool"
+"If I'm curt with you it's because time is a factor. I think fast, I talk fast, and I need you guys to act fast if you wanna get out of this. So, pretty please... with sugar on top. Build asryx"
 
 I couldn't find anything like it anywhere (read [comparison](#comparisons)).
 
@@ -121,7 +90,7 @@ Also, I don't want to reinvent the wheel.
 
 Installing a massive 3rd party audio library just to capture sound makes no sense. Why would I need extra libs or 3rd party bindings just to show notifications if standard tooling supports it?
 
-People usually choose a tool and force a solution onto it. Take Rust, for example. You need to record audio, so you embed library like cpal or rodio. You need to copy text, so you embed a cross-platform clipboard manager. You need desktop alerts, so you embed a notification framework and try to make it cross-platform anyway, because why not? Claude said "The weakest part is..." so I guess I'll merge this one real quick.
+People usually choose a tool and force a solution onto it. Take Rust, for example. You need to record audio, so you embed library like cpal or rodio. You need to copy text, so you embed a cross-platform clipboard manager. You need desktop alerts, so you embed a notification framework and try to make it cross-platform anyway, because why not? Claude said "The weakest part is.../the setup is more deliberate than it looks" so I guess I'll merge this one real quick.
 
 Basically this program relies on delegation. Linux already has world class tools running natively, so why not use them?
 
@@ -131,9 +100,7 @@ The reason this is written in C++ is because whisper.cpp integrates exceptionall
 
 But even if the backend changes, the CLI and overall user experience stay identical.
 
-Now, building this, I was thinking about how I should go about managing state. I want to tap a key, talk, then tap again. There should be a way to keep state to know if I'm recording, transcribing, or idling. There should be a mechanism to have some sort of a mutex or guard, also so it doesn't corrupt files, etc.
-
-It turns out, for this, a stateless toggle is the way.
+Basically, the way this works is:
 
 The program acts as an orchestrator over standard Linux tools. You delegate tasks out to standard utilities and avoid embedding redundant features into a massive binary.
 
@@ -145,7 +112,7 @@ asryx
 
 On the first press, it starts the recorder and a separate instance of the same binary running as the transcription worker, then exits.
 
-Meaning, while you're talking, the native recorder (`pw-record` or `arecord`) keeps writing audio, and Asryx processes what has already been recorded. The WAV file is effectively the queue between the two processes. If a Whisper inference takes a few seconds, the recorder continues writing during that time.
+Meaning, while you're talking, the native recorder (`pw-record` or `arecord`) keeps writing audio, and asryx processes what has already been recorded. The WAV file is effectively the queue between the two processes. If a Whisper inference takes a few seconds, the recorder continues writing during that time.
 
 On the second press, the controller stops the recorder and tells the worker that the WAV is finished. The worker processes the remaining audio, writes the final transcript to disk and exits. The controller then delivers the result and cleans the session.
 
@@ -218,11 +185,14 @@ recording.wav
 
 Its process identity goes into `rec.pid`, its errors go into `rec.err`, and the session flips to a `recording` state.
 
-The controller also starts the transcription worker, releases the lock and exits. The worker initializes Whisper and Silero once and keeps the models loaded for the session.
+The controller also starts the transcription worker, releases the lock, and exits. The worker loads two tiny local AI models once and keeps them in memory for the session:
 
-The WAV is read and parsed directly (have a look at [`src/engine/audio`](/src/engine/audio/)).
+- **Silero VAD (Voice Activity Detection):** A lightweight model that listens for actual human speech versus dead air or background noise. It tells the worker when you're talking and finds natural pauses so sentences don't get sliced in half, and the STT model hallucinates less.
+- **Whisper:** The speech-to-text model.
 
-It avoids external dynamic multimedia libraries like FFmpeg, PortAudio, or SDL2 so it stays lean.
+The WAV is read and parsed directly (have a look at this tiny audio package [`src/engine/audio`](/src/engine/audio/)).
+
+It avoids external dynamic multimedia libraries like FFmpeg, PortAudio, SDL2, etc so it stays lean.
 
 RIFF/WAVE validation, chunk traversal, PCM16 decoding, and sample conversion are implemented directly in standard C++.
 
@@ -242,9 +212,9 @@ No FFmpeg tree. No missing `libwhatever.so.47` whatsoever when you move to anoth
 
 The worker follows the growing WAV by byte offset. It reads only complete samples and keeps the original timing of the audio. It also accounts for the fact that the recorder may not have written the final WAV length yet.
 
-If you talk for 45 minutes, it doesn't load 45 minutes of PCM into the inference buffer. It processes windows as they become available.
+If you talk for 45 minutes, the older versions used to load 45 minutes of PCM into the inference buffer, now it processes windows as they become available.
 
-Whisper has a 30 second audio context. It's not "streaming", but we can do pseudo-streaming.
+Whisper has a 30 second audio context. It's not really "streaming", but we can do pseudo-streaming. Can call it rolling.
 
 If we simply cut a recording into 30-second chunks, transcribe each chunk and append the text, we'd risk cutting words in half and losing parts of sentences at the boundaries.
 
@@ -261,7 +231,9 @@ Window 3                             |====|---------- ...
                  shared audio        shared audio
 ```
 
-The worker doesn't append every word from each inference result blindly. Each word carries its absolute position in the original recording and its Whisper token IDs. The committed prefix is written to disk. Words near the boundary remain pending until the next inference resolves the shared region.
+Each word carries its absolute position in the original recording and its Whisper token IDs. The committed prefix is written to disk. Words near the boundary remain pending until the next inference resolves the shared region.
+
+I've been testing this extensively, safe to say it's working fantastically.
 
 The reconciliation logic matches normalized words by sequence and time. If I say "yes, yes", for example, the second "yes" might be a real second word rather than a duplicate caused by the overlap. It needs both sequence and timing to distinguish the two.
 
@@ -269,7 +241,8 @@ If the results disagree, the worker can run a localized re-decode with audio on 
 
 The next primary inference also receives a short history of the committed transcript in the form of the original Whisper token IDs. That history stays within Whisper's 224-token prompt budget and is limited to 220 bytes of text. Unresolved words aren't included in the prompt. Read about prompting below.
 
-This is how you can keep talking for minutes on end and still get one coherent transcript. The audio, pending text, or history needed for processing are all bounded. Committed text and the original WAV are kept on disk.
+
+### Inference backend 
 
 One inference backend is selected when the binary is compiled:
 
@@ -291,8 +264,6 @@ After a successful transcription and delivery, `recording.wav` is deleted along 
 ### VAD safety net
 
 The worker uses the local Silero VAD model (downloaded automatically upon installation along with the `base.en` model at `~/.local/share/asryx/models`).
-
-VAD tells the worker which regions contain speech and helps it find boundaries in the recording. 
 
 Rolling windows retain their original PCM, including silence, so the word timestamps can be reconciled against the original recording. 
 
@@ -320,7 +291,7 @@ The clipboard is always handled first:
 wl-copy
 ```
 
-with:
+for Wayland, with:
 
 ```text
 xclip -selection clipboard
@@ -440,9 +411,46 @@ flowchart LR
 
 </details>
 
-### Three
 
-I don't want to deal with Python venv hell or run containers. Nor do I want a CLI with 70 flags to memorize, a new "best" model dropping every other week from the 8th provider, or a README that requires me to weigh options for "hybrid CTC/DTC decoders, 0.6B vs 1B parameter counts, EOU detection, RNN..." I have no time for this.
+## My issues with the ecosystem
+
+<details>
+<summary>The Unix philosophy is nonexistent</summary>
+
+Especially for Linux, what happened to "do one thing and do it well"?
+
+Almost every tool I see is trying to support every workflow, OS, inference engine, deployment topology, cloud provider, hypothetical user requirement, trying to max out the most theoretical market imaginable, serving everyone, yet no one.
+
+This program is made by a [Linux power user](https://github.com/rccyx/osyx) for Linux power users.
+
+</details>
+
+<details>
+<summary>I don't trust black box tools</summary>
+
+Things I can't audit or fully understand the workings of.
+
+I'm not fond of supply chain attacks either.
+
+I prefer to compile it on my own machine if possible, but before this I need to read the code, if it's not readable, I'm not using it.
+
+Also, I ask:
+
+- How do I remove this later? What if I don't like it? 
+- What does it actually do to my machine? Can I trace the calls it makes in code? What's it doing? Can I parse the code logic? 
+- Is it badly architected and going to blow up randomly? 
+- Does removal just mean `cargo uninstall <BINARY>` while orphan directories are scattered deep inside `~/.cache`, `~/.config`, or `/tmp`? 
+
+And many more questions.
+
+So, the codebase is written in a way that's easily parseable (reads like pseudocode + no 3k LOC files doing 50 different things).
+
+</details>
+
+<details>
+<summary>I don't want to deal with Python venv hell or run containers, or slop</summary>
+
+Nor do I want a CLI with 70 flags to memorize, a new "best" model dropping every other week from the 8th provider, or a README that requires me to weigh options for "hybrid CTC/DTC decoders, 0.6B vs 1B parameter counts, EOU detection, RNN..." I have no time for this.
 
 All I want is to press a key, talk for 15 minutes straight walking around, and have my transcription magically copied to my clipboard as fast and accurately as humanly possible, and most importantly, never lose my recording.
 
@@ -452,9 +460,11 @@ I don't want to read, configure, tweak anything. I just want to run one command,
 
 It also had to be as light as possible. Speaking of which:
 
+</details>
+
 ## Footprint & Performance
 
-The final compiled CPU binary is ~2.1 MB.
+The final compiled CPU binary is ~2.3 MB.
 
 That footprint contains a neural network tensor matrix multiplication logic, execution logic, the application runtime, process management, a custom WAV parser, and more.
 
@@ -463,6 +473,12 @@ AI model weights are separate.
 A speech recognition program that's smaller than a single 12MP iPhone JPEG photo is basically unheard of in the [ecosystem](#comparisons). (`whisper-cli` itself is 2.6 MB and nowhere near this UX)
 
 The footprint grows only when a phase actually needs it.
+
+<details>
+<summary><b>Here's how</b></summary>
+
+<br>
+
 
 Starting from idle, when you hit the toggle, it checks its configuration and runtime state, validates the local model files, launches the recorder and the transcription worker, writes their process identities and state, notifies you, and exits.
 
@@ -505,17 +521,36 @@ docker ps               7.50ms  (Daemon IPC & socket serialization)
 python3 -c "hello"       8.90ms  (VM runtime initialization)
 ```
 
-Is this apples to oranges? Yes. But my point is when it comes to full apps, Python, Node, JVM, and Chromium runtime apps are quite heavy and bloated.
+Is this apples to oranges? Yes. 
+
+</details>
+
+But my point is when it comes to full apps, Python, Node, JVM, and Chromium runtime apps are quite heavy and bloated.
 
 ### Comparisons
 
 To give you an illustration:
 
-#### Electron-based voice apps
+
+
+<details>
+<summary><b>Electron-based voice apps (500MB of bloat)</b></summary>
+
+<br>
+
 
 Go anywhere between ~200 MB and ~600 MB of pure unadulterated bloat, take seconds to boot up (on a good day), and since most are GUIs, good luck moving the cursor to the red circle to click the button.
 
-#### Rust and Go STT CLIs/daemons
+</details>
+
+
+
+<details>
+<summary><b>Rust and Go STT CLIs/daemons</b></summary>
+
+<br>
+
+
 
 Start at about 10 MB and go up to 40 MB. Voxtype for example is 12MB. 
 
@@ -529,19 +564,41 @@ I open a file and see a single 2.5k line file with CLI dispatching, config loadi
 
 That's all I need to know. Not even Gemini 3 Pro has enough context to understand what's going on here, let alone me. 
 
-#### Python
+</details>
 
+
+<details>
+<summary><b>Python (venv/conda, Torch, ML hell)</b></summary>
+
+<br>
 Aside from env hell, and aside from README hell, and all the hurdles you have to go through to set it up, it takes seconds just to run `import pytorch` and initialize it into memory before touching an audio file or doing anything. By the time Python loads, `asryx` has probably finished processing a 5s sentence (cold).
 
 Also, Python `faster-whisper` and similar setups pull anywhere from 150 MB to 4 GB+ of PyTorch, CTranslate2 bindings, NumPy, and CUDA runtimes before they're even ready to run.
 
-#### Background servers
+</details>
 
-wMost of these AI and transcription setups make you run a background server (API daemon, systemd, Docker containers etc), that sits there permanently eating 500 MB to 2 GB of idle RAM just waiting for audio. That, in case you actually finished the grueling setup first.
+<details>
+<summary><b>Background servers (systemd, docker, HTTP, loaded RAM)</b></summary>
 
-#### SaaS
+<br>
 
-I'm not sending my voice to a server.
+
+Most of these AI and transcription setups make you run a background server (API daemon, systemd, Docker containers etc), that sits there permanently eating 500 MB to 2 GB of idle RAM just waiting for audio. That, in case you actually finished the grueling setup first.
+
+</details>
+
+
+<details>
+<summary><b>SaaS</b></summary>
+
+<br>
+
+
+"Sorry, something went wrong".
+"Updates to our Privacy Policy.
+
+</details>
+
 
 ## Installation
 
