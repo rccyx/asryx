@@ -26,12 +26,10 @@ inline constexpr std::string_view english_language = "en";
 
 namespace runtime {
 
-inline constexpr std::string_view dir_name = "asryx";
-inline constexpr std::string_view fallback_tmp_root = "/tmp";
+inline constexpr std::string_view state_dir_rel = ".local/state/asryx";
 inline constexpr std::string_view lock_dir_name = "lock";
-inline constexpr std::string_view pid_file_name = "pid";
 inline constexpr std::string_view recorder_pid_file = "rec.pid";
-inline constexpr std::string_view recorder_wav_file = "rec.wav";
+inline constexpr std::string_view recorder_wav_file = "recording.wav";
 inline constexpr std::string_view recorder_error_file = "rec.err";
 inline constexpr std::string_view error_log_file = "error.log";
 inline constexpr std::string_view cancel_marker_file = "cancel";
@@ -85,7 +83,7 @@ inline std::filesystem::path data_dir(const std::filesystem::path& home)
 
 inline std::vector<std::filesystem::path> owned_home_paths(const std::filesystem::path& home)
 {
-  return {asryx_bin_path(home), data_dir(home), config_path(home)};
+  return {asryx_bin_path(home), data_dir(home), config_path(home), home / runtime::state_dir_rel};
 }
 
 } // namespace paths

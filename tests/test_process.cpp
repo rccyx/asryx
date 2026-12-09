@@ -5,6 +5,7 @@
 #include <iostream>
 #include <libassert/assert.hpp>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 
 void run_test_process()
@@ -36,6 +37,18 @@ void run_test_process()
       platform::run_process_with_stdin({"sh", "-c", "head -c 1 >/dev/null"}, unread_input);
   ASSERT(!stdin_closed.has_value());
   ASSERT(platform::is_process_running(getpid()));
+
+  const auto missing = platform::spawn_process_background({"/does-not-exist/asryx"}, "");
+  ASSERT(!missing.has_value());
+
+  const auto child = platform::spawn_process_background({"sh", "-c", "exit 0"}, "");
+  ASSERT(child.has_value());
+  siginfo_t info{};
+  ASSERT(waitid(P_PID, static_cast<id_t>(*child), &info, WEXITED | WNOWAIT) == 0);
+  ASSERT(!platform::is_process_running(*child));
+  const auto status = platform::wait_process(*child);
+  ASSERT(status.has_value());
+  ASSERT(*status == 0);
 
   std::cout << "test_process passed\n";
 }

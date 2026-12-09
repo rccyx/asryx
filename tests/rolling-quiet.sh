@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -ne 1 ]]; then
+  printf 'usage: bash tests/rolling-quiet.sh ASRYX\n' >&2
+  exit 2
+fi
+
+binary="$(realpath "$1")"
+root="$(mktemp -d)"
+model_dir="$HOME/.local/share/asryx/models"
+mkdir -p "$root/home/.local/share/asryx" "$root/runtime" "$root/bin"
+ln -s "$model_dir" "$root/home/.local/share/asryx/models"
+if [[ -f "$HOME/.asryx.conf" ]]; then
+  sed '/^pipe_to=/d' "$HOME/.asryx.conf" > "$root/home/.asryx.conf"
+fi
+export HOME="$root/home" XDG_RUNTIME_DIR="$root/runtime" XDG_SESSION_TYPE=wayland
+export PATH="$root/bin:$PATH"
+export ASRYX_TEST_WRITTEN="$root/written" ASRYX_TEST_CLIPBOARD="$root/clipboard"
+export ASRYX_TEST_NOTIFY="$root/notify"
+# A mocked recorder, notification and clipboard with real worker/model inference.
+session="$HOME/.local/state/asryx/sessions/active"
+cleanup() {
+  "$binary" cancel >/dev/null 2>&1 || true
+  rm -rf -- "$root"
+}
+trap cleanup EXIT
+
+cat > "$root/bin/pw-record" <<'PY'
+#!/usr/bin/env python3
+import os
+import random
+import signal
+import struct
+import sys
+import time
+import wave
+
+
+stopping = False
+def stop(*_):
+    global stopping
+    stopping = True
+
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+mode = os.environ["ASRYX_TEST_MODE"]
+random.seed(256)
+length = {"empty": 0, "silence": 3200, "hiss": 8000, "click": 19200}[mode]
+samples = [0] * length
+if mode == "hiss":
+    samples = [random.randint(-160, 160) for _ in samples]
+if mode == "click":
+    samples[300:310] = [10000, -7200, 5900, -4500, 2800, -1800, 800, -400, 100, 0]
+with wave.open(sys.argv[-1], "wb") as w:
+    w.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+    w.writeframes(struct.pack("<" + "h" * length, *samples))
+    w._file.flush()
+    open(os.environ["ASRYX_TEST_WRITTEN"], "w").close()
+    while not stopping:
+        time.sleep(0.01)
+PY
+cat > "$root/bin/wl-copy" <<'MOCK'
+#!/usr/bin/env sh
+cat > "$ASRYX_TEST_CLIPBOARD"
+MOCK
+cat > "$root/bin/notify-send" <<'MOCK'
+#!/usr/bin/env sh
+for arg do last="$arg"; done
+printf '%s\n' "$last" >> "$ASRYX_TEST_NOTIFY"
+MOCK
+chmod +x "$root/bin/"*
+printf 'clipboard sentinel\n' > "$ASRYX_TEST_CLIPBOARD"
+for mode in empty silence hiss click silence; do
+  export ASRYX_TEST_MODE="$mode"
+  rm -f "$ASRYX_TEST_WRITTEN"
+  "$binary"
+  deadline=$((SECONDS + 15))
+  until [[ -f "$ASRYX_TEST_WRITTEN" ]]; do
+    if (( SECONDS >= deadline )); then
+      printf 'capture did not start for %s fixture\n' "$mode" >&2
+      cat "$session/stream.err" >&2
+      exit 1
+    fi
+    sleep 0.02
+  done
+  "$binary"
+  [[ "$("$binary" status)" == idle ]]
+  if [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFY")" != "no output" ]]; then
+    cat "$ASRYX_TEST_NOTIFY" >&2
+    exit 1
+  fi
+  test "$(cat "$ASRYX_TEST_CLIPBOARD")" = "clipboard sentinel"
+  test -z "$(find "${session%/*}" -mindepth 1 -maxdepth 1 -type d)"
+  printf 'silent rapid stop (%s): passed\n' "$mode"
+done

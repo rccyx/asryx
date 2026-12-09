@@ -35,6 +35,7 @@ TestState& state();
 std::filesystem::path runtime_dir();
 std::filesystem::path runtime_file(const std::string& name);
 std::filesystem::path lock_dir();
+std::filesystem::path retained_session();
 std::filesystem::path pipe_output_path();
 std::filesystem::path pipe_fail_marker_path();
 std::filesystem::path cancel_marker_path();

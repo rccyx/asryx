@@ -22,7 +22,6 @@ Checks: >
   -hicpp-no-array-decay,
   -hicpp-vararg,
   -misc-const-correctness,
-  -misc-include-cleaner,
   -modernize-use-ranges,
   -modernize-use-trailing-return-type,
   -readability-braces-around-statements,
@@ -44,6 +43,9 @@ HeaderFilterRegex: "^(src|tests)/.*"
 FormatStyle: file
 
 CheckOptions:
+  - key: misc-include-cleaner.MissingIncludes
+    value: "false"
+
   # kept as policy values even while the matching checks are disabled.
   - key: readability-function-cognitive-complexity.Threshold
     value: "10"
