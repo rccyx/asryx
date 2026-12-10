@@ -595,7 +595,8 @@ Most of these AI and transcription setups make you run a background server (API 
 
 
 "Sorry, something went wrong".
-"Updates to our Privacy Policy.
+
+"Updates to our Privacy Policy."
 
 </details>
 
@@ -680,7 +681,7 @@ But just in case:
 
 ## Dependencies
 
-If you hear sound, see notifications, and have installed a non-TTY distro, you probably have everything you need already, but check in case you spawned in a bare metal box:
+If you hear sound, see notifications, and have installed a non-TTY distro, you have everything you need already, but check in case you spawned in a bare metal box:
 
 - **Build Tools:** `git`, `curl`, `cmake`, `ninja-build`, either `clang++` or `g++`
 - **Audio Recording:** `pipewire` (for `pw-record`) **or** `alsa-utils` (for `arecord`)
@@ -736,7 +737,7 @@ Hyprland:
 bind = ALT, W, exec, asryx
 ```
 
-Or Lua [config](https://github.com/rccyx/osyx/blob/main/config/.config/hypr/_keybinds.lua) for `v0.55+`:
+Or Lua [config](https://github.com/rccyx/osyx/blob/main/home/.config/hypr/_keybinds.lua#L41) for `v0.55+`:
 
 ```lua
 exec("ALT + W", variables.home .. "/.local/bin/asryx")
