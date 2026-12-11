@@ -63,28 +63,20 @@ yx::Result<std::string> decode_buffer(whisper::Context& context, TranscriptionRe
   }
 
   auto text = whisper::read_output(context);
-  // sometimes you speak for 30s straight & then all you get is: "hey, hey"
-  // someone speaking normally covers about 1 word every 8 seconds or so
-  // and that's the absolute bare minimum.
-  // So if the VAD detects 16s of actual speech and the word count is <= 2,
-  // yeah, it's sus.
-  // so run it again without VAD & allow non speech this time and get the text, if it's still sus,
-  // well we tried, just send anyway
   if (vad::looks_suspicious(text, speech_seconds)) {
-    const auto fallback_input = whisper::TranscribeInput{
-        .ctx = &context,
-        .request = &request,
-        .samples = samples,
-        .use_vad = false,
-        .permissive_no_speech = true,
-        .prompt_override = {},
-    };
-
+    auto fallback_input = primary_input;
+    fallback_input.use_vad = false;
+    fallback_input.no_prompt = true;
+    fallback_input.deterministic = true;
+    fallback_input.beam_search = true;
     if (whisper::transcribe(fallback_input)) {
-      const auto fallback_text = whisper::read_output(context);
-      if (vad::retry_is_better(text, fallback_text, speech_seconds)) {
-        text = fallback_text;
+      const auto fallback = whisper::read_output(context);
+      if (vad::retry_is_better(text, fallback, speech_seconds)) {
+        text = fallback;
       }
+    }
+    if (vad::looks_suspicious(text, speech_seconds)) {
+      return yx::fail(yx::ErrorCode::transcription, "unresolved speech after recovery");
     }
   }
 

@@ -2,6 +2,7 @@
 #define ASRYX_ENGINE_TRANSCRIPTION_WHISPER_API_HPP
 
 #include "engine/engine.hpp"
+#include "engine/transcription/vad/speech.hpp"
 #include "error.hpp"
 
 #include <cstddef>
@@ -24,6 +25,7 @@ struct Word
   std::string text;
   std::vector<std::int32_t> tokens;
   bool timed;
+  float confidence = 1.0F;
 };
 
 class Context final
@@ -70,6 +72,9 @@ struct TranscribeInput
   bool token_timestamps = false;
   std::span<const std::int32_t> prompt_tokens{};
   Timings* timings = nullptr;
+  bool no_prompt = false;
+  bool beam_search = false;
+  bool deterministic = false;
 };
 
 struct SpeechInput
@@ -90,12 +95,14 @@ enum class SpeechMode
 {
   rolling,
   standard,
+  sensitive,
 };
 
 struct SpeechActivity
 {
   std::size_t end;
   double seconds;
+  std::vector<vad::Interval> intervals{};
 };
 
 class VadContext final

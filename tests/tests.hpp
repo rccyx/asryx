@@ -11,6 +11,8 @@ void run_test_runtime();
 void run_test_stream();
 void run_test_stream_coverage();
 void run_test_stream_lifecycle();
+void run_test_stream_silence();
+void run_test_stream_jobs();
 void run_test_follow();
 
 #endif // ASRYX_TESTS_TESTS_HPP

@@ -4,6 +4,7 @@
 #include "engine/transcription/inference/backend.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <iterator>
 #include <string>
@@ -63,9 +64,10 @@ bool _abort_requested(void* user_data)
 
 void _silence_logs(ggml_log_level level, const char* text, void* user_data)
 {
-  (void)level;
-  (void)text;
   (void)user_data;
+  if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
+    std::fputs(text, stderr);
+  }
 }
 
 whisper_context_params _context_params()
@@ -85,10 +87,14 @@ whisper_context_params _context_params()
 
 whisper_full_params _transcription_params(const TranscribeInput& input, whisper_context* ctx)
 {
-  whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+  whisper_full_params params = whisper_full_default_params(
+      input.beam_search ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY);
 
   params.temperature = 0.0F;
-  params.temperature_inc = input.fast_decode ? 0.0F : 0.2F;
+  params.temperature_inc = (input.fast_decode || input.deterministic) ? 0.0F : 0.2F;
+  if (input.beam_search) {
+    params.beam_search.beam_size = 5;
+  }
   params.greedy.best_of = input.fast_decode ? 1 : 5;
   params.no_context = true;
 
@@ -111,7 +117,12 @@ whisper_full_params _transcription_params(const TranscribeInput& input, whisper_
 
   const std::string& active_prompt =
       input.prompt_override.empty() ? input.request->prompt : input.prompt_override;
-  if (input.prompt_tokens.empty()) {
+  if (input.no_prompt) {
+    params.initial_prompt = nullptr;
+    params.prompt_tokens = nullptr;
+    params.prompt_n_tokens = 0;
+  }
+  else if (input.prompt_tokens.empty()) {
     params.initial_prompt = active_prompt.empty() ? nullptr : active_prompt.c_str();
   }
   else {
@@ -257,13 +268,14 @@ std::vector<Word> read_words(const Context& ctx)
       const bool starts_word =
           seg_words.empty() || static_cast<unsigned char>(piece.front()) <= 0x20U;
       if (starts_word) {
-        seg_words.push_back({t0, t1, std::move(piece), {data.id}, timed});
+        seg_words.push_back({t0, t1, std::move(piece), {data.id}, timed, data.p});
       }
       else {
         auto& word = seg_words.back();
         word.t0_cs = std::min(word.t0_cs, t0);
         word.t1_cs = std::max(word.t1_cs, t1);
         word.text += piece;
+        word.confidence += (data.p - word.confidence) / static_cast<float>(word.tokens.size() + 1);
         word.tokens.push_back(data.id);
         word.timed = word.timed && timed;
       }

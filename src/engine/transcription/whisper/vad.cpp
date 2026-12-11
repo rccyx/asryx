@@ -2,6 +2,7 @@
 #include "engine/transcription/whisper/api.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <utility>
 
@@ -112,9 +113,13 @@ yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<cons
     return yx::ok(SpeechActivity{.end = 0, .seconds = 0.0});
   }
   auto params = whisper_vad_default_params();
-  if (mode == SpeechMode::rolling) {
+  if (mode != SpeechMode::standard) {
     params.min_speech_duration_ms = 100;
     params.min_silence_duration_ms = 300;
+  }
+  if (mode == SpeechMode::sensitive) {
+    params.threshold = 0.30F;
+    params.min_speech_duration_ms = 70;
   }
   const _vad_segments segments(whisper_vad_segments_from_samples(
       ctx._state->ctx.get(), params, samples.data(), static_cast<int>(samples.size())));
@@ -127,15 +132,35 @@ yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<cons
     return yx::ok(SpeechActivity{.end = 0, .seconds = 0.0});
   }
 
-  double total_cs = 0.0;
+  SpeechActivity activity{.end = 0, .seconds = 0.0};
+  constexpr double SAMPLES_PER_CS = WHISPER_SAMPLE_RATE / 100.0;
+  const auto sample_at = [&](float cs) {
+    return static_cast<std::uint64_t>(std::clamp(static_cast<double>(cs) * SAMPLES_PER_CS, 0.0,
+                                                 static_cast<double>(samples.size())));
+  };
   for (int i = 0; i < count; ++i) {
-    total_cs += static_cast<double>(whisper_vad_segments_get_segment_t1(segments.get(), i) -
-                                    whisper_vad_segments_get_segment_t0(segments.get(), i));
+    const auto t0 = whisper_vad_segments_get_segment_t0(segments.get(), i);
+    const auto t1 = whisper_vad_segments_get_segment_t1(segments.get(), i);
+    if (!std::isfinite(t0) || !std::isfinite(t1) || t1 < t0) {
+      return yx::fail(yx::ErrorCode::transcription, "invalid VAD segment");
+    }
+    const auto begin = sample_at(t0);
+    const auto end = sample_at(t1);
+    if (end <= begin) {
+      continue;
+    }
+    if (!activity.intervals.empty() && begin <= activity.intervals.back().end) {
+      activity.intervals.back().end = std::max(end, activity.intervals.back().end);
+    }
+    else {
+      activity.intervals.push_back({begin, end});
+    }
   }
-  const auto end = whisper_vad_segments_get_segment_t1(segments.get(), count - 1);
-  constexpr float SAMPLES_PER_CS = WHISPER_SAMPLE_RATE / 100.0F;
-  const auto last = static_cast<std::size_t>(std::max(0.0F, end) * SAMPLES_PER_CS);
-  return yx::ok(SpeechActivity{.end = std::min(last, samples.size()), .seconds = total_cs / 100.0});
+  for (const auto& interval : activity.intervals) {
+    activity.seconds += static_cast<double>(interval.end - interval.begin) / WHISPER_SAMPLE_RATE;
+    activity.end = static_cast<std::size_t>(interval.end);
+  }
+  return yx::ok(std::move(activity));
 }
 
 } // namespace engine::transcription::whisper

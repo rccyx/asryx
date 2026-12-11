@@ -3,8 +3,9 @@
 #include "engine/transcription/rolling/reconcile.hpp"
 
 #include <algorithm>
-#include <cctype>
+#include <cmath>
 #include <cstddef>
+#include <iostream>
 #include <iterator>
 #include <numeric>
 #include <utility>
@@ -24,10 +25,10 @@ constexpr std::size_t MAX_HISTORY_BYTES = 220;
 } // namespace
 
 Processor::Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt,
-                     Standalone standalone)
+                     Prepare prepare)
     : _decode(std::move(decode))
     , _inspect(std::move(inspect))
-    , _standalone(std::move(standalone))
+    , _prepare(std::move(prepare))
     , _base_prompt(std::move(base_prompt))
 {
   _audio.reserve(LIMIT);
@@ -45,6 +46,9 @@ std::vector<std::int32_t> Processor::_build_prompt() const
 void Processor::_commit(const Word& word)
 {
   _committed += word.text;
+  if (!_trust_history) {
+    return;
+  }
   // preserve the short textual history of the original rolling path,
   // while carrying its native token IDs rather than retokenizing.
   _history.push_back({word.text.size(), word.tokens});
@@ -63,24 +67,31 @@ std::string Processor::take_committed()
   return std::exchange(_committed, {});
 }
 
-yx::Result<std::vector<Word>> Processor::_decode_words(std::span<const float> audio,
-                                                       std::uint64_t base, Speech speech,
-                                                       DecodePurpose purpose)
+std::vector<Coverage> Processor::take_coverage()
 {
-  const auto prompt = purpose == DecodePurpose::primary ? _build_prompt() : _base_prompt;
-  auto decoded = _decode(audio, prompt, speech, purpose);
-  if (!decoded) {
-    return std::unexpected(decoded.error());
+  return std::exchange(_coverage, {});
+}
+
+std::vector<vad::Interval> Processor::take_unresolved()
+{
+  return std::exchange(_unresolved, {});
+}
+
+void Processor::_mark_unresolved(std::uint64_t begin, std::uint64_t end, bool missing)
+{
+  _missing_speech = _missing_speech || missing;
+  _trust_history = false;
+  _history.clear();
+  _history_bytes = 0;
+  _history_tokens = 0;
+  // Overlap can make neighbouring unresolved windows intersect.
+  if (!_unresolved.empty() && begin <= _unresolved.back().end) {
+    _unresolved.back().begin = std::min(begin, _unresolved.back().begin);
+    _unresolved.back().end = std::max(end, _unresolved.back().end);
   }
-  for (auto& word : *decoded) {
-    const auto limit = static_cast<std::uint64_t>(audio.size());
-    word.end = std::min(word.end, limit);
-    word.begin = std::min(word.begin, word.end);
-    word.begin += base;
-    word.end += base;
+  else {
+    _unresolved.push_back({begin, end});
   }
-  std::erase_if(*decoded, [](const Word& word) { return word.text.empty(); });
-  return decoded;
 }
 
 yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_base, bool final)
@@ -103,13 +114,16 @@ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_b
       boundary.insert(boundary.end(), _audio.begin(),
                       _audio.begin() + static_cast<std::ptrdiff_t>(right));
       YX_TRY(speech, _inspect(boundary));
-      if (speech.end != 0) {
+      if (speech.end != 0 || speech.uncertain) {
         YX_TRY(replay,
                _decode_words(boundary, _base - _left_context.size(), speech, DecodePurpose::seam));
         merged = reconcile(_pending, prefix, middle, _previous_end, replay);
       }
       _ambiguous = _ambiguous || merged.unresolved;
       _unverified_extent = _unverified_extent || merged.unverified_extent;
+      if (merged.unresolved || merged.unverified_extent) {
+        _mark_unresolved(_base, _previous_end, false);
+      }
     }
     merged.words.insert(merged.words.end(), std::make_move_iterator(split),
                         std::make_move_iterator(words.end()));
@@ -134,7 +148,7 @@ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_b
 
 yx::Result<std::vector<Word>> Processor::_recover_tail(std::vector<Word> words, Speech speech)
 {
-  if (!_sealed || words.empty() || speech.end <= _retained ||
+  if (!_trust_history || speech.weak || !_sealed || words.empty() || speech.end <= _retained ||
       has_new_words(_pending, words, _previous_end))
   {
     return yx::ok(std::move(words));
@@ -144,7 +158,7 @@ yx::Result<std::vector<Word>> Processor::_recover_tail(std::vector<Word> words, 
   // previously decoded audio. Recheck the unseen PCM independently of the
   // overlap. VAD padding at the seam is not evidence of missing speech.
   YX_TRY(unseen, _inspect(std::span<const float>(_audio).subspan(_retained)));
-  if (unseen.end == 0) {
+  if (unseen.end == 0 && !unseen.uncertain) {
     return yx::ok(std::move(words));
   }
   YX_TRY(retry, _decode_words(_audio, _base, speech, DecodePurpose::tail_retry));
@@ -154,9 +168,12 @@ yx::Result<std::vector<Word>> Processor::_recover_tail(std::vector<Word> words, 
     auto merged = reconcile(words, retry, _previous_end, _previous_end);
     _ambiguous = _ambiguous || merged.unresolved;
     _unverified_extent = _unverified_extent || merged.unverified_extent;
+    if (merged.unresolved || merged.unverified_extent) {
+      _mark_unresolved(_base, _base + _audio.size(), false);
+    }
     return yx::ok(std::move(merged.words));
   }
-  _missing_speech = true;
+  _mark_unresolved(_previous_end, _base + _audio.size());
   return yx::ok(std::move(words));
 }
 
@@ -166,19 +183,23 @@ yx::Result<void> Processor::_seal(Speech speech, bool final)
   const auto silence = _audio.size() - std::min<std::uint64_t>(speech.end, _audio.size());
   // On a verified pause, share only its tail. Active speech retains the
   // complete five seconds, including an unfinished word at the hard cut.
-  const auto overlap = silence >= SILENCE ? std::min(OVERLAP, silence / 2) : OVERLAP;
+  const auto overlap =
+      !speech.uncertain && silence >= SILENCE ? std::min(OVERLAP, silence / 2) : OVERLAP;
   const auto next_base = final ? window_end : window_end - overlap;
   std::vector<Word> words;
-  if (speech.end != 0) {
+  _trust_history = true;
+  if (speech.end != 0 || speech.uncertain) {
     YX_TRY(decoded, _decode_words(_audio, _base, speech));
-    _missing_speech = _missing_speech || std::ranges::all_of(decoded, [](const Word& word) {
-                        return std::ranges::all_of(
-                            word.text, [](unsigned char ch) { return std::isspace(ch) != 0; });
-                      });
     YX_TRY(recovered, _recover_tail(std::move(decoded), speech));
     words = std::move(recovered);
   }
+  const bool recognized = !words.empty();
   YX_TRY(_merge(std::move(words), next_base, final));
+  _coverage.push_back({.begin = _base,
+                       .end = next_base,
+                       .state = !_trust_history ? CoverageState::unresolved
+                                : recognized    ? CoverageState::recognized
+                                                : CoverageState::likely_silence});
   if (final) {
     _base = window_end;
     _audio.clear();
@@ -187,7 +208,7 @@ yx::Result<void> Processor::_seal(Speech speech, bool final)
 
   // A wholly silent window separates speech runs. Do not feed stale
   // conversation tokens into a new utterance after a long pause.
-  if (speech.end == 0) {
+  if (speech.end == 0 || !_trust_history) {
     _history.clear();
     _history_bytes = 0;
     _history_tokens = 0;
@@ -250,20 +271,18 @@ yx::Result<void> Processor::append(std::span<const float> samples)
 
 yx::Result<std::string> Processor::finish()
 {
-  // No seam exists before the first seal. Preserve the original VAD-enabled
-  // whole-buffer decode for this bounded recording, using the loaded model.
-  if (!_sealed && !_audio.empty() && _standalone) {
-    YX_TRY(text, _standalone(_audio));
-    _base += _audio.size();
-    _audio.clear();
-    return yx::ok(std::move(text));
-  }
   // The retained overlap alone is already decoded. Do not infer it again.
-  if (_sealed && _audio.size() == _retained) {
+  if (_sealed && !_audio.empty() && _audio.size() == _retained) {
     for (const auto& word : _pending) {
       _commit(word);
     }
+    const bool recognized = !_pending.empty();
     _pending.clear();
+    _coverage.push_back({.begin = _base,
+                         .end = _base + _audio.size(),
+                         .state = !_trust_history ? CoverageState::unresolved
+                                  : recognized    ? CoverageState::recognized
+                                                  : CoverageState::likely_silence});
     _base += _audio.size();
     _audio.clear();
   }

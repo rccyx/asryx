@@ -1,0 +1,2389 @@
+diff --git a/src/engine/audio/wav/follow.cpp b/src/engine/audio/wav/follow.cpp
+index 8b3547e..a27e649 100644
+--- a/src/engine/audio/wav/follow.cpp
++++ b/src/engine/audio/wav/follow.cpp
+@@ -171,6 +171,28 @@ yx::Result<std::vector<float>> WavFollower::read(bool finalized)
+   return samples;
+ }
+ 
++yx::Result<std::vector<float>> WavFollower::read_range(std::uint64_t begin,
++                                                       std::uint64_t end) const
++{
++  if (begin >= end || end > samples_read() || end - begin > 480000) {
++    return yx::fail(yx::ErrorCode::audio_read, "invalid rolling recovery range");
++  }
++  std::vector<std::uint8_t> bytes(static_cast<std::size_t>((end - begin) * 2));
++  std::size_t offset = 0;
++  while (offset < bytes.size()) {
++    const auto count = ::pread(_fd, bytes.data() + offset, bytes.size() - offset,
++                               _data_start + static_cast<std::int64_t>(begin * 2 + offset));
++    if (count < 0 && errno == EINTR) {
++      continue;
++    }
++    if (count <= 0) {
++      return yx::fail(yx::ErrorCode::audio_read, "cannot read recovery PCM");
++    }
++    offset += static_cast<std::size_t>(count);
++  }
++  return decode_pcm16({.bytes = &bytes, .offset = 0, .size = bytes.size()});
++}
++
+ std::uint64_t WavFollower::samples_read() const
+ {
+   return static_cast<std::uint64_t>(_offset - _data_start) / 2;
+diff --git a/src/engine/audio/wav/follow.hpp b/src/engine/audio/wav/follow.hpp
+index 4d307c6..d6bc13f 100644
+--- a/src/engine/audio/wav/follow.hpp
++++ b/src/engine/audio/wav/follow.hpp
+@@ -30,6 +30,7 @@ public:
+   WavFollower& operator=(WavFollower&&) = delete;
+   ~WavFollower();
+   yx::Result<std::vector<float>> read(bool finalized = false);
++  yx::Result<std::vector<float>> read_range(std::uint64_t begin, std::uint64_t end) const;
+   [[nodiscard]] std::uint64_t samples_read() const;
+   [[nodiscard]] bool complete() const;
+   yx::Result<void> recover_tail();
+diff --git a/src/engine/transcription/rolling/assembly.cpp b/src/engine/transcription/rolling/assembly.cpp
+new file mode 100644
+index 0000000..207540a
+--- /dev/null
++++ b/src/engine/transcription/rolling/assembly.cpp
+@@ -0,0 +1,69 @@
++#include "engine/transcription/rolling/jobs.hpp"
++
++#include "engine/transcription/rolling/quality.hpp"
++#include "engine/transcription/rolling/reconcile.hpp"
++
++#include <algorithm>
++#include <numeric>
++#include <utility>
++
++namespace engine::transcription::rolling {
++
++yx::Result<bool> Jobs::assemble(const Emit& emit)
++{
++  if (!_finished || pending()) {
++    return yx::fail(yx::ErrorCode::transcription, "rolling jobs are still pending");
++  }
++  bool complete = true;
++  std::vector<Word> tail;
++  std::uint64_t previous_end = 0;
++  std::uint64_t previous_begin = 0;
++  for (std::uint64_t id = 0; id < _count; ++id) {
++    YX_TRY(job, _load(id));
++    if (job.id != id || job.begin > previous_end || job.end <= previous_end ||
++        (id != 0 && job.begin <= previous_begin) || job.end > audio_end()) {
++      return yx::fail(yx::ErrorCode::transcription, "invalid rolling job extent");
++    }
++    complete = complete && job.state != CoverageState::unresolved;
++    // Retain the whole preceding window until the next result is available.
++    // This permits late recovery and avoids committing words before a seam.
++    auto merged = reconcile(tail, job.words, std::midpoint(job.begin, previous_end), previous_end);
++    if (merged.unresolved || merged.unverified_extent) {
++      const auto begin = job.begin > 2 * RATE ? job.begin - 2 * RATE : 0;
++      const auto end = std::min(job.end, previous_end + 2 * RATE);
++      if (end > begin) {
++        YX_TRY(audio, _read(begin, end));
++        YX_TRY(speech, _inspect(audio));
++        if (speech.end != 0 || speech.uncertain) {
++          YX_TRY(replay, _infer(audio, speech, DecodePurpose::seam));
++          if (recovery::_valid(replay, speech, audio.size())) {
++            recovery::_offset(replay, begin);
++            merged = reconcile(tail, job.words, std::midpoint(job.begin, previous_end),
++                               previous_end, replay);
++          }
++        }
++      }
++    }
++    complete = complete && !merged.unresolved && !merged.unverified_extent;
++    // Future windows begin at or after job.end - OVERLAP. Keep a guard for
++    // timestamp drift rather than committing the boundary prematurely.
++    const auto guard = OVERLAP + 2 * RATE;
++    const auto cutoff = job.end > guard ? job.end - guard : 0;
++    const auto split = std::find_if(merged.words.begin(), merged.words.end(), [&](const Word& word) {
++      return word.end > cutoff;
++    });
++    const auto prefix = std::span<const Word>(merged.words).first(
++        static_cast<std::size_t>(split - merged.words.begin()));
++    YX_TRY(emit(recovery::_text(prefix)));
++    tail.assign(std::make_move_iterator(split), std::make_move_iterator(merged.words.end()));
++    previous_begin = job.begin;
++    previous_end = job.end;
++  }
++  if (previous_end != audio_end()) {
++    return yx::fail(yx::ErrorCode::transcription, "rolling job coverage mismatch");
++  }
++  YX_TRY(emit(recovery::_text(tail)));
++  return yx::ok(complete);
++}
++
++} // namespace engine::transcription::rolling
+diff --git a/src/engine/transcription/rolling/jobs.cpp b/src/engine/transcription/rolling/jobs.cpp
+new file mode 100644
+index 0000000..291ae9a
+--- /dev/null
++++ b/src/engine/transcription/rolling/jobs.cpp
+@@ -0,0 +1,250 @@
++#include "engine/transcription/rolling/jobs.hpp"
++
++#include "engine/transcription/rolling/quality.hpp"
++#include "engine/transcription/rolling/reconcile.hpp"
++
++#include <algorithm>
++#include <iostream>
++#include <iterator>
++#include <numeric>
++#include <utility>
++
++namespace engine::transcription::rolling {
++namespace {
++using recovery::Words;
++constexpr auto STEP = 2 * RATE;
++constexpr auto PROBE = 3 * RATE;
++constexpr auto PAUSE = 3 * RATE / 4;
++constexpr unsigned MAX_ATTEMPTS = 8;
++constexpr std::size_t MAX_PROMPT = 224;
++
++bool _valid_candidate(Words& words, const Speech& speech, std::size_t size)
++{
++  for (auto& word : words) {
++    if (word.begin < size && word.end > size && word.end - size <= PAUSE) {
++      word.end = size;
++    }
++  }
++  return recovery::_valid(words, speech, size);
++}
++} // namespace
++
++Jobs::Jobs(Decode decode, Inspect inspect, Prepare prepare, ReadAudio read, SaveJob save, LoadJob load)
++    : _decode(std::move(decode)), _inspect(std::move(inspect)), _prepare(std::move(prepare)),
++      _read(std::move(read)), _save(std::move(save)), _load(std::move(load))
++{
++  _audio.reserve(LIMIT);
++}
++
++yx::Result<Words> Jobs::_infer(std::span<const float> audio, const Speech& speech,
++                              DecodePurpose purpose)
++{
++  if (!_prepared) {
++    if (_prepare) {
++      YX_TRY(prompt, _prepare());
++      _prompt = std::move(prompt);
++    }
++    _prepared = true;
++  }
++  std::vector<std::int32_t> prompt;
++  if (purpose == DecodePurpose::primary || purpose == DecodePurpose::configured) {
++    prompt = _prompt;
++    if (purpose == DecodePurpose::primary) {
++      prompt.insert(prompt.end(), _history.begin(), _history.end());
++    }
++  }
++  auto result = _decode(audio, prompt, speech, purpose);
++  if (!result && result.error().code == yx::ErrorCode::transcription) {
++    std::clog << "rolling: inference failed: " << result.error().message << '\n';
++    return yx::ok(Words{});
++  }
++  return result;
++}
++
++yx::Result<void> Jobs::_attempt(Job& job, std::span<const float> audio, const Speech& speech)
++{
++  ++job.attempt;
++  if (job.attempt == 2 && _prompt.empty()) {
++    ++job.attempt;
++  }
++  while (job.attempt >= 5 && job.attempt <= 7 &&
++         audio.size() <= (job.attempt == 5 ? 15U : job.attempt == 6 ? 10U : 7U) * RATE) {
++    ++job.attempt;
++  }
++  if (speech.end == 0 && !speech.uncertain && !speech.detector_failed) {
++    if (job.attempt == 1) {
++      job.state = CoverageState::likely_silence;
++    }
++    // A later VAD negative cannot invalidate earlier positive speech evidence.
++    return yx::ok();
++  }
++  Words words;
++  if (job.attempt <= 4 || job.attempt == 8) {
++    const auto purpose = job.attempt == 1 ? DecodePurpose::primary
++                         : job.attempt == 2 ? DecodePurpose::configured
++                         : job.attempt == 3 ? DecodePurpose::independent
++                         : job.attempt == 4 ? DecodePurpose::beam
++                                            : DecodePurpose::beam_permissive;
++    YX_TRY(candidate, _infer(audio, speech, purpose));
++    words = std::move(candidate);
++  }
++  else {
++    const auto width = (job.attempt == 5 ? 15U : job.attempt == 6 ? 10U : 7U) * RATE;
++    const auto overlap = 2 * RATE;
++    std::uint64_t previous_end = 0;
++    bool valid = true;
++    for (std::uint64_t begin = 0; begin < audio.size();) {
++      const auto end = std::min<std::uint64_t>(audio.size(), begin + width);
++      const auto part = audio.subspan(begin, end - begin);
++      auto activity = recovery::_clip_activity(speech, begin, end);
++      if (speech.uncertain && activity.end == 0) {
++        YX_TRY(local, _inspect(part));
++        activity = std::move(local);
++      }
++      if (activity.end != 0 || activity.uncertain) {
++        YX_TRY(local, _infer(part, activity, DecodePurpose::localized));
++        if (!_valid_candidate(local, activity, part.size())) {
++          valid = false;
++        }
++        else {
++          recovery::_offset(local, begin);
++          auto merged = reconcile(words, local, std::midpoint(begin, previous_end), previous_end);
++          valid = valid && !merged.unresolved && !merged.unverified_extent;
++          words = std::move(merged.words);
++        }
++      }
++      previous_end = end;
++      if (end == audio.size()) {
++        break;
++      }
++      begin = end - overlap;
++    }
++    if (!valid) {
++      // Keep the valid regions for an explicitly incomplete final result.
++      if (!speech.detector_failed && !speech.uncertain && words.size() > job.words.size()) {
++        recovery::_offset(words, job.begin);
++        job.words = std::move(words);
++      }
++      return yx::ok();
++    }
++  }
++  if (_valid_candidate(words, speech, audio.size())) {
++    // A detector failure gives no independent acoustic evidence. Keep the
++    // text as a partial hypothesis rather than silently declaring success.
++    if (!speech.uncertain && !speech.detector_failed) {
++      job.state = CoverageState::recognized;
++      recovery::_offset(words, job.begin);
++      job.words = std::move(words);
++    }
++  }
++  return yx::ok();
++}
++
++yx::Result<void> Jobs::_seal(const Speech& speech, bool final)
++{
++  Job job{.id = _count, .begin = _base, .end = _base + _audio.size(), .speech = speech};
++  // Persist the outstanding job before inference. The WAV is already on disk.
++  YX_TRY(_save(job));
++  YX_TRY(_attempt(job, _audio, speech));
++  YX_TRY(_save(job));
++  ++_count;
++  _last_end = job.end;
++  _history.clear();
++  if (job.state == CoverageState::recognized) {
++    for (const auto& word : job.words) {
++      _history.insert(_history.end(), word.tokens.begin(), word.tokens.end());
++    }
++    const auto budget = MAX_PROMPT - std::min(MAX_PROMPT, _prompt.size());
++    if (_history.size() > budget) {
++      _history.erase(_history.begin(), _history.end() - static_cast<std::ptrdiff_t>(budget));
++    }
++  }
++  else if (job.state == CoverageState::unresolved && !speech.weak) {
++    _retry.push_back(job.id);
++  }
++  const auto silence = _audio.size() - std::min<std::uint64_t>(speech.end, _audio.size());
++  const auto overlap = !speech.uncertain && silence >= PAUSE ? std::min(OVERLAP, silence / 2)
++                                                           : OVERLAP;
++  const auto advance = final ? _audio.size() : _audio.size() - overlap;
++  _audio.erase(_audio.begin(), _audio.begin() + static_cast<std::ptrdiff_t>(advance));
++  _base += advance;
++  _next_check = TARGET;
++  return yx::ok();
++}
++
++yx::Result<void> Jobs::append(std::span<const float> samples)
++{
++  if (_finished) {
++    return yx::fail(yx::ErrorCode::transcription, "rolling queue already finished");
++  }
++  while (!samples.empty()) {
++    const auto count = std::min(samples.size(), _next_check - _audio.size());
++    _audio.insert(_audio.end(), samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(count));
++    samples = samples.subspan(count);
++    if (_audio.size() != _next_check) {
++      continue;
++    }
++    bool seal = _audio.size() == LIMIT;
++    if (!seal) {
++      YX_TRY(tail, _inspect(std::span<const float>(_audio).last(PROBE)));
++      seal = !tail.uncertain && PROBE - std::min(PROBE, tail.end) >= PAUSE;
++    }
++    if (seal) {
++      YX_TRY(speech, _inspect(_audio));
++      seal = _audio.size() == LIMIT ||
++             (!speech.uncertain && _audio.size() - std::min<std::uint64_t>(speech.end, _audio.size()) >= PAUSE);
++      if (seal) {
++        YX_TRY(_seal(speech, false));
++      }
++    }
++    if (!seal) {
++      _next_check = std::min(LIMIT, _next_check + STEP);
++    }
++  }
++  return yx::ok();
++}
++
++yx::Result<void> Jobs::recover_one()
++{
++  if (_retry.empty()) {
++    return yx::ok();
++  }
++  const auto id = _retry.front();
++  _retry.pop_front();
++  YX_TRY(job, _load(id));
++  YX_TRY(audio, _read(job.begin, job.end));
++  if (audio.size() != job.end - job.begin) {
++    return yx::fail(yx::ErrorCode::audio_read, "recovery PCM extent mismatch");
++  }
++  if (job.speech.detector_failed) {
++    YX_TRY(observed, _inspect(audio));
++    if (observed.end != 0 && !observed.detector_failed) {
++      job.speech = std::move(observed);
++    }
++  }
++  YX_TRY(_attempt(job, audio, job.speech));
++  YX_TRY(_save(job));
++  if (job.state == CoverageState::unresolved && job.attempt < MAX_ATTEMPTS) {
++    _retry.push_back(id);
++  }
++  return yx::ok();
++}
++
++yx::Result<void> Jobs::seal_tail()
++{
++  if (_finished) {
++    return yx::ok();
++  }
++  if (audio_end() > _last_end) {
++    YX_TRY(speech, _inspect(_audio));
++    YX_TRY(_seal(speech, true));
++  }
++  else {
++    _base += _audio.size();
++    _audio.clear();
++  }
++  _finished = true;
++  return yx::ok();
++}
++
++} // namespace engine::transcription::rolling
+diff --git a/src/engine/transcription/rolling/jobs.hpp b/src/engine/transcription/rolling/jobs.hpp
+new file mode 100644
+index 0000000..edc0c39
+--- /dev/null
++++ b/src/engine/transcription/rolling/jobs.hpp
+@@ -0,0 +1,64 @@
++#ifndef ASRYX_ROLLING_JOBS_HPP
++#define ASRYX_ROLLING_JOBS_HPP
++
++#include "engine/transcription/rolling/rolling.hpp"
++
++#include <filesystem>
++#include <optional>
++
++namespace engine::transcription::rolling {
++
++struct Job
++{
++  std::uint64_t id;
++  std::uint64_t begin;
++  std::uint64_t end;
++  unsigned attempt = 0;
++  CoverageState state = CoverageState::unresolved;
++  std::vector<Word> words{};
++  Speech speech{.end = 0, .seconds = 0.0};
++};
++
++using ReadAudio = std::function<yx::Result<std::vector<float>>(std::uint64_t, std::uint64_t)>;
++using SaveJob = std::function<yx::Result<void>(const Job&)>;
++using LoadJob = std::function<yx::Result<Job>(std::uint64_t)>;
++using Emit = std::function<yx::Result<void>(std::string_view)>;
++
++// The recorder owns the PCM. Jobs retain offsets, never copies of a long recording.
++class Jobs final
++{
++public:
++  Jobs(Decode decode, Inspect inspect, Prepare prepare, ReadAudio read, SaveJob save, LoadJob load);
++  yx::Result<void> append(std::span<const float> samples);
++  yx::Result<void> recover_one();
++  yx::Result<void> seal_tail();
++  yx::Result<bool> assemble(const Emit& emit);
++  [[nodiscard]] bool pending() const { return !_retry.empty(); }
++  [[nodiscard]] std::uint64_t audio_end() const { return _base + _audio.size(); }
++  [[nodiscard]] std::uint64_t count() const { return _count; }
++
++private:
++  Decode _decode;
++  Inspect _inspect;
++  Prepare _prepare;
++  ReadAudio _read;
++  SaveJob _save;
++  LoadJob _load;
++  std::vector<float> _audio;
++  std::vector<std::int32_t> _prompt;
++  std::vector<std::int32_t> _history;
++  std::deque<std::uint64_t> _retry;
++  std::uint64_t _base = 0;
++  std::uint64_t _count = 0;
++  std::uint64_t _last_end = 0;
++  std::uint64_t _next_check = TARGET;
++  bool _finished = false;
++  bool _prepared = false;
++  yx::Result<void> _seal(const Speech& speech, bool final);
++  yx::Result<std::vector<Word>> _infer(std::span<const float> audio, const Speech& speech,
++                                      DecodePurpose purpose);
++  yx::Result<void> _attempt(Job& job, std::span<const float> audio, const Speech& speech);
++};
++
++} // namespace engine::transcription::rolling
++#endif
+diff --git a/src/engine/transcription/rolling/quality.cpp b/src/engine/transcription/rolling/quality.cpp
+new file mode 100644
+index 0000000..0fca145
+--- /dev/null
++++ b/src/engine/transcription/rolling/quality.cpp
+@@ -0,0 +1,130 @@
++#include "engine/transcription/rolling/quality.hpp"
++
++#include <algorithm>
++#include <cmath>
++
++namespace engine::transcription::rolling {
++
++namespace recovery {
++
++namespace {
++constexpr auto MAX_UNCOVERED = 2 * RATE;
++constexpr auto GUARD = RATE * 3 / 4;
++} // namespace
++
++std::string _text(std::span<const Word> words)
++{
++  std::string text;
++  for (const auto& word : words) {
++    text += word.text;
++  }
++  return text;
++}
++
++Quality _quality(std::span<const Word> words, const Speech& speech, std::size_t size)
++{
++  Quality result;
++  const auto text = _text(words);
++  if (vad::content_units(text) == 0) {
++    return result;
++  }
++  result.density = speech.intervals.empty() || !vad::looks_suspicious(text, speech.seconds);
++  double confidence = 0.0;
++  std::size_t count = 0;
++  std::vector<vad::Interval> covered;
++  std::uint64_t previous_begin = 0;
++  for (const auto& word : words) {
++    if (word.begin < previous_begin || word.begin > word.end || word.end > size || !std::isfinite(word.confidence) ||
++        word.confidence < 0.0F || word.confidence > 1.0F)
++    {
++      return result;
++    }
++    previous_begin = word.begin;
++    if (vad::content_units(word.text) == 0) {
++      continue;
++    }
++    if (!speech.intervals.empty() && !std::ranges::any_of(
++        speech.intervals, [&](const vad::Interval& interval) {
++          return word.begin < interval.end + GUARD && word.end + GUARD > interval.begin;
++        })) {
++      return result;
++    }
++    confidence += static_cast<double>(word.confidence);
++    ++count;
++    if (word.end > word.begin && (word.timed || word.end - word.begin <= 2 * RATE)) {
++      covered.push_back({word.begin > GUARD ? word.begin - GUARD : 0,
++                         std::min<std::uint64_t>(size, word.end + GUARD)});
++    }
++  }
++  if (count == 0 || confidence / static_cast<double>(count) < 0.25) {
++    return result;
++  }
++  result.lexical = true;
++  std::ranges::sort(covered, {}, &vad::Interval::begin);
++  for (const auto& interval : speech.intervals) {
++    if (interval.end > size || interval.begin >= interval.end) {
++      result.lexical = false;
++      return result;
++    }
++    auto cursor = interval.begin;
++    std::uint64_t missing = 0;
++    std::vector<vad::Interval> gaps;
++    for (const auto& extent : covered) {
++      if (extent.end <= cursor) {
++        continue;
++      }
++      if (extent.begin >= interval.end) {
++        break;
++      }
++      if (extent.begin > cursor) {
++        gaps.push_back({cursor, extent.begin});
++        missing += extent.begin - cursor;
++      }
++      cursor = std::max(cursor, std::min(extent.end, interval.end));
++    }
++    if (cursor < interval.end) {
++      gaps.push_back({cursor, interval.end});
++      missing += interval.end - cursor;
++    }
++    const bool largely_missing = missing >= RATE && missing * 2 > interval.end - interval.begin;
++    for (const auto& gap : gaps) {
++      if (largely_missing || gap.end - gap.begin >= MAX_UNCOVERED) {
++        result.gaps.push_back(gap);
++      }
++    }
++  }
++  return result;
++}
++
++bool _valid(std::span<const Word> words, const Speech& speech, std::size_t size)
++{
++  return _quality(words, speech, size).valid();
++}
++
++Speech _clip_activity(const Speech& speech, std::uint64_t begin, std::uint64_t end)
++{
++  Speech activity{.end = 0, .seconds = 0};
++  for (const auto& interval : speech.intervals) {
++    const auto left = std::max(interval.begin, begin);
++    const auto right = std::min(interval.end, end);
++    if (right <= left) {
++      continue;
++    }
++    activity.intervals.push_back({left - begin, right - begin});
++    activity.end = right - begin;
++    activity.seconds += static_cast<double>(right - left) / RATE;
++  }
++  return activity;
++}
++
++void _offset(Words& words, std::uint64_t base)
++{
++  for (auto& word : words) {
++    word.begin += base;
++    word.end += base;
++  }
++}
++
++} // namespace
++
++} // namespace engine::transcription::rolling
+diff --git a/src/engine/transcription/rolling/quality.hpp b/src/engine/transcription/rolling/quality.hpp
+new file mode 100644
+index 0000000..f3163d9
+--- /dev/null
++++ b/src/engine/transcription/rolling/quality.hpp
+@@ -0,0 +1,29 @@
++#ifndef ASRYX_ENGINE_TRANSCRIPTION_ROLLING_QUALITY_HPP
++#define ASRYX_ENGINE_TRANSCRIPTION_ROLLING_QUALITY_HPP
++
++#include "engine/transcription/rolling/rolling.hpp"
++
++namespace engine::transcription::rolling::recovery {
++
++using Words = std::vector<Word>;
++
++struct Quality
++{
++  bool lexical = false;
++  bool density = false;
++  std::vector<vad::Interval> gaps;
++  [[nodiscard]] bool valid() const
++  {
++    return lexical && density && gaps.empty();
++  }
++};
++
++std::string _text(std::span<const Word> words);
++Quality _quality(std::span<const Word> words, const Speech& speech, std::size_t size);
++bool _valid(std::span<const Word> words, const Speech& speech, std::size_t size);
++Speech _clip_activity(const Speech& speech, std::uint64_t begin, std::uint64_t end);
++void _offset(Words& words, std::uint64_t base);
++
++} // namespace engine::transcription::rolling::recovery
++
++#endif
+diff --git a/src/engine/transcription/rolling/reconcile.cpp b/src/engine/transcription/rolling/reconcile.cpp
+index 978c5ba..0320640 100644
+--- a/src/engine/transcription/rolling/reconcile.cpp
++++ b/src/engine/transcription/rolling/reconcile.cpp
+@@ -5,6 +5,7 @@
+ #include <iterator>
+ #include <numeric>
+ #include <utility>
++#include <map>
+ 
+ namespace engine::transcription::rolling {
+ 
+@@ -50,17 +51,21 @@ std::vector<std::string> _normalize_words(std::span<const Word> words)
+   return normalized;
+ }
+ 
+-std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right)
++std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right,
++                     std::uint64_t tolerance, std::int64_t shift)
+ {
+   const auto& old = *left.word;
+   const auto& next = *right.word;
+-  if (old.begin > next.end + TOLERANCE || next.begin > old.end + TOLERANCE) {
++  const auto extent_guard = shift == 0 ? tolerance : 2 * TOLERANCE;
++  if (old.begin > next.end + extent_guard || next.begin > old.end + extent_guard) {
+     return 0;
+   }
+-  const auto distance = old.timed && next.timed ? _distance(std::midpoint(old.begin, old.end),
+-                                                            std::midpoint(next.begin, next.end))
+-                                                : 0;
+-  if (distance > TOLERANCE) {
++  const auto left_mid = static_cast<std::int64_t>(std::midpoint(old.begin, old.end));
++  const auto right_mid = static_cast<std::int64_t>(std::midpoint(next.begin, next.end));
++  const auto distance = old.timed && next.timed
++                            ? static_cast<std::uint64_t>(std::abs(left_mid - right_mid - shift))
++                            : 0;
++  if (distance > tolerance) {
+     return 0;
+   }
+   if (old.text != next.text && (left.normalized.empty() || left.normalized != right.normalized)) {
+@@ -80,9 +85,63 @@ std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
+   }
+   const auto left = _normalize_words(old);
+   const auto right = _normalize_words(next);
++  std::map<std::string_view, std::size_t> left_counts;
++  std::map<std::string_view, std::size_t> right_counts;
++  for (const auto& word : left) {
++    ++left_counts[word];
++  }
++  for (const auto& word : right) {
++    ++right_counts[word];
++  }
++  std::vector<bool> unique_left;
++  std::vector<bool> unique_right;
++  for (const auto& word : left) {
++    unique_left.push_back(left_counts.at(word) == 1 && !word.empty());
++  }
++  for (const auto& word : right) {
++    unique_right.push_back(right_counts.at(word) == 1 && !word.empty());
++  }
++  // Estimate a shared timestamp drift from matching, duration-consistent
++  // anchors. A single match cannot establish an offset, especially when the
++  // speaker repeats a word. Keep the original timestamps for output.
++  constexpr auto bin = static_cast<std::int64_t>(RATE / 20);
++  std::map<std::int64_t, unsigned> offsets;
++  for (std::size_t i = 0; i < old.size(); ++i) {
++    for (std::size_t j = 0; j < next.size(); ++j) {
++      if (left[i].empty() || left[i] != right[j] || !old[i].timed || !next[j].timed ||
++          _distance(old[i].end - old[i].begin, next[j].end - next[j].begin) > RATE / 5) {
++        continue;
++      }
++      const auto delta = static_cast<std::int64_t>(std::midpoint(old[i].begin, old[i].end)) -
++                         static_cast<std::int64_t>(std::midpoint(next[j].begin, next[j].end));
++      if (std::abs(delta) <= static_cast<std::int64_t>(2 * TOLERANCE)) {
++        const auto bucket = (delta + (delta >= 0 ? bin / 2 : -bin / 2)) / bin;
++        ++offsets[bucket];
++      }
++    }
++  }
++  std::int64_t shift = 0;
++  unsigned support = 1;
++  bool tied = false;
++  for (const auto& [bucket, count] : offsets) {
++    if (count > support) {
++      shift = bucket * bin;
++      support = count;
++      tied = false;
++    }
++    else if (count == support) {
++      tied = true;
++    }
++  }
++  if (tied || support < 2 || left_counts.size() < 2 || right_counts.size() < 2) {
++    shift = 0;
++  }
+   const auto weight_at = [&](std::size_t i, std::size_t j) {
++    // A unique lexical anchor can tolerate more timestamp drift. Repeated
++    // words use the narrow guard so adjacent occurrences remain distinct.
++    const auto tolerance = unique_left[i] && unique_right[j] ? 2 * TOLERANCE : TOLERANCE;
+     return _weight({.word = &old[i], .normalized = left[i]},
+-                   {.word = &next[j], .normalized = right[j]});
++                   {.word = &next[j], .normalized = right[j]}, tolerance, shift);
+   };
+   const auto stride = next.size() + 1;
+   std::vector<std::int64_t> scores((old.size() + 1) * stride);
+diff --git a/src/engine/transcription/rolling/recovery.cpp b/src/engine/transcription/rolling/recovery.cpp
+new file mode 100644
+index 0000000..9dd7587
+--- /dev/null
++++ b/src/engine/transcription/rolling/recovery.cpp
+@@ -0,0 +1,262 @@
++#include "engine/transcription/rolling/rolling.hpp"
++
++#include "engine/transcription/rolling/quality.hpp"
++#include "engine/transcription/rolling/reconcile.hpp"
++
++#include <algorithm>
++#include <iostream>
++#include <iterator>
++#include <numeric>
++#include <utility>
++
++namespace engine::transcription::rolling {
++
++namespace {
++constexpr auto GUARD = RATE * 3 / 4;
++constexpr auto REPLAY_MARGIN = 2 * RATE;
++constexpr auto RECOVERY_WINDOW = 12 * RATE;
++constexpr auto RECOVERY_OVERLAP = 2 * RATE;
++} // namespace
++
++using namespace recovery;
++
++yx::Result<Words> Processor::_decode_once(std::span<const float> audio, Speech speech,
++                                          DecodePurpose purpose)
++{
++  const auto prompt = purpose == DecodePurpose::primary && !speech.uncertain && !speech.weak
++                          ? _build_prompt()
++                          : std::vector<std::int32_t>{};
++  auto decoded = _decode(audio, prompt, std::move(speech), purpose);
++  if (decoded) {
++    for (auto& word : *decoded) {
++      // Whisper's final timestamp is quantized and may extend slightly into
++      // padding. Do not turn a wholly out-of-range word into valid evidence.
++      if (word.begin < audio.size() && word.end > audio.size() && word.end - audio.size() <= GUARD)
++      {
++        word.end = audio.size();
++      }
++    }
++  }
++  return decoded;
++}
++
++yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::uint64_t base,
++                                           Speech speech, DecodePurpose purpose)
++{
++  if (_prepare) {
++    YX_TRY(prompt, _prepare());
++    _base_prompt = std::move(prompt);
++    _prepare = {};
++  }
++  // Cancellation and non-inference errors propagate. Inference errors are
++  // retried using the same bounded cascade as invalid hypotheses.
++  bool inference_failed = false;
++  const auto attempt = [&](std::span<const float> part, const Speech& activity,
++                           DecodePurpose mode) -> yx::Result<Words> {
++    auto decoded = _decode_once(part, activity, mode);
++    if (!decoded && decoded.error().code == yx::ErrorCode::transcription) {
++      inference_failed = true;
++      std::clog << "rolling: inference failed: " << decoded.error().message << std::endl;
++      return yx::ok(Words{});
++    }
++    return decoded;
++  };
++  YX_TRY(primary, attempt(audio, speech, purpose));
++  const auto accept = [&](Words words) {
++    _offset(words, base);
++    return yx::ok(std::move(words));
++  };
++  const auto quality = _quality(primary, speech, audio.size());
++  if (!speech.uncertain && quality.valid()) {
++    return accept(std::move(primary));
++  }
++  // Sensitive-only speech evidence does not justify a recovery cascade.
++  // A valid first result is accepted above; all other audio remains retained.
++  if (speech.weak) {
++    if (inference_failed || vad::content_units(_text(primary)) != 0) {
++      _mark_unresolved(base, base + audio.size());
++    }
++    return yx::ok(Words{});
++  }
++  // Two negative detectors plus an empty lexical hypothesis are evidence of
++  // likely silence, not a proof. The original PCM is retained regardless.
++  if (speech.uncertain && !speech.detector_failed && !inference_failed && audio.size() < RATE &&
++      _text(primary).empty())
++  {
++    return yx::ok(Words{});
++  }
++
++  std::clog << "rolling: suspicious output at samples " << base << ".." << base + audio.size()
++            << ", recovering without context" << std::endl;
++  // If timestamps locate one small omission, repair that region first instead
++  // of retranscribing the full window. The merged candidate must pass again.
++  if (!speech.uncertain && quality.lexical && quality.gaps.size() == 1) {
++    const auto& gap = quality.gaps.front();
++    const auto begin = gap.begin > REPLAY_MARGIN ? gap.begin - REPLAY_MARGIN : 0;
++    const auto end = std::min<std::uint64_t>(audio.size(), gap.end + REPLAY_MARGIN);
++    if (end - begin <= RECOVERY_WINDOW && end - begin < audio.size()) {
++      const auto activity = _clip_activity(speech, begin, end);
++      const auto part = audio.subspan(begin, end - begin);
++      YX_TRY(local, attempt(part, activity, DecodePurpose::localized));
++      if (!_valid(local, activity, part.size())) {
++        YX_TRY(beam, attempt(part, activity, DecodePurpose::beam));
++        local = std::move(beam);
++      }
++      if (_valid(local, activity, part.size())) {
++        _offset(local, begin);
++        auto repaired = reconcile(primary, local, std::midpoint(gap.begin, gap.end), end);
++        if (!repaired.unresolved && !repaired.unverified_extent &&
++            _valid(repaired.words, speech, audio.size()))
++        {
++          return accept(std::move(repaired.words));
++        }
++      }
++    }
++  }
++  // Seam, tail and localized decodes already use deterministic prompt-free
++  // greedy inference. Repeating the same configuration cannot recover speech.
++  Words independent;
++  if (purpose == DecodePurpose::primary) {
++    YX_TRY(retry, attempt(audio, speech, DecodePurpose::independent));
++    independent = std::move(retry);
++  }
++  else {
++    independent = primary;
++  }
++  if (speech.uncertain) {
++    // Agreement between two decodes of the same model is not independent
++    // acoustic evidence. Re-inspect a smaller acoustic region before trusting
++    // text that contradicts both VAD passes; otherwise preserve the WAV only.
++    if (_valid(primary, speech, audio.size()) && _valid(independent, speech, audio.size()) &&
++        _text(primary) == _text(independent))
++    {
++      const auto first = std::ranges::min_element(independent, {}, &Word::begin)->begin;
++      const auto last = std::ranges::max_element(independent, {}, &Word::end)->end;
++      const auto begin = first > RATE ? first - RATE : 0;
++      const auto end = std::min<std::uint64_t>(audio.size(), last + RATE);
++      if (end > begin && end - begin < audio.size()) {
++        const auto part = audio.subspan(begin, end - begin);
++        YX_TRY(activity, _inspect(part));
++        if (activity.end != 0 && !activity.uncertain) {
++          YX_TRY(local, attempt(part, activity, DecodePurpose::beam));
++          if (_valid(local, activity, part.size())) {
++            _mark_unresolved(base, base + audio.size());
++            _offset(local, begin);
++            return accept(std::move(local));
++          }
++        }
++      }
++    }
++    if (speech.detector_failed || inference_failed || vad::content_units(_text(primary)) != 0 ||
++        vad::content_units(_text(independent)) != 0)
++    {
++      _mark_unresolved(base, base + audio.size());
++    }
++    return yx::ok(Words{});
++  }
++  if (_valid(independent, speech, audio.size())) {
++    return accept(std::move(independent));
++  }
++
++  // Recover small acoustic windows only after the cheap primary and context-free
++  // attempts fail. Preserve overlap and reject unresolved reconciliation.
++  if (audio.size() > RECOVERY_WINDOW) {
++    Words recovered;
++    std::uint64_t previous_end = 0;
++    bool valid = true;
++    bool previous_valid = false;
++    for (std::uint64_t begin = 0; begin < audio.size();) {
++      const auto end = std::min<std::uint64_t>(audio.size(), begin + RECOVERY_WINDOW);
++      const auto part = audio.subspan(begin, end - begin);
++      YX_TRY(activity, _inspect(part));
++      // A positive original interval cannot disappear merely because the
++      // local VAD run missed it. Carry the original evidence into recovery.
++      for (const auto& interval : speech.intervals) {
++        const auto left = std::max(interval.begin, begin);
++        const auto right = std::min(interval.end, end);
++        if (right <= left) {
++          continue;
++        }
++        activity.intervals.push_back({left - begin, right - begin});
++      }
++      std::ranges::sort(activity.intervals, {}, &vad::Interval::begin);
++      std::vector<vad::Interval> combined;
++      for (const auto& interval : activity.intervals) {
++        if (!combined.empty() && interval.begin <= combined.back().end) {
++          combined.back().end = std::max(combined.back().end, interval.end);
++        }
++        else {
++          combined.push_back(interval);
++        }
++      }
++      activity.intervals = std::move(combined);
++      if (!activity.intervals.empty()) {
++        activity.end = activity.intervals.back().end;
++        activity.seconds = 0;
++        activity.uncertain = false;
++        for (const auto& interval : activity.intervals) {
++          activity.seconds += static_cast<double>(interval.end - interval.begin) / RATE;
++        }
++      }
++      bool current_valid = false;
++      if (activity.end != 0 || activity.uncertain) {
++        YX_TRY(local, attempt(part, activity, DecodePurpose::localized));
++        if (!_valid(local, activity, part.size())) {
++          YX_TRY(beam, attempt(part, activity, DecodePurpose::beam));
++          local = std::move(beam);
++        }
++        if (!_valid(local, activity, part.size()) || activity.uncertain) {
++          valid = false;
++          _mark_unresolved(base + begin, base + end);
++        }
++        else {
++          current_valid = true;
++          _offset(local, begin);
++          if (!previous_valid || recovered.empty()) {
++            // Keep earlier valid regions even if an intervening decode failed.
++            recovered.insert(recovered.end(), std::make_move_iterator(local.begin()),
++                             std::make_move_iterator(local.end()));
++          }
++          else {
++            auto merged =
++                reconcile(recovered, local, std::midpoint(begin, previous_end), previous_end);
++            if (merged.unresolved || merged.unverified_extent) {
++              valid = false;
++              _mark_unresolved(base + begin, base + previous_end, false);
++              _ambiguous = _ambiguous || merged.unresolved;
++              _unverified_extent = _unverified_extent || merged.unverified_extent;
++            }
++            recovered = std::move(merged.words);
++          }
++        }
++      }
++      previous_valid = current_valid;
++      previous_end = end;
++      if (end == audio.size()) {
++        break;
++      }
++      begin = end - RECOVERY_OVERLAP;
++    }
++    if (valid && _valid(recovered, speech, audio.size())) {
++      return accept(std::move(recovered));
++    }
++    if (!recovered.empty()) {
++      if (valid) {
++        _mark_unresolved(base, base + audio.size());
++      }
++      return accept(std::move(recovered));
++    }
++  }
++  else {
++    YX_TRY(beam, attempt(audio, speech, DecodePurpose::beam));
++    if (_valid(beam, speech, audio.size())) {
++      return accept(std::move(beam));
++    }
++  }
++  if (purpose != DecodePurpose::seam) {
++    _mark_unresolved(base, base + audio.size());
++  }
++  return yx::ok(Words{});
++}
++
++} // namespace engine::transcription::rolling
+diff --git a/src/engine/transcription/rolling/rolling.cpp b/src/engine/transcription/rolling/rolling.cpp
+index 12c1aa5..5db1b6d 100644
+--- a/src/engine/transcription/rolling/rolling.cpp
++++ b/src/engine/transcription/rolling/rolling.cpp
+@@ -24,9 +24,11 @@ constexpr std::size_t MAX_HISTORY_BYTES = 220;
+ 
+ } // namespace
+ 
+-Processor::Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt)
++Processor::Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt,
++                     Prepare prepare)
+     : _decode(std::move(decode))
+     , _inspect(std::move(inspect))
++    , _prepare(std::move(prepare))
+     , _base_prompt(std::move(base_prompt))
+ {
+   _audio.reserve(LIMIT);
+@@ -75,131 +77,6 @@ std::vector<vad::Interval> Processor::take_unresolved()
+   return std::exchange(_unresolved, {});
+ }
+ 
+-namespace {
+-
+-using Words = std::vector<Word>;
+-constexpr auto MAX_UNCOVERED = 2 * RATE;
+-constexpr auto RECOVERY_WINDOW = 12 * RATE;
+-constexpr auto RECOVERY_OVERLAP = 2 * RATE;
+-
+-std::string _text(std::span<const Word> words)
+-{
+-  std::string text;
+-  for (const auto& word : words) {
+-    text += word.text;
+-  }
+-  return text;
+-}
+-
+-struct Quality
+-{
+-  bool lexical = false;
+-  bool density = false;
+-  std::vector<vad::Interval> gaps;
+-  [[nodiscard]] bool valid() const
+-  {
+-    return lexical && density && gaps.empty();
+-  }
+-};
+-
+-Quality _quality(std::span<const Word> words, const Speech& speech, std::size_t size)
+-{
+-  Quality result;
+-  const auto text = _text(words);
+-  if (vad::content_units(text) == 0) {
+-    return result;
+-  }
+-  result.density = speech.intervals.empty() || !vad::looks_suspicious(text, speech.seconds);
+-  double confidence = 0.0;
+-  std::size_t count = 0;
+-  std::vector<vad::Interval> covered;
+-  for (const auto& word : words) {
+-    if (word.begin > word.end || word.end > size || !std::isfinite(word.confidence) ||
+-        word.confidence < 0.0F || word.confidence > 1.0F)
+-    {
+-      return result;
+-    }
+-    if (vad::content_units(word.text) == 0) {
+-      continue;
+-    }
+-    confidence += static_cast<double>(word.confidence);
+-    ++count;
+-    if (word.end > word.begin) {
+-      covered.push_back({word.begin > GUARD ? word.begin - GUARD : 0,
+-                         std::min<std::uint64_t>(size, word.end + GUARD)});
+-    }
+-  }
+-  if (count == 0 || confidence / static_cast<double>(count) < 0.25) {
+-    return result;
+-  }
+-  result.lexical = true;
+-  std::ranges::sort(covered, {}, &vad::Interval::begin);
+-  for (const auto& interval : speech.intervals) {
+-    if (interval.end > size || interval.begin >= interval.end) {
+-      result.lexical = false;
+-      return result;
+-    }
+-    auto cursor = interval.begin;
+-    std::uint64_t missing = 0;
+-    std::vector<vad::Interval> gaps;
+-    for (const auto& extent : covered) {
+-      if (extent.end <= cursor) {
+-        continue;
+-      }
+-      if (extent.begin >= interval.end) {
+-        break;
+-      }
+-      if (extent.begin > cursor) {
+-        gaps.push_back({cursor, extent.begin});
+-        missing += extent.begin - cursor;
+-      }
+-      cursor = std::max(cursor, std::min(extent.end, interval.end));
+-    }
+-    if (cursor < interval.end) {
+-      gaps.push_back({cursor, interval.end});
+-      missing += interval.end - cursor;
+-    }
+-    const bool largely_missing = missing >= RATE && missing * 2 > interval.end - interval.begin;
+-    for (const auto& gap : gaps) {
+-      if (largely_missing || gap.end - gap.begin >= MAX_UNCOVERED) {
+-        result.gaps.push_back(gap);
+-      }
+-    }
+-  }
+-  return result;
+-}
+-
+-bool _valid(std::span<const Word> words, const Speech& speech, std::size_t size)
+-{
+-  return _quality(words, speech, size).valid();
+-}
+-
+-Speech _clip_activity(const Speech& speech, std::uint64_t begin, std::uint64_t end)
+-{
+-  Speech activity{.end = 0, .seconds = 0};
+-  for (const auto& interval : speech.intervals) {
+-    const auto left = std::max(interval.begin, begin);
+-    const auto right = std::min(interval.end, end);
+-    if (right <= left) {
+-      continue;
+-    }
+-    activity.intervals.push_back({left - begin, right - begin});
+-    activity.end = right - begin;
+-    activity.seconds += static_cast<double>(right - left) / RATE;
+-  }
+-  return activity;
+-}
+-
+-void _offset(Words& words, std::uint64_t base)
+-{
+-  for (auto& word : words) {
+-    word.begin += base;
+-    word.end += base;
+-  }
+-}
+-
+-} // namespace
+-
+ void Processor::_mark_unresolved(std::uint64_t begin, std::uint64_t end, bool missing)
+ {
+   _missing_speech = _missing_speech || missing;
+@@ -217,205 +94,6 @@ void Processor::_mark_unresolved(std::uint64_t begin, std::uint64_t end, bool mi
+   }
+ }
+ 
+-yx::Result<Words> Processor::_decode_once(std::span<const float> audio, Speech speech,
+-                                          DecodePurpose purpose)
+-{
+-  const auto prompt = purpose == DecodePurpose::primary && !speech.uncertain
+-                          ? _build_prompt()
+-                          : std::vector<std::int32_t>{};
+-  auto decoded = _decode(audio, prompt, std::move(speech), purpose);
+-  if (decoded) {
+-    for (auto& word : *decoded) {
+-      // Whisper's final timestamp is quantized and may extend slightly into
+-      // padding. Do not turn a wholly out-of-range word into valid evidence.
+-      if (word.begin < audio.size() && word.end > audio.size() && word.end - audio.size() <= GUARD)
+-      {
+-        word.end = audio.size();
+-      }
+-    }
+-  }
+-  return decoded;
+-}
+-
+-yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::uint64_t base,
+-                                           Speech speech, DecodePurpose purpose)
+-{
+-  // Cancellation and non-inference errors propagate. Inference errors are
+-  // retried using the same bounded cascade as invalid hypotheses.
+-  bool inference_failed = false;
+-  const auto attempt = [&](std::span<const float> part, const Speech& activity,
+-                           DecodePurpose mode) -> yx::Result<Words> {
+-    auto decoded = _decode_once(part, activity, mode);
+-    if (!decoded && decoded.error().code == yx::ErrorCode::transcription) {
+-      inference_failed = true;
+-      std::clog << "rolling: inference failed: " << decoded.error().message << std::endl;
+-      return yx::ok(Words{});
+-    }
+-    return decoded;
+-  };
+-  YX_TRY(primary, attempt(audio, speech, purpose));
+-  const auto accept = [&](Words words) {
+-    _offset(words, base);
+-    return yx::ok(std::move(words));
+-  };
+-  const auto quality = _quality(primary, speech, audio.size());
+-  if (!speech.uncertain && quality.valid()) {
+-    return accept(std::move(primary));
+-  }
+-  // Two negative detectors plus an empty lexical hypothesis are evidence of
+-  // likely silence, not a proof. The original PCM is retained regardless.
+-  if (speech.uncertain && !speech.detector_failed && !inference_failed && audio.size() < RATE &&
+-      _text(primary).empty())
+-  {
+-    return yx::ok(Words{});
+-  }
+-
+-  std::clog << "rolling: suspicious output at samples " << base << ".." << base + audio.size()
+-            << ", recovering without context" << std::endl;
+-  // If timestamps locate one small omission, repair that region first instead
+-  // of retranscribing the full window. The merged candidate must pass again.
+-  if (!speech.uncertain && quality.lexical && quality.gaps.size() == 1) {
+-    const auto& gap = quality.gaps.front();
+-    const auto begin = gap.begin > REPLAY_MARGIN ? gap.begin - REPLAY_MARGIN : 0;
+-    const auto end = std::min<std::uint64_t>(audio.size(), gap.end + REPLAY_MARGIN);
+-    if (end - begin <= RECOVERY_WINDOW && end - begin < audio.size()) {
+-      const auto activity = _clip_activity(speech, begin, end);
+-      const auto part = audio.subspan(begin, end - begin);
+-      YX_TRY(local, attempt(part, activity, DecodePurpose::localized));
+-      if (!_valid(local, activity, part.size())) {
+-        YX_TRY(beam, attempt(part, activity, DecodePurpose::beam));
+-        local = std::move(beam);
+-      }
+-      if (_valid(local, activity, part.size())) {
+-        _offset(local, begin);
+-        auto repaired = reconcile(primary, local, std::midpoint(gap.begin, gap.end), end);
+-        if (!repaired.unresolved && !repaired.unverified_extent &&
+-            _valid(repaired.words, speech, audio.size()))
+-        {
+-          return accept(std::move(repaired.words));
+-        }
+-      }
+-    }
+-  }
+-  YX_TRY(independent, attempt(audio, speech, DecodePurpose::independent));
+-  if (speech.uncertain) {
+-    // Agreement between two decodes of the same model is not independent
+-    // acoustic evidence. Re-inspect a smaller acoustic region before trusting
+-    // text that contradicts both VAD passes; otherwise preserve the WAV only.
+-    if (_valid(primary, speech, audio.size()) && _valid(independent, speech, audio.size()) &&
+-        _text(primary) == _text(independent))
+-    {
+-      const auto first = std::ranges::min_element(independent, {}, &Word::begin)->begin;
+-      const auto last = std::ranges::max_element(independent, {}, &Word::end)->end;
+-      const auto begin = first > RATE ? first - RATE : 0;
+-      const auto end = std::min<std::uint64_t>(audio.size(), last + RATE);
+-      if (end > begin && end - begin < audio.size()) {
+-        const auto part = audio.subspan(begin, end - begin);
+-        YX_TRY(activity, _inspect(part));
+-        if (activity.end != 0 && !activity.uncertain) {
+-          YX_TRY(local, attempt(part, activity, DecodePurpose::beam));
+-          if (_valid(local, activity, part.size())) {
+-            _mark_unresolved(base, base + audio.size());
+-            _offset(local, begin);
+-            return accept(std::move(local));
+-          }
+-        }
+-      }
+-    }
+-    if (speech.detector_failed || inference_failed || vad::content_units(_text(primary)) != 0 ||
+-        vad::content_units(_text(independent)) != 0)
+-    {
+-      _mark_unresolved(base, base + audio.size());
+-    }
+-    return yx::ok(Words{});
+-  }
+-  if (_valid(independent, speech, audio.size())) {
+-    return accept(std::move(independent));
+-  }
+-
+-  // Recover small acoustic windows only after the cheap primary and context-free
+-  // attempts fail. Preserve overlap and reject unresolved reconciliation.
+-  if (audio.size() > RECOVERY_WINDOW) {
+-    Words recovered;
+-    std::uint64_t previous_end = 0;
+-    bool valid = true;
+-    for (std::uint64_t begin = 0; begin < audio.size();) {
+-      const auto end = std::min<std::uint64_t>(audio.size(), begin + RECOVERY_WINDOW);
+-      const auto part = audio.subspan(begin, end - begin);
+-      YX_TRY(activity, _inspect(part));
+-      // A positive original interval cannot disappear merely because the
+-      // local VAD run missed it. Carry the original evidence into recovery.
+-      for (const auto& interval : speech.intervals) {
+-        const auto left = std::max(interval.begin, begin);
+-        const auto right = std::min(interval.end, end);
+-        if (right <= left) {
+-          continue;
+-        }
+-        activity.intervals.push_back({left - begin, right - begin});
+-      }
+-      std::ranges::sort(activity.intervals, {}, &vad::Interval::begin);
+-      std::vector<vad::Interval> combined;
+-      for (const auto& interval : activity.intervals) {
+-        if (!combined.empty() && interval.begin <= combined.back().end) {
+-          combined.back().end = std::max(combined.back().end, interval.end);
+-        }
+-        else {
+-          combined.push_back(interval);
+-        }
+-      }
+-      activity.intervals = std::move(combined);
+-      if (!activity.intervals.empty()) {
+-        activity.end = activity.intervals.back().end;
+-        activity.seconds = 0;
+-        activity.uncertain = false;
+-        for (const auto& interval : activity.intervals) {
+-          activity.seconds += static_cast<double>(interval.end - interval.begin) / RATE;
+-        }
+-      }
+-      if (activity.end != 0 || activity.uncertain) {
+-        YX_TRY(local, attempt(part, activity, DecodePurpose::localized));
+-        if (!_valid(local, activity, part.size())) {
+-          YX_TRY(beam, attempt(part, activity, DecodePurpose::beam));
+-          local = std::move(beam);
+-        }
+-        if (!_valid(local, activity, part.size()) || activity.uncertain) {
+-          valid = false;
+-        }
+-        else {
+-          _offset(local, begin);
+-          if (previous_end == 0 || recovered.empty()) {
+-            recovered = std::move(local);
+-          }
+-          else {
+-            auto merged =
+-                reconcile(recovered, local, std::midpoint(begin, previous_end), previous_end);
+-            valid = valid && !merged.unresolved && !merged.unverified_extent;
+-            recovered = std::move(merged.words);
+-          }
+-        }
+-      }
+-      previous_end = end;
+-      if (end == audio.size()) {
+-        break;
+-      }
+-      begin = end - RECOVERY_OVERLAP;
+-    }
+-    if (valid && _valid(recovered, speech, audio.size())) {
+-      return accept(std::move(recovered));
+-    }
+-  }
+-  else {
+-    YX_TRY(beam, attempt(audio, speech, DecodePurpose::beam));
+-    if (_valid(beam, speech, audio.size())) {
+-      return accept(std::move(beam));
+-    }
+-  }
+-  if (purpose != DecodePurpose::seam) {
+-    _mark_unresolved(base, base + audio.size());
+-  }
+-  return yx::ok(Words{});
+-}
+-
+ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_base, bool final)
+ {
+   if (_sealed && !_pending.empty()) {
+@@ -470,7 +148,7 @@ yx::Result<void> Processor::_merge(std::vector<Word> words, std::uint64_t next_b
+ 
+ yx::Result<std::vector<Word>> Processor::_recover_tail(std::vector<Word> words, Speech speech)
+ {
+-  if (!_sealed || words.empty() || speech.end <= _retained ||
++  if (!_trust_history || speech.weak || !_sealed || words.empty() || speech.end <= _retained ||
+       has_new_words(_pending, words, _previous_end))
+   {
+     return yx::ok(std::move(words));
+diff --git a/src/engine/transcription/rolling/rolling.hpp b/src/engine/transcription/rolling/rolling.hpp
+index 0109c5d..73a4ba9 100644
+--- a/src/engine/transcription/rolling/rolling.hpp
++++ b/src/engine/transcription/rolling/rolling.hpp
+@@ -36,6 +36,7 @@ struct Speech
+   std::vector<vad::Interval> intervals{};
+   bool uncertain = false;
+   bool detector_failed = false;
++  bool weak = false;
+ };
+ 
+ enum class CoverageState
+@@ -60,8 +61,11 @@ enum class DecodePurpose
+   independent,
+   beam,
+   localized,
++  configured,
++  beam_permissive,
+ };
+ 
++using Prepare = std::function<yx::Result<std::vector<std::int32_t>>()>;
+ using Inspect = std::function<yx::Result<Speech>(std::span<const float>)>;
+ using Decode = std::function<yx::Result<std::vector<Word>>(
+     std::span<const float>, std::span<const std::int32_t>, Speech, DecodePurpose purpose)>;
+@@ -71,6 +75,7 @@ class Processor final
+ private:
+   Decode _decode;
+   Inspect _inspect;
++  Prepare _prepare;
+   std::vector<std::int32_t> _base_prompt;
+   struct HistoryWord
+   {
+@@ -97,7 +102,8 @@ private:
+   std::vector<Coverage> _coverage;
+ 
+ public:
+-  explicit Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt = {});
++  explicit Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt = {},
++                     Prepare prepare = {});
+   yx::Result<void> append(std::span<const float> samples);
+   yx::Result<std::string> finish();
+   std::string take_committed();
+diff --git a/src/runtime/stream/job_store.cpp b/src/runtime/stream/job_store.cpp
+new file mode 100644
+index 0000000..f44b94f
+--- /dev/null
++++ b/src/runtime/stream/job_store.cpp
+@@ -0,0 +1,199 @@
++#include "runtime/stream/job_store.hpp"
++
++#include <array>
++#include <cerrno>
++#include <fcntl.h>
++#include <fstream>
++#include <iomanip>
++#include <limits>
++#include <sstream>
++#include <unistd.h>
++#include <utility>
++
++namespace runtime::stream::worker {
++namespace {
++namespace rolling = engine::transcription::rolling;
++using Path = std::filesystem::path;
++
++std::string _serialize(const rolling::Job& job)
++{
++  std::ostringstream out;
++  out << job.id << ' ' << job.begin << ' ' << job.end << ' ' << job.attempt << ' '
++      << static_cast<int>(job.state) << '\n';
++  const auto& speech = job.speech;
++  out << std::setprecision(std::numeric_limits<double>::max_digits10)
++      << speech.end << ' ' << speech.seconds << ' ' << speech.uncertain << ' '
++      << speech.detector_failed << ' ' << speech.weak << ' ' << speech.intervals.size() << '\n';
++  for (const auto& interval : speech.intervals) {
++    out << interval.begin << ' ' << interval.end << '\n';
++  }
++  out << job.words.size() << '\n';
++  for (const auto& word : job.words) {
++    out << word.begin << ' ' << word.end << ' ' << word.timed << ' ' << static_cast<double>(word.confidence)
++        << ' ' << std::quoted(word.text) << '\n';
++  }
++  return out.str();
++}
++
++yx::Result<std::string> _read(const Path& path)
++{
++  std::ifstream in(path, std::ios::binary);
++  if (!in) {
++    return yx::fail(yx::ErrorCode::filesystem, "cannot read rolling job");
++  }
++  std::string text;
++  std::array<char, 4096> buffer{};
++  while (in.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || in.gcount() > 0) {
++    text.append(buffer.data(), static_cast<std::size_t>(in.gcount()));
++  }
++  if (!in.eof() || in.bad()) {
++    return yx::fail(yx::ErrorCode::filesystem, "cannot read complete rolling job");
++  }
++  return yx::ok(std::move(text));
++}
++
++yx::Result<void> _write(const Path& path, std::string_view text)
++{
++  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
++  if (fd < 0) {
++    return yx::fail(yx::ErrorCode::filesystem, "cannot create rolling job");
++  }
++  bool valid = true;
++  while (!text.empty()) {
++    const auto n = ::write(fd, text.data(), text.size());
++    if (n < 0 && errno == EINTR) {
++      continue;
++    }
++    if (n <= 0) {
++      valid = false;
++      break;
++    }
++    text.remove_prefix(static_cast<std::size_t>(n));
++  }
++  int status = 0;
++  do {
++    status = ::fdatasync(fd);
++  } while (status < 0 && errno == EINTR);
++  const int closed = ::close(fd);
++  if (!valid || status != 0 || closed != 0) {
++    return yx::fail(yx::ErrorCode::filesystem, "cannot persist rolling job");
++  }
++  return yx::ok();
++}
++
++yx::Result<void> _sync_dir(const Path& dir)
++{
++  const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++  if (fd < 0) {
++    return yx::fail(yx::ErrorCode::filesystem, "cannot open job directory");
++  }
++  int status = 0;
++  do {
++    status = ::fsync(fd);
++  } while (status < 0 && errno == EINTR);
++  const int closed = ::close(fd);
++  if (status != 0 || closed != 0) {
++    return yx::fail(yx::ErrorCode::filesystem, "cannot sync job directory");
++  }
++  return yx::ok();
++}
++} // namespace
++
++JobStore::JobStore(Path dir) : _dir(std::move(dir)) {}
++
++yx::Result<void> JobStore::save(const rolling::Job& job) const
++{
++  const auto path = _dir / ("chunk-" + std::to_string(job.id) + ".txt");
++  auto tmp = path;
++  tmp += ".tmp";
++  const auto data = _serialize(job);
++  for (unsigned attempt = 0; attempt < 3; ++attempt) {
++    if (!_write(tmp, data)) {
++      continue;
++    }
++    auto verified = _read(tmp);
++    if (!verified || *verified != data) {
++      continue;
++    }
++    std::error_code ec;
++    std::filesystem::rename(tmp, path, ec);
++    if (ec || !_sync_dir(_dir)) {
++      continue;
++    }
++    verified = _read(path);
++    if (verified && *verified == data) {
++      return yx::ok();
++    }
++  }
++  return yx::fail(yx::ErrorCode::filesystem, "cannot write and verify rolling job");
++}
++
++yx::Result<rolling::Job> JobStore::load(std::uint64_t id) const
++{
++  YX_TRY(text, _read(_dir / ("chunk-" + std::to_string(id) + ".txt")));
++  std::istringstream in(text);
++  rolling::Job job{};
++  int state = 0;
++  std::size_t count = 0;
++  auto& speech = job.speech;
++  if (!(in >> job.id >> job.begin >> job.end >> job.attempt >> state) || job.id != id ||
++      job.begin >= job.end || job.end - job.begin > rolling::LIMIT || job.attempt > 8 ||
++      state < 0 || state > 2 ||
++      !(in >> speech.end >> speech.seconds >> speech.uncertain >> speech.detector_failed >>
++        speech.weak >> count) || count > rolling::LIMIT || speech.end > job.end - job.begin) {
++    return yx::fail(yx::ErrorCode::filesystem, "invalid rolling job record");
++  }
++  job.state = static_cast<rolling::CoverageState>(state);
++  for (std::size_t i = 0; i < count; ++i) {
++    engine::transcription::vad::Interval interval{};
++    if (!(in >> interval.begin >> interval.end) || interval.begin >= interval.end ||
++        interval.end > job.end - job.begin) {
++      return yx::fail(yx::ErrorCode::filesystem, "invalid rolling job speech interval");
++    }
++    speech.intervals.push_back(interval);
++  }
++  if (!(in >> count) || count > 10000) {
++    return yx::fail(yx::ErrorCode::filesystem, "invalid rolling job word count");
++  }
++  for (std::size_t i = 0; i < count; ++i) {
++    rolling::Word word{};
++    if (!(in >> word.begin >> word.end >> word.timed >> word.confidence >> std::quoted(word.text)) ||
++        word.begin < job.begin || word.end > job.end || word.begin > word.end) {
++      return yx::fail(yx::ErrorCode::filesystem, "invalid rolling job word");
++    }
++    job.words.push_back(std::move(word));
++  }
++  in >> std::ws;
++  if (!in.eof()) {
++    return yx::fail(yx::ErrorCode::filesystem, "trailing rolling job data");
++  }
++  return yx::ok(std::move(job));
++}
++
++yx::Result<void> JobStore::write_coverage(std::uint64_t count, std::uint64_t end) const
++{
++  TranscriptFile ledger(_dir / "coverage.tsv");
++  TranscriptFile unresolved(_dir / "unresolved.tsv");
++  if (!ledger.valid() || !unresolved.valid()) {
++    return yx::fail(yx::ErrorCode::filesystem, "cannot create rolling coverage files");
++  }
++  std::uint64_t cursor = 0;
++  for (std::uint64_t id = 0; id < count; ++id) {
++    YX_TRY(job, load(id));
++    const auto state = job.state == rolling::CoverageState::recognized ? "recognized"
++                       : job.state == rolling::CoverageState::unresolved ? "unresolved"
++                                                                       : "likely_silence";
++    YX_TRY(ledger.append(std::to_string(cursor) + "\t" + std::to_string(job.end) +
++                         "\t" + state + "\n"));
++    if (job.state == rolling::CoverageState::unresolved) {
++      YX_TRY(unresolved.append(std::to_string(job.begin) + "\t" + std::to_string(job.end) + "\n"));
++    }
++    cursor = job.end;
++  }
++  if (cursor != end) {
++    return yx::fail(yx::ErrorCode::transcription, "rolling coverage mismatch");
++  }
++  return yx::ok();
++}
++
++} // namespace runtime::stream::worker
+diff --git a/src/runtime/stream/job_store.hpp b/src/runtime/stream/job_store.hpp
+new file mode 100644
+index 0000000..10b9c88
+--- /dev/null
++++ b/src/runtime/stream/job_store.hpp
+@@ -0,0 +1,73 @@
++#ifndef ASRYX_STREAM_JOB_STORE_HPP
++#define ASRYX_STREAM_JOB_STORE_HPP
++
++#include "engine/transcription/rolling/jobs.hpp"
++
++#include <filesystem>
++#include <cerrno>
++#include <fcntl.h>
++#include <unistd.h>
++
++namespace runtime::stream::worker {
++
++class TranscriptFile final
++{
++private:
++  int _fd;
++
++public:
++  explicit TranscriptFile(const std::filesystem::path& path)
++      : _fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600))
++  {
++  }
++  TranscriptFile(const TranscriptFile&) = delete;
++  TranscriptFile& operator=(const TranscriptFile&) = delete;
++  TranscriptFile(TranscriptFile&&) = delete;
++  TranscriptFile& operator=(TranscriptFile&&) = delete;
++  ~TranscriptFile()
++  {
++    if (_fd >= 0) {
++      ::close(_fd);
++    }
++  }
++  [[nodiscard]] bool valid() const
++  {
++    return _fd >= 0;
++  }
++
++  [[nodiscard]] yx::Result<void> append(std::string_view text) const
++  {
++    while (!text.empty()) {
++      const auto bytes = ::write(_fd, text.data(), text.size());
++      if (bytes < 0 && errno == EINTR) {
++        continue;
++      }
++      if (bytes <= 0) {
++        return yx::fail(yx::ErrorCode::filesystem, "cannot save rolling transcript");
++      }
++      text.remove_prefix(static_cast<std::size_t>(bytes));
++    }
++    int status = 0;
++    do {
++      status = ::fdatasync(_fd);
++    } while (status < 0 && errno == EINTR);
++    if (status != 0) {
++      return yx::fail(yx::ErrorCode::filesystem, "cannot sync rolling transcript");
++    }
++    return yx::ok();
++  }
++};
++
++class JobStore final
++{
++public:
++  explicit JobStore(std::filesystem::path dir);
++  yx::Result<void> save(const engine::transcription::rolling::Job& job) const;
++  yx::Result<engine::transcription::rolling::Job> load(std::uint64_t id) const;
++  yx::Result<void> write_coverage(std::uint64_t count, std::uint64_t end) const;
++private:
++  std::filesystem::path _dir;
++};
++
++} // namespace runtime::stream::worker
++#endif
+diff --git a/src/runtime/stream/worker.cpp b/src/runtime/stream/worker.cpp
+index bf4ccc2..b305d07 100644
+--- a/src/runtime/stream/worker.cpp
++++ b/src/runtime/stream/worker.cpp
+@@ -3,13 +3,14 @@
+ #include "config/config.hpp"
+ #include "engine/audio/wav/follow.hpp"
+ #include "engine/engine.hpp"
+-#include "engine/transcription/rolling/rolling.hpp"
++#include "engine/transcription/rolling/jobs.hpp"
+ #include "engine/transcription/transcription.hpp"
+ #include "engine/transcription/vad/speech.hpp"
+ #include "engine/transcription/whisper/api.hpp"
+ #include "model/model.hpp"
+ #include "runtime/session/session.hpp"
+ #include "runtime/stream/stream.hpp"
++#include "runtime/stream/job_store.hpp"
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -66,17 +67,18 @@ bool _transcribe(asr::whisper::TranscribeInput input, std::string_view attempt)
+ yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInput input,
+                                                     asr::rolling::Speech speech, Purpose purpose)
+ {
+-  const bool recovery = purpose != Purpose::primary || speech.uncertain;
+-  input.no_prompt = recovery;
++  const bool recovery = purpose != Purpose::primary || speech.uncertain || speech.weak;
++  input.no_prompt = recovery && purpose != Purpose::configured;
+   input.deterministic = recovery;
+-  input.beam_search =
+-      purpose == Purpose::beam || (speech.uncertain && purpose == Purpose::independent);
+-  input.permissive_no_speech = false;
++  input.beam_search = purpose == Purpose::beam || purpose == Purpose::beam_permissive;
++  input.permissive_no_speech = purpose == Purpose::beam_permissive;
+   const std::string_view attempt = purpose == Purpose::primary       ? "primary"
+                                    : purpose == Purpose::seam        ? "seam"
+                                    : purpose == Purpose::tail_retry  ? "tail recovery"
+                                    : purpose == Purpose::independent ? "independent"
+                                    : purpose == Purpose::beam        ? "beam"
++                                   : purpose == Purpose::configured ? "configured prompt"
++                                   : purpose == Purpose::beam_permissive ? "beam permissive"
+                                                                      : "localized";
+   if (!_transcribe(input, attempt)) {
+     if (!input.request->cancel_marker_path.empty() &&
+@@ -153,139 +155,40 @@ yx::Result<engine::audio::WavFollower> _open_wav(const Path& dir, CaptureObserva
+   return yx::fail(yx::ErrorCode::cancelled, "rolling transcription cancelled");
+ }
+ 
+-class TranscriptFile final
++yx::Result<Transcript> _finish(engine::audio::WavFollower& wav, asr::rolling::Jobs& jobs,
++                               const Path& dir, std::string warning)
+ {
+-private:
+-  int _fd;
+-
+-public:
+-  explicit TranscriptFile(const Path& path)
+-      : _fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600))
+-  {
+-  }
+-  TranscriptFile(const TranscriptFile&) = delete;
+-  TranscriptFile& operator=(const TranscriptFile&) = delete;
+-  TranscriptFile(TranscriptFile&&) = delete;
+-  TranscriptFile& operator=(TranscriptFile&&) = delete;
+-  ~TranscriptFile()
+-  {
+-    if (_fd >= 0) {
+-      ::close(_fd);
+-    }
+-  }
+-  [[nodiscard]] bool valid() const
+-  {
+-    return _fd >= 0;
+-  }
+-
+-  [[nodiscard]] yx::Result<void> append(std::string_view text) const
+-  {
+-    while (!text.empty()) {
+-      const auto bytes = ::write(_fd, text.data(), text.size());
+-      if (bytes < 0 && errno == EINTR) {
+-        continue;
+-      }
+-      if (bytes <= 0) {
+-        return yx::fail(yx::ErrorCode::filesystem, "cannot save rolling transcript");
+-      }
+-      text.remove_prefix(static_cast<std::size_t>(bytes));
+-    }
+-    int status = 0;
+-    do {
+-      status = ::fdatasync(_fd);
+-    } while (status < 0 && errno == EINTR);
+-    if (status != 0) {
+-      return yx::fail(yx::ErrorCode::filesystem, "cannot sync rolling transcript");
+-    }
+-    return yx::ok();
+-  }
+-};
+-
+-struct FollowInput
+-{
+-  engine::audio::WavFollower wav;
+-  asr::rolling::Processor processor;
+-};
+-
+-yx::Result<void> _checkpoint(FollowInput& input, const TranscriptFile& file,
+-                             const TranscriptFile& ledger, const TranscriptFile& unresolved,
+-                             std::string_view text, std::uint64_t& coverage_end)
+-{
+-  const auto coverage = input.processor.take_coverage();
+-  const auto gaps = input.processor.take_unresolved();
+-  if (coverage.empty() && text.empty() && gaps.empty()) {
+-    return yx::ok();
+-  }
+-  YX_TRY(input.wav.sync());
+-  YX_TRY(file.append(text));
+-  std::string records;
+-  for (const auto& interval : coverage) {
+-    if (interval.begin != coverage_end || interval.end <= interval.begin) {
+-      return yx::fail(yx::ErrorCode::transcription, "non-contiguous rolling coverage");
+-    }
+-    using State = asr::rolling::CoverageState;
+-    const auto state = interval.state == State::recognized   ? "recognized"
+-                       : interval.state == State::unresolved ? "unresolved"
+-                                                             : "likely_silence";
+-    records +=
+-        std::to_string(interval.begin) + "\t" + std::to_string(interval.end) + "\t" + state + "\n";
+-    coverage_end = interval.end;
+-  }
+-  YX_TRY(ledger.append(records));
+-  if (!gaps.empty()) {
+-    records.clear();
+-    for (const auto& gap : gaps) {
+-      records += std::to_string(gap.begin) + "\t" + std::to_string(gap.end) + "\n";
+-    }
+-    YX_TRY(unresolved.append(records));
+-  }
+-  return yx::ok();
+-}
+-
+-yx::Result<Transcript> _finish(FollowInput& input, const TranscriptFile& file,
+-                               const TranscriptFile& ledger, const TranscriptFile& unresolved,
+-                               std::uint64_t& coverage_end, std::string warning)
+-{
+-  YX_TRY(text, input.processor.finish());
+-  if (input.processor.audio_end() != input.wav.samples_read()) {
++  YX_TRY(jobs.seal_tail());
++  if (jobs.audio_end() != wav.samples_read()) {
+     return yx::fail(yx::ErrorCode::transcription, "rolling audio coverage mismatch");
+   }
+-  if (!input.wav.complete() && warning.empty()) {
++  if (!wav.complete() && warning.empty()) {
+     warning = "recording did not reach finalized PCM end";
+   }
+-  YX_TRY(_checkpoint(input, file, ledger, unresolved, text, coverage_end));
+-  if (coverage_end != input.wav.samples_read()) {
+-    return yx::fail(yx::ErrorCode::transcription, "rolling ledger coverage mismatch");
++  while (jobs.pending()) {
++    if (session::cancel_requested(dir)) {
++      return yx::fail(yx::ErrorCode::cancelled, "rolling transcription cancelled");
++    }
++    YX_TRY(jobs.recover_one());
+   }
+-  if (input.processor.missing_speech() || input.processor.unverified_extent() ||
+-      input.processor.ambiguous())
+-  {
++  TranscriptFile file(dir / "transcript.txt");
++  if (!file.valid()) {
++    return yx::fail(yx::ErrorCode::filesystem, "cannot create rolling transcript");
++  }
++  YX_TRY(complete, jobs.assemble([&](std::string_view text) { return file.append(text); }));
++  YX_TRY(JobStore(dir).write_coverage(jobs.count(), jobs.audio_end()));
++  if (!complete) {
+     warning += (warning.empty() ? "" : ". ");
+-    warning += "unresolved speech or overlap (see unresolved.tsv)";
++    warning += "unresolved speech or overlap (see chunk records)";
+   }
+   return yx::ok(Transcript{.warning = std::move(warning)});
+ }
+ 
+-yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObservation& capture)
++yx::Result<Transcript> _follow(const Path& dir, engine::audio::WavFollower& wav,
++                               asr::rolling::Jobs& jobs, CaptureObservation& capture)
+ {
+-  TranscriptFile file(dir / "transcript.txt");
+-  if (!file.valid()) {
+-    return yx::fail(yx::ErrorCode::filesystem, "cannot create rolling transcript");
+-  }
+-  TranscriptFile ledger(dir / "coverage.tsv");
+-  if (!ledger.valid()) {
+-    return yx::fail(yx::ErrorCode::filesystem, "cannot create rolling coverage ledger");
+-  }
+-  TranscriptFile unresolved(dir / "unresolved.tsv");
+-  if (!unresolved.valid()) {
+-    return yx::fail(yx::ErrorCode::filesystem, "cannot create unresolved audio ledger");
+-  }
+-  std::uint64_t coverage_end = 0;
+-  auto& [wav, processor] = input;
+   std::string warning;
+   while (!session::cancel_requested(dir)) {
+-    // Only this marker authorizes final reads. It is published after capture
+-    // shutdown, and cannot disappear while the worker is still running.
+     capture.observe(dir);
+     const bool finished = std::filesystem::exists(dir / "stream.finish");
+     if (!finished && std::filesystem::exists(dir / "stream.stopping")) {
+@@ -294,8 +197,6 @@ yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObserv
+     }
+     auto audio = wav.read(finished);
+     if (!audio && finished && std::filesystem::exists(dir / "stream.pid")) {
+-      // A killed recorder may not have rewritten its WAV lengths. Recover
+-      // complete PCM samples from the existing offset, never from the start.
+       if (audio.error().code == yx::ErrorCode::audio_format && warning.empty()) {
+         warning = audio.error().message;
+         const auto recovered = wav.recover_tail();
+@@ -308,23 +209,27 @@ yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObserv
+       if (warning.empty()) {
+         warning = audio.error().message;
+       }
+-      return _finish(input, file, ledger, unresolved, coverage_end,
+-                     warning + ". Transcript covers audio already read");
++      return _finish(wav, jobs, dir, warning + ". Transcript covers audio already read");
+     }
+     if (!audio) {
+       return std::unexpected(audio.error());
+     }
+     if (!audio->empty()) {
+-      const auto appended = processor.append(*audio);
+-      if (!appended) {
+-        return std::unexpected(appended.error());
++      const auto before = jobs.count();
++      YX_TRY(jobs.append(*audio));
++      // Give old recovery jobs one turn after a new primary window, even
++      // if capture is continuously producing data. New work stays moving.
++      if (jobs.count() != before && jobs.pending()) {
++        YX_TRY(jobs.recover_one());
+       }
+-      const auto text = processor.take_committed();
+-      YX_TRY(_checkpoint(input, file, ledger, unresolved, text, coverage_end));
+       continue;
+     }
+     if (finished) {
+-      return _finish(input, file, ledger, unresolved, coverage_end, std::move(warning));
++      return _finish(wav, jobs, dir, std::move(warning));
++    }
++    if (jobs.pending()) {
++      YX_TRY(jobs.recover_one());
++      continue;
+     }
+     std::this_thread::sleep_for(std::chrono::milliseconds(40));
+   }
+@@ -336,15 +241,18 @@ yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObserv
+ yx::Result<Transcript> compute(const Path& dir)
+ {
+   YX_TRY(request, _request_for(dir));
+-  YX_TRY(context, asr::whisper::load_context(request.model_path));
+-  YX_TRY(vad, asr::whisper::load_vad_context(request.vad_model_path));
+-  YX_TRY(initial_prompt, asr::whisper::tokenize_prompt(context, request.prompt));
++  std::optional<asr::whisper::Context> context;
++  std::optional<asr::whisper::VadContext> vad;
++  bool vad_unavailable = false;
+   std::chrono::microseconds vad_time{};
+-  asr::rolling::Processor processor(
++  CaptureObservation capture;
++  YX_TRY(wav, _open_wav(dir, capture));
++  JobStore store(dir);
++  asr::rolling::Jobs jobs(
+       [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
+           asr::rolling::Speech speech, Purpose purpose) {
+         const auto start = std::chrono::steady_clock::now();
+-        auto decoded = _decode({.ctx = &context,
++        auto decoded = _decode({.ctx = &*context,
+                                 .request = &request,
+                                 .samples = audio,
+                                 .use_vad = false,
+@@ -365,14 +273,30 @@ yx::Result<Transcript> compute(const Path& dir)
+         vad_time = {};
+         return decoded;
+       },
+-      [&](std::span<const float> audio) {
++      [&](std::span<const float> audio) -> yx::Result<asr::rolling::Speech> {
+         const auto start = std::chrono::steady_clock::now();
+-        auto observed = asr::whisper::speech_activity(vad, audio);
+-        const bool nonzero =
+-            std::ranges::any_of(audio, [](float sample) { return sample != 0.0F; });
+-        if (nonzero && (!observed || observed->end == 0)) {
+-          // A second, more sensitive pass is only needed on VAD negatives.
+-          observed = asr::whisper::speech_activity(vad, audio, asr::whisper::SpeechMode::sensitive);
++        if (std::ranges::all_of(audio, [](float sample) { return sample == 0.0F; })) {
++          return yx::ok(asr::rolling::Speech{.end = 0, .seconds = 0.0});
++        }
++        if (!vad && !vad_unavailable) {
++          auto loaded = asr::whisper::load_vad_context(request.vad_model_path);
++          if (loaded) {
++            vad.emplace(std::move(*loaded));
++          }
++          else {
++            std::clog << "rolling: VAD load failed: " << loaded.error().message << '\n';
++            vad_unavailable = true;
++          }
++        }
++        if (!vad) {
++          return yx::ok(asr::rolling::Speech{.end = 0, .seconds = 0.0,
++                                             .uncertain = true, .detector_failed = true});
++        }
++        auto observed = asr::whisper::speech_activity(*vad, audio);
++        const bool primary_failed = !observed;
++        const bool primary_negative = observed && observed->end == 0;
++        if (!observed || observed->end == 0) {
++          observed = asr::whisper::speech_activity(*vad, audio, asr::whisper::SpeechMode::sensitive);
+         }
+         vad_time += std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now() - start);
+@@ -380,18 +304,29 @@ yx::Result<Transcript> compute(const Path& dir)
+           std::clog << "rolling: VAD failed: " << observed.error().message << '\n';
+           return yx::ok(asr::rolling::Speech{.end = 0,
+                                              .seconds = 0.0,
+-                                             .uncertain = nonzero,
++                                             .uncertain = true,
+                                              .detector_failed = true});
+         }
+         return yx::ok(asr::rolling::Speech{.end = observed->end,
+                                            .seconds = observed->seconds,
+                                            .intervals = std::move(observed->intervals),
+-                                           .uncertain = observed->end == 0 && nonzero});
++                                           .uncertain = primary_failed && observed->end == 0,
++                                           .detector_failed = primary_failed && observed->end == 0,
++                                           .weak = primary_negative && observed->end != 0});
+       },
+-      std::move(initial_prompt));
+-  CaptureObservation capture;
+-  YX_TRY(wav, _open_wav(dir, capture));
+-  return _follow(dir, {.wav = std::move(wav), .processor = std::move(processor)}, capture);
++      [&]() -> yx::Result<std::vector<std::int32_t>> {
++        std::clog << "rolling: loading Whisper model\n" << std::flush;
++        YX_TRY(loaded, asr::whisper::load_context(request.model_path));
++        context.emplace(std::move(loaded));
++        return asr::whisper::tokenize_prompt(*context, request.prompt);
++      },
++      [&](std::uint64_t begin, std::uint64_t end) { return wav.read_range(begin, end); },
++      [&](const asr::rolling::Job& job) -> yx::Result<void> {
++        YX_TRY(wav.sync());
++        return store.save(job);
++      },
++      [&](std::uint64_t id) { return store.load(id); });
++  return _follow(dir, wav, jobs, capture);
+ }
+ 
+ } // namespace runtime::stream::worker
+diff --git a/tests/rolling-live.sh b/tests/rolling-live.sh
+index e611073..8330709 100644
+--- a/tests/rolling-live.sh
++++ b/tests/rolling-live.sh
+@@ -100,7 +100,8 @@ chmod +x "$root/bin/"*
+ 
+ # Before stop, at least one speech window must already have been decoded.
+ deadline=$((SECONDS + 180))
+-until [[ -f "$ASRYX_TEST_WRITTEN" ]] && [[ -s "$session/transcript.txt" ]]; do
++until [[ -f "$ASRYX_TEST_WRITTEN" ]] &&
++      grep -qE "^0 [0-9]+ [0-9]+ [1-8] 0$" "$session/chunk-0.txt" 2>/dev/null; do
+   if [[ -f "$session/stream.failed" ]]; then
+     cat "$session/stream.failed" >&2
+     exit 1
+diff --git a/tests/rolling-quiet.sh b/tests/rolling-quiet.sh
+index 7e4a7cb..f803b10 100644
+--- a/tests/rolling-quiet.sh
++++ b/tests/rolling-quiet.sh
+@@ -85,14 +85,21 @@ for mode in empty silence hiss click silence; do
+     fi
+     sleep 0.02
+   done
+-  "$binary"
++  # A silence regression must fail on latency as well as text correctness.
++  started="$(date +%s%N)"
++  timeout "${ASRYX_TEST_QUIET_TIMEOUT:-3s}" "$binary"
++  elapsed_ms=$(( ($(date +%s%N) - started) / 1000000 ))
+   [[ "$("$binary" status)" == idle ]]
+-  if [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFY")" != "no output" &&
+-        "$(tail -n 1 "$ASRYX_TEST_NOTIFY")" != "no reliable transcription (recording retained)" ]]; then
++  if [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFY")" != "no output" ]]; then
+     cat "$ASRYX_TEST_NOTIFY" >&2
+     exit 1
+   fi
+   test "$(cat "$ASRYX_TEST_CLIPBOARD")" = "clipboard sentinel"
+   test "$(find "${session%/*}" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq "$count"
+-  printf 'silent rapid stop (%s): passed\n' "$mode"
++  if grep -E 'rolling: (loading Whisper model|whisper |decoded |suspicious output)' \
++      "${session%/*}"/*/stream.err; then
++    printf 'silence unexpectedly invoked Whisper\n' >&2
++    exit 1
++  fi
++  printf 'silent rapid stop (%s): passed in %s ms\n' "$mode" "$elapsed_ms"
+ done
+diff --git a/tests/test_main.cpp b/tests/test_main.cpp
+index 4b4c2d6..3cf4e69 100644
+--- a/tests/test_main.cpp
++++ b/tests/test_main.cpp
+@@ -72,6 +72,8 @@ int main(int argc, char* argv[])
+     run_test_stream();
+     run_test_stream_coverage();
+     run_test_stream_lifecycle();
++    run_test_stream_silence();
++    run_test_stream_jobs();
+     run_test_follow();
+ 
+     std::cout << "All unit tests passed successfully!\n";
+diff --git a/tests/test_stream_jobs.cpp b/tests/test_stream_jobs.cpp
+new file mode 100644
+index 0000000..b350f7b
+--- /dev/null
++++ b/tests/test_stream_jobs.cpp
+@@ -0,0 +1,181 @@
++#include "engine/transcription/rolling/jobs.hpp"
++#include "runtime/stream/job_store.hpp"
++#include "tests/tests.hpp"
++
++#include <algorithm>
++#include <filesystem>
++#include <iostream>
++#include <libassert/assert.hpp>
++#include <map>
++#include <unistd.h>
++
++namespace {
++namespace r = engine::transcription::rolling;
++using Words = std::vector<r::Word>;
++constexpr auto RATE = r::RATE;
++
++struct Fixture
++{
++  std::vector<float> pcm;
++  std::map<std::uint64_t, r::Job> records;
++  std::vector<std::pair<unsigned, r::DecodePurpose>> calls;
++  unsigned prepares = 0;
++  bool silence = false;
++  bool fail_forever = false;
++  unsigned recover_at = 3;
++  std::map<unsigned, unsigned> attempts;
++
++  r::Jobs jobs()
++  {
++    return r::Jobs(
++        [&](std::span<const float> audio, std::span<const std::int32_t>, r::Speech,
++            r::DecodePurpose purpose) {
++          const auto first = static_cast<unsigned>(audio.front());
++          calls.emplace_back(first, purpose);
++          if (first == 26 && (++attempts[first] < recover_at || fail_forever)) {
++            return yx::ok(Words{{0, audio.size(), ","}});
++          }
++          Words words;
++          for (std::uint64_t begin = 0; begin < audio.size();) {
++            const auto sample = audio[begin];
++            auto end = begin + 1;
++            while (end < audio.size() && audio[end] == sample) {
++              ++end;
++            }
++            words.push_back({begin, end, " w" + std::to_string(static_cast<unsigned>(sample))});
++            begin = end;
++          }
++          return yx::ok(std::move(words));
++        },
++        [&](std::span<const float> audio) {
++          if (silence) {
++            return yx::ok(r::Speech{.end = 0, .seconds = 0.0});
++          }
++          return yx::ok(r::Speech{.end = audio.size(),
++                                   .seconds = static_cast<double>(audio.size()) / RATE,
++                                   .intervals = {{0, audio.size()}}});
++        },
++        [&] { ++prepares; return yx::ok(std::vector<std::int32_t>{42}); },
++        [&](std::uint64_t begin, std::uint64_t end) {
++          return yx::ok(std::vector<float>(pcm.begin() + static_cast<std::ptrdiff_t>(begin),
++                                           pcm.begin() + static_cast<std::ptrdiff_t>(end)));
++        },
++        [&](const r::Job& job) { records[job.id] = job; return yx::ok(); },
++        [&](std::uint64_t id) { return yx::ok(records.at(id)); });
++  }
++
++  void fill(unsigned seconds)
++  {
++    pcm.resize(seconds * RATE);
++    for (std::uint64_t i = 0; i < pcm.size(); ++i) {
++      pcm[i] = static_cast<float>(i / RATE + 1);
++    }
++  }
++};
++
++void _out_of_order()
++{
++  Fixture f;
++  f.fill(100);
++  auto jobs = f.jobs();
++  for (std::uint64_t at = 0; at < f.pcm.size(); at += 5 * RATE) {
++    const auto previous = jobs.count();
++    ASSERT(jobs.append(std::span<const float>(f.pcm).subspan(at, 5 * RATE)));
++    if (jobs.count() != previous && jobs.count() > 2 && jobs.pending()) {
++      ASSERT(jobs.recover_one());
++    }
++  }
++  ASSERT(f.records.at(1).state == r::CoverageState::unresolved);
++  ASSERT(f.records.at(2).state == r::CoverageState::recognized);
++  ASSERT(jobs.seal_tail());
++  while (jobs.pending()) {
++    ASSERT(jobs.recover_one());
++  }
++  ASSERT(f.records.at(1).state == r::CoverageState::recognized);
++  std::string result;
++  const auto complete = jobs.assemble([&](std::string_view text) { result += text; return yx::ok(); });
++  ASSERT(complete && *complete);
++  std::string expected;
++  for (unsigned i = 1; i <= 100; ++i) {
++    expected += " w" + std::to_string(i);
++  }
++  ASSERT(result == expected);
++  ASSERT(f.prepares == 1);
++}
++
++void _exhausted_job_preserves_other_chunks()
++{
++  Fixture f;
++  f.fill(80);
++  f.fail_forever = true;
++  auto jobs = f.jobs();
++  ASSERT(jobs.append(f.pcm));
++  ASSERT(jobs.seal_tail());
++  unsigned turns = 0;
++  while (jobs.pending()) {
++    ASSERT(++turns <= 7);
++    ASSERT(jobs.recover_one());
++  }
++  ASSERT(f.records.at(1).attempt == 8);
++  ASSERT(f.records.at(1).state == r::CoverageState::unresolved);
++  ASSERT(f.records.at(2).state == r::CoverageState::recognized);
++  std::string result;
++  const auto complete = jobs.assemble([&](std::string_view text) { result += text; return yx::ok(); });
++  ASSERT(complete && !*complete);
++  ASSERT(result.find(" w1 ") != std::string::npos);
++  ASSERT(result.ends_with(" w80"));
++  ASSERT(result.find(',') == std::string::npos);
++  ASSERT(!f.records.at(1).words.empty());
++}
++
++void _silence()
++{
++  for (const auto seconds : {0U, 1U, 45U}) {
++    Fixture f;
++    f.fill(seconds);
++    f.silence = true;
++    auto jobs = f.jobs();
++    ASSERT(jobs.append(f.pcm));
++    ASSERT(jobs.seal_tail());
++    ASSERT(!jobs.pending());
++    std::string result;
++    const auto complete = jobs.assemble([&](std::string_view text) { result += text; return yx::ok(); });
++    ASSERT(complete && *complete);
++    ASSERT(result.empty());
++    ASSERT(f.prepares == 0);
++    ASSERT(f.calls.empty());
++  }
++}
++
++void _store()
++{
++  const auto dir = std::filesystem::temp_directory_path() /
++                   ("asryx-jobs-test-" + std::to_string(::getpid()));
++  std::filesystem::create_directory(dir);
++  runtime::stream::worker::JobStore store(dir);
++  r::Job job{.id = 0, .begin = 0, .end = RATE, .attempt = 1,
++             .state = r::CoverageState::recognized,
++             .words = {{0, RATE, " a \"quoted\" word\n", {}, true, 0.9F}},
++             .speech = {.end = RATE, .seconds = 1.0, .intervals = {{0, RATE}}}};
++  ASSERT(store.save(job));
++  const auto loaded = store.load(0);
++  ASSERT(loaded);
++  ASSERT(loaded->words.front().text == job.words.front().text);
++  ASSERT(loaded->words.front().confidence == job.words.front().confidence);
++  ASSERT(loaded->speech.intervals.size() == 1);
++  job.attempt = 2;
++  ASSERT(store.save(job));
++  ASSERT(store.load(0)->attempt == 2);
++  ASSERT(store.write_coverage(1, RATE));
++  std::filesystem::remove_all(dir);
++}
++} // namespace
++
++void run_test_stream_jobs()
++{
++  _out_of_order();
++  _exhausted_job_preserves_other_chunks();
++  _silence();
++  _store();
++  std::cout << "test_stream_jobs passed\n";
++}
+diff --git a/tests/test_stream_silence.cpp b/tests/test_stream_silence.cpp
+new file mode 100644
+index 0000000..1eb0753
+--- /dev/null
++++ b/tests/test_stream_silence.cpp
+@@ -0,0 +1,99 @@
++#include "engine/transcription/rolling/rolling.hpp"
++#include "tests/tests.hpp"
++
++#include <algorithm>
++#include <iostream>
++#include <libassert/assert.hpp>
++#include <vector>
++
++namespace {
++
++namespace rolling = engine::transcription::rolling;
++using Words = std::vector<rolling::Word>;
++
++void _silence_never_prepares_or_decodes()
++{
++  for (const auto size : {std::uint64_t{0}, rolling::RATE / 2, 2 * rolling::RATE,
++                          45 * rolling::RATE}) {
++    int prepares = 0;
++    int decodes = 0;
++    rolling::Processor processor(
++        [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech,
++            rolling::DecodePurpose) {
++          ++decodes;
++          return yx::ok(Words{});
++        },
++        [](std::span<const float>) {
++          return yx::ok(rolling::Speech{.end = 0, .seconds = 0.0});
++        },
++        {},
++        [&] {
++          ++prepares;
++          return yx::ok(std::vector<std::int32_t>{1});
++        });
++    ASSERT(processor.append(std::vector<float>(size, 0.003F)).has_value());
++    ASSERT(processor.finish().value().empty());
++    ASSERT(prepares == 0);
++    ASSERT(decodes == 0);
++    ASSERT(!processor.missing_speech());
++    ASSERT(processor.audio_end() == size);
++    std::uint64_t end = 0;
++    for (const auto& interval : processor.take_coverage()) {
++      ASSERT(interval.begin == end);
++      ASSERT(interval.state == rolling::CoverageState::likely_silence);
++      end = interval.end;
++    }
++    ASSERT(end == size);
++  }
++}
++
++void _model_is_prepared_once_and_recovery_keeps_prompt_free()
++{
++  int prepares = 0;
++  int decodes = 0;
++  rolling::Processor processor(
++      [&](std::span<const float> audio, std::span<const std::int32_t> prompt, rolling::Speech,
++          rolling::DecodePurpose purpose) {
++        ++decodes;
++        ASSERT(prepares == 1);
++        if (decodes == 1) {
++          ASSERT(purpose == rolling::DecodePurpose::primary);
++          ASSERT(std::ranges::equal(prompt, std::vector<std::int32_t>{1}));
++          return yx::ok(Words{{0, audio.size(), ","}});
++        }
++        if (decodes == 2) {
++          ASSERT(purpose == rolling::DecodePurpose::independent);
++          ASSERT(prompt.empty());
++        }
++        Words words;
++        for (std::uint64_t begin = 0; begin < audio.size(); begin += rolling::RATE) {
++          words.push_back({begin, std::min<std::uint64_t>(begin + rolling::RATE, audio.size()),
++                           " word", {2}});
++        }
++        return yx::ok(std::move(words));
++      },
++      [](std::span<const float> audio) {
++        return yx::ok(rolling::Speech{.end = audio.size(),
++                                       .seconds = static_cast<double>(audio.size()) / rolling::RATE,
++                                       .intervals = {{0, audio.size()}}});
++      },
++      {},
++      [&] {
++        ++prepares;
++        return yx::ok(std::vector<std::int32_t>{1});
++      });
++  ASSERT(processor.append(std::vector<float>(45 * rolling::RATE, 0.2F)).has_value());
++  ASSERT(processor.finish().has_value());
++  ASSERT(prepares == 1);
++  ASSERT(decodes == 3);
++  ASSERT(!processor.missing_speech());
++}
++
++} // namespace
++
++void run_test_stream_silence()
++{
++  _silence_never_prepares_or_decodes();
++  _model_is_prepared_once_and_recovery_keeps_prompt_free();
++  std::cout << "test_stream_silence passed\n";
++}
+diff --git a/tests/tests.hpp b/tests/tests.hpp
+index 38f87a4..9e619e1 100644
+--- a/tests/tests.hpp
++++ b/tests/tests.hpp
+@@ -11,6 +11,8 @@ void run_test_runtime();
+ void run_test_stream();
+ void run_test_stream_coverage();
+ void run_test_stream_lifecycle();
++void run_test_stream_silence();
++void run_test_stream_jobs();
+ void run_test_follow();
+ 
+ #endif // ASRYX_TESTS_TESTS_HPP

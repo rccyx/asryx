@@ -100,7 +100,8 @@ chmod +x "$root/bin/"*
 
 # Before stop, at least one speech window must already have been decoded.
 deadline=$((SECONDS + 180))
-until [[ -f "$ASRYX_TEST_WRITTEN" ]] && [[ -s "$session/transcript.txt" ]]; do
+until [[ -f "$ASRYX_TEST_WRITTEN" ]] &&
+      grep -qE "^0 [0-9]+ [0-9]+ [1-8] 0$" "$session/chunk-0.txt" 2>/dev/null; do
   if [[ -f "$session/stream.failed" ]]; then
     cat "$session/stream.failed" >&2
     exit 1
@@ -144,7 +145,16 @@ fi
 [[ -s "$ASRYX_TEST_CLIPBOARD" ]]
 [[ ! -e "$session/stream.pid" ]]
 [[ ! -e "$session" ]]
-[[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "transcription copied to clipboard." ]]
+if [[ "$mode" == recorder-exit || "$mode" == recorder-crash ]]; then
+  [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "partial transcription copied (recording retained)" ]]
+else
+  [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "transcription copied to clipboard." ]]
+fi
+shopt -s nullglob
+retained=("${session%/*}"/????-??-??_??-??-??*)
+[[ ${#retained[@]} -eq 1 ]]
+[[ -s "${retained[0]}/recording.wav" ]]
+[[ -s "${retained[0]}/coverage.tsv" ]]
 
 if [[ "$mode" == recorder-exit || "$mode" == recorder-crash ]]; then
   shopt -s nullglob
@@ -177,12 +187,16 @@ PY
     audio="$root/expected-audio.wav"
   fi
 else
-  [[ -z "$(find "${session%/*}" -mindepth 1 -maxdepth 1 -type d)" ]]
+  [[ ! -e "${retained[0]}/stream.warning" ]]
 fi
 
 # Compare with the same rolling pipeline fed the original complete file.
 # Use CPU inference and an audio fixture with speech longer than 30 seconds.
-bash "$script_dir/rolling-wav.sh" "$binary" "$audio" > "$root/expected"
+if [[ "$mode" == recorder-exit || "$mode" == recorder-crash ]]; then
+  ASRYX_TEST_ALLOW_PARTIAL=1 bash "$script_dir/rolling-wav.sh" "$binary" "$audio" > "$root/expected"
+else
+  bash "$script_dir/rolling-wav.sh" "$binary" "$audio" > "$root/expected"
+fi
 python3 - "$root/expected" "$ASRYX_TEST_CLIPBOARD" <<'PY'
 import os
 import pathlib

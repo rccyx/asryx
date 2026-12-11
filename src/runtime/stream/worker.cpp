@@ -3,12 +3,13 @@
 #include "config/config.hpp"
 #include "engine/audio/wav/follow.hpp"
 #include "engine/engine.hpp"
-#include "engine/transcription/rolling/rolling.hpp"
+#include "engine/transcription/rolling/jobs.hpp"
 #include "engine/transcription/transcription.hpp"
 #include "engine/transcription/vad/speech.hpp"
 #include "engine/transcription/whisper/api.hpp"
 #include "model/model.hpp"
 #include "runtime/session/session.hpp"
+#include "runtime/stream/job_store.hpp"
 #include "runtime/stream/stream.hpp"
 
 #include <algorithm>
@@ -66,26 +67,28 @@ bool _transcribe(asr::whisper::TranscribeInput input, std::string_view attempt)
 yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInput input,
                                                     asr::rolling::Speech speech, Purpose purpose)
 {
-  const std::string_view window_attempt =
-      purpose == Purpose::tail_retry ? "tail recovery" : "primary";
-  const std::string_view attempt = purpose == Purpose::seam ? "seam" : window_attempt;
+  const bool recovery = purpose != Purpose::primary || speech.uncertain || speech.weak;
+  input.no_prompt = recovery && purpose != Purpose::configured;
+  input.deterministic = recovery;
+  input.beam_search = purpose == Purpose::beam || purpose == Purpose::beam_permissive;
+  input.permissive_no_speech = purpose == Purpose::beam_permissive;
+  const std::string_view attempt = purpose == Purpose::primary           ? "primary"
+                                   : purpose == Purpose::seam            ? "seam"
+                                   : purpose == Purpose::tail_retry      ? "tail recovery"
+                                   : purpose == Purpose::independent     ? "independent"
+                                   : purpose == Purpose::beam            ? "beam"
+                                   : purpose == Purpose::configured      ? "configured prompt"
+                                   : purpose == Purpose::beam_permissive ? "beam permissive"
+                                                                         : "localized";
   if (!_transcribe(input, attempt)) {
+    if (!input.request->cancel_marker_path.empty() &&
+        std::filesystem::exists(input.request->cancel_marker_path))
+    {
+      return yx::fail(yx::ErrorCode::cancelled, "rolling transcription cancelled");
+    }
     return yx::fail(yx::ErrorCode::transcription, "rolling Whisper decode failed");
   }
   auto words = asr::whisper::read_words(*input.ctx);
-  const auto text = asr::whisper::read_output(*input.ctx);
-  if (asr::vad::looks_suspicious(text, speech.seconds)) {
-    input.permissive_no_speech = true;
-    // Retry without carrying forward possibly hallucinated conversation context.
-    input.prompt_tokens = {};
-    input.prompt_override = input.request->prompt;
-    if (_transcribe(input, std::string(attempt) + " retry")) {
-      auto retry = asr::whisper::read_output(*input.ctx);
-      if (asr::vad::retry_is_better(text, retry, speech.seconds)) {
-        words = asr::whisper::read_words(*input.ctx);
-      }
-    }
-  }
   std::vector<asr::rolling::Word> decoded;
   decoded.reserve(words.size());
   std::transform(words.begin(), words.end(), std::back_inserter(decoded),
@@ -94,7 +97,8 @@ yx::Result<std::vector<asr::rolling::Word>> _decode(asr::whisper::TranscribeInpu
                                              .end = static_cast<std::uint64_t>(word.t1_cs) * 160,
                                              .text = std::move(word.text),
                                              .tokens = std::move(word.tokens),
-                                             .timed = word.timed};
+                                             .timed = word.timed,
+                                             .confidence = word.confidence};
                  });
   return yx::ok(std::move(decoded));
 }
@@ -151,90 +155,40 @@ yx::Result<engine::audio::WavFollower> _open_wav(const Path& dir, CaptureObserva
   return yx::fail(yx::ErrorCode::cancelled, "rolling transcription cancelled");
 }
 
-class TranscriptFile final
+yx::Result<Transcript> _finish(engine::audio::WavFollower& wav, asr::rolling::Jobs& jobs,
+                               const Path& dir, std::string warning)
 {
-private:
-  int _fd;
-
-public:
-  explicit TranscriptFile(const Path& path)
-      : _fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600))
-  {
-  }
-  TranscriptFile(const TranscriptFile&) = delete;
-  TranscriptFile& operator=(const TranscriptFile&) = delete;
-  TranscriptFile(TranscriptFile&&) = delete;
-  TranscriptFile& operator=(TranscriptFile&&) = delete;
-  ~TranscriptFile()
-  {
-    if (_fd >= 0) {
-      ::close(_fd);
-    }
-  }
-  [[nodiscard]] bool valid() const
-  {
-    return _fd >= 0;
-  }
-
-  [[nodiscard]] yx::Result<void> append(std::string_view text) const
-  {
-    while (!text.empty()) {
-      const auto bytes = ::write(_fd, text.data(), text.size());
-      if (bytes < 0 && errno == EINTR) {
-        continue;
-      }
-      if (bytes <= 0) {
-        return yx::fail(yx::ErrorCode::filesystem, "cannot save rolling transcript");
-      }
-      text.remove_prefix(static_cast<std::size_t>(bytes));
-    }
-    int status = 0;
-    do {
-      status = ::fdatasync(_fd);
-    } while (status < 0 && errno == EINTR);
-    if (status != 0) {
-      return yx::fail(yx::ErrorCode::filesystem, "cannot sync rolling transcript");
-    }
-    return yx::ok();
-  }
-};
-
-struct FollowInput
-{
-  engine::audio::WavFollower wav;
-  asr::rolling::Processor processor;
-};
-
-yx::Result<Transcript> _finish(FollowInput& input, const TranscriptFile& file, std::string warning)
-{
-  YX_TRY(text, input.processor.finish());
-  if (input.processor.audio_end() != input.wav.samples_read()) {
+  YX_TRY(jobs.seal_tail());
+  if (jobs.audio_end() != wav.samples_read()) {
     return yx::fail(yx::ErrorCode::transcription, "rolling audio coverage mismatch");
   }
-  if (!input.wav.complete() && warning.empty()) {
+  if (!wav.complete() && warning.empty()) {
     warning = "recording did not reach finalized PCM end";
   }
-  YX_TRY(input.wav.sync());
-  YX_TRY(file.append(text));
-  if (input.processor.missing_speech() || input.processor.unverified_extent()) {
-    warning += (warning.empty() ? "" : ". ");
-    warning += input.processor.missing_speech() ? "speech detected but no words recovered"
-                                                : "unverified overlap extent across new audio";
+  while (jobs.pending()) {
+    if (session::cancel_requested(dir)) {
+      return yx::fail(yx::ErrorCode::cancelled, "rolling transcription cancelled");
+    }
+    YX_TRY(jobs.recover_one());
   }
-  return yx::ok(Transcript{.warning = std::move(warning)});
-}
-
-yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObservation& capture)
-{
   TranscriptFile file(dir / "transcript.txt");
   if (!file.valid()) {
     return yx::fail(yx::ErrorCode::filesystem, "cannot create rolling transcript");
   }
-  auto& [wav, processor] = input;
+  YX_TRY(complete, jobs.assemble([&](std::string_view text) { return file.append(text); }));
+  YX_TRY(JobStore(dir).write_coverage(jobs.count(), jobs.audio_end()));
+  if (!complete) {
+    warning += (warning.empty() ? "" : ". ");
+    warning += "unresolved speech or overlap (see chunk records)";
+  }
+  return yx::ok(Transcript{.warning = std::move(warning)});
+}
+
+yx::Result<Transcript> _follow(const Path& dir, engine::audio::WavFollower& wav,
+                               asr::rolling::Jobs& jobs, CaptureObservation& capture)
+{
   std::string warning;
   while (!session::cancel_requested(dir)) {
-    // Only this marker authorizes final reads. It is published after capture
-    // shutdown, and cannot disappear while the worker is still running.
     capture.observe(dir);
     const bool finished = std::filesystem::exists(dir / "stream.finish");
     if (!finished && std::filesystem::exists(dir / "stream.stopping")) {
@@ -243,8 +197,6 @@ yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObserv
     }
     auto audio = wav.read(finished);
     if (!audio && finished && std::filesystem::exists(dir / "stream.pid")) {
-      // A killed recorder may not have rewritten its WAV lengths. Recover
-      // complete PCM samples from the existing offset, never from the start.
       if (audio.error().code == yx::ErrorCode::audio_format && warning.empty()) {
         warning = audio.error().message;
         const auto recovered = wav.recover_tail();
@@ -257,25 +209,27 @@ yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObserv
       if (warning.empty()) {
         warning = audio.error().message;
       }
-      return _finish(input, file, warning + ". Transcript covers audio already read");
+      return _finish(wav, jobs, dir, warning + ". Transcript covers audio already read");
     }
     if (!audio) {
       return std::unexpected(audio.error());
     }
     if (!audio->empty()) {
-      const auto appended = processor.append(*audio);
-      if (!appended) {
-        return std::unexpected(appended.error());
-      }
-      const auto text = processor.take_committed();
-      if (!text.empty()) {
-        YX_TRY(wav.sync());
-        YX_TRY(file.append(text));
+      const auto before = jobs.count();
+      YX_TRY(jobs.append(*audio));
+      // Give old recovery jobs one turn after a new primary window, even
+      // if capture is continuously producing data. New work stays moving.
+      if (jobs.count() != before && jobs.pending()) {
+        YX_TRY(jobs.recover_one());
       }
       continue;
     }
     if (finished) {
-      return _finish(input, file, std::move(warning));
+      return _finish(wav, jobs, dir, std::move(warning));
+    }
+    if (jobs.pending()) {
+      YX_TRY(jobs.recover_one());
+      continue;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
@@ -287,16 +241,18 @@ yx::Result<Transcript> _follow(const Path& dir, FollowInput input, CaptureObserv
 yx::Result<Transcript> compute(const Path& dir)
 {
   YX_TRY(request, _request_for(dir));
-  YX_TRY(context, asr::whisper::load_context(request.model_path));
-  YX_TRY(vad, asr::whisper::load_vad_context(request.vad_model_path));
-  YX_TRY(initial_prompt, asr::whisper::tokenize_prompt(context, request.prompt));
-  bool missing_short_speech = false;
+  std::optional<asr::whisper::Context> context;
+  std::optional<asr::whisper::VadContext> vad;
+  bool vad_unavailable = false;
   std::chrono::microseconds vad_time{};
-  asr::rolling::Processor processor(
+  CaptureObservation capture;
+  YX_TRY(wav, _open_wav(dir, capture));
+  JobStore store(dir);
+  asr::rolling::Jobs jobs(
       [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
           asr::rolling::Speech speech, Purpose purpose) {
         const auto start = std::chrono::steady_clock::now();
-        auto decoded = _decode({.ctx = &context,
+        auto decoded = _decode({.ctx = &*context,
                                 .request = &request,
                                 .samples = audio,
                                 .use_vad = false,
@@ -317,33 +273,63 @@ yx::Result<Transcript> compute(const Path& dir)
         vad_time = {};
         return decoded;
       },
-      [&](std::span<const float> audio) {
+      [&](std::span<const float> audio) -> yx::Result<asr::rolling::Speech> {
         const auto start = std::chrono::steady_clock::now();
-        auto observed = asr::whisper::speech_activity(vad, audio);
+        if (std::ranges::all_of(audio, [](float sample) { return sample == 0.0F; })) {
+          return yx::ok(asr::rolling::Speech{.end = 0, .seconds = 0.0});
+        }
+        if (!vad && !vad_unavailable) {
+          auto loaded = asr::whisper::load_vad_context(request.vad_model_path);
+          if (loaded) {
+            vad.emplace(std::move(*loaded));
+          }
+          else {
+            std::clog << "rolling: VAD load failed: " << loaded.error().message << '\n';
+            vad_unavailable = true;
+          }
+        }
+        if (!vad) {
+          return yx::ok(asr::rolling::Speech{.end = 0,
+                                             .seconds = 0.0,
+                                             .uncertain = true,
+                                             .detector_failed = true});
+        }
+        auto observed = asr::whisper::speech_activity(*vad, audio);
+        const bool primary_failed = !observed;
+        const bool primary_negative = observed && observed->end == 0;
+        if (!observed || observed->end == 0) {
+          observed =
+              asr::whisper::speech_activity(*vad, audio, asr::whisper::SpeechMode::sensitive);
+        }
         vad_time += std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - start);
-        return observed.transform([](const asr::whisper::SpeechActivity& activity) {
-          return asr::rolling::Speech{.end = activity.end, .seconds = activity.seconds};
-        });
-      },
-      std::move(initial_prompt),
-      [&](std::span<const float> audio) -> yx::Result<std::string> {
-        YX_TRY(speech,
-               asr::whisper::speech_activity(vad, audio, asr::whisper::SpeechMode::standard));
-        if (speech.end == 0) {
-          return yx::ok(std::string{});
+        if (!observed) {
+          std::clog << "rolling: VAD failed: " << observed.error().message << '\n';
+          return yx::ok(asr::rolling::Speech{.end = 0,
+                                             .seconds = 0.0,
+                                             .uncertain = true,
+                                             .detector_failed = true});
         }
-        YX_TRY(text, asr::decode_buffer(context, request, audio, speech.seconds));
-        missing_short_speech = session::trim(text).empty();
-        return yx::ok(std::move(text));
-      });
-  CaptureObservation capture;
-  YX_TRY(wav, _open_wav(dir, capture));
-  YX_TRY(result, _follow(dir, {.wav = std::move(wav), .processor = std::move(processor)}, capture));
-  if (missing_short_speech) {
-    result.warning += std::string(result.warning.empty() ? "" : ". ") + "missing speech output";
-  }
-  return yx::ok(std::move(result));
+        return yx::ok(asr::rolling::Speech{.end = observed->end,
+                                           .seconds = observed->seconds,
+                                           .intervals = std::move(observed->intervals),
+                                           .uncertain = primary_failed && observed->end == 0,
+                                           .detector_failed = primary_failed && observed->end == 0,
+                                           .weak = primary_negative && observed->end != 0});
+      },
+      [&]() -> yx::Result<std::vector<std::int32_t>> {
+        std::clog << "rolling: loading Whisper model\n" << std::flush;
+        YX_TRY(loaded, asr::whisper::load_context(request.model_path));
+        context.emplace(std::move(loaded));
+        return asr::whisper::tokenize_prompt(*context, request.prompt);
+      },
+      [&](std::uint64_t begin, std::uint64_t end) { return wav.read_range(begin, end); },
+      [&](const asr::rolling::Job& job) -> yx::Result<void> {
+        YX_TRY(wav.sync());
+        return store.save(job);
+      },
+      [&](std::uint64_t id) { return store.load(id); });
+  return _follow(dir, wav, jobs, capture);
 }
 
 } // namespace runtime::stream::worker

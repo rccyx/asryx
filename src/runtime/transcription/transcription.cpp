@@ -60,7 +60,7 @@ yx::Result<TranscriptionContext> _build_context(const std::filesystem::path& run
 
 yx::Result<void> deliver(const DeliveryInput& input)
 {
-  const auto& [runtime_dir, config, output, retain] = input;
+  const auto& [runtime_dir, config, output, retain, partial] = input;
   const auto cleanup = [&]() -> yx::Result<void> {
     if (!retain) {
       return session::clean_payload(runtime_dir);
@@ -78,6 +78,11 @@ yx::Result<void> deliver(const DeliveryInput& input)
     return yx::fail(yx::ErrorCode::clipboard, "clipboard copy failed (transcript was not copied)");
   }
 
+  if (partial) {
+    yx::ignore_failure(
+        engine::send_notification("partial transcription copied (recording retained)"));
+    return cleanup();
+  }
   if (config.pipe_to.empty()) {
     yx::ignore_failure(
         engine::send_notification(std::string(constants::notifications::transcription_copied)));

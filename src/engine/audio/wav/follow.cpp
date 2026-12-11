@@ -120,7 +120,28 @@ yx::Result<std::vector<float>> WavFollower::read(bool finalized)
     }
     _data_end = end;
   }
-  const auto end = _data_end.value_or(stat.st_size);
+  auto end = _data_end.value_or(stat.st_size);
+  if (!finalized && !_data_end) {
+    // A closed writer may already have published a valid RIFF extent while
+    // the controller has not yet published stream.finish. Do not read metadata.
+    std::vector<std::uint8_t> sizes(8);
+    if (::pread(_fd, sizes.data(), 4, 4) == 4 &&
+        ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) == 4)
+    {
+      const auto riff_size = *read_u32_le(sizes, 0);
+      const auto data_size = *read_u32_le(sizes, 4);
+      const auto declared_end = _data_start + data_size;
+      if (static_cast<std::int64_t>(riff_size) + 8 == stat.st_size && data_size % 2 == 0 &&
+          declared_end <= stat.st_size)
+      {
+        if (declared_end < _offset) {
+          return yx::fail(yx::ErrorCode::audio_format,
+                          "already consumed bytes beyond WAV PCM extent");
+        }
+        end = declared_end;
+      }
+    }
+  }
   const auto available = static_cast<std::size_t>(end - _offset);
   const auto count = std::min<std::size_t>(65536, available) & ~std::size_t{1};
   if (count == 0) {
@@ -148,6 +169,27 @@ yx::Result<std::vector<float>> WavFollower::read(bool finalized)
   }
   _offset += n;
   return samples;
+}
+
+yx::Result<std::vector<float>> WavFollower::read_range(std::uint64_t begin, std::uint64_t end) const
+{
+  if (begin >= end || end > samples_read() || end - begin > 480000) {
+    return yx::fail(yx::ErrorCode::audio_read, "invalid rolling recovery range");
+  }
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>((end - begin) * 2));
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const auto count = ::pread(_fd, bytes.data() + offset, bytes.size() - offset,
+                               _data_start + static_cast<std::int64_t>(begin * 2 + offset));
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    if (count <= 0) {
+      return yx::fail(yx::ErrorCode::audio_read, "cannot read recovery PCM");
+    }
+    offset += static_cast<std::size_t>(count);
+  }
+  return decode_pcm16({.bytes = &bytes, .offset = 0, .size = bytes.size()});
 }
 
 std::uint64_t WavFollower::samples_read() const
@@ -191,7 +233,11 @@ yx::Result<void> WavFollower::recover_tail()
         end <= stat.st_size)
     {
       // Don't consume metadata from a correctly bounded data chunk.
-      _data_end = std::max(_offset, end);
+      if (_offset > end) {
+        return yx::fail(yx::ErrorCode::audio_format,
+                        "already consumed bytes beyond WAV PCM extent");
+      }
+      _data_end = end;
       return yx::ok();
     }
   }

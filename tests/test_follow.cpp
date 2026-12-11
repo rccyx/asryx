@@ -86,6 +86,27 @@ void _finalized_wav_drains_last_samples_without_reading_metadata()
   ASSERT(platform::safe_delete_file(path).has_value());
 }
 
+void _live_reader_does_not_consume_finalized_metadata()
+{
+  const auto path = runtime_test::runtime_file("follow-live-metadata.wav");
+  const auto samples = audio_test::sample_triplet();
+  auto bytes = audio_test::pcm16_wav(samples);
+  const std::vector<std::uint8_t> metadata{'L', 'I', 'S', 'T', 4, 0, 0, 0, 'I', 'N', 'F', 'O'};
+  bytes.insert(bytes.end(), metadata.begin(), metadata.end());
+  audio_test::write_riff_size(bytes, static_cast<std::uint32_t>(bytes.size() - 8));
+  {
+    std::ofstream out(path, std::ios::binary);
+    audio_test::write_bytes(out, bytes);
+  }
+  auto follower = engine::audio::WavFollower::open(path);
+  ASSERT(follower.has_value());
+  ASSERT(follower->read()->size() == samples.size());
+  ASSERT(follower->read()->empty());
+  ASSERT(follower->read(true)->empty());
+  ASSERT(follower->complete());
+  ASSERT(platform::safe_delete_file(path).has_value());
+}
+
 void _truncated_finalized_wav_is_not_reported_as_complete()
 {
   const auto path = runtime_test::runtime_file("follow-truncated.wav");
@@ -153,6 +174,7 @@ void run_test_follow()
   std::filesystem::create_directories(runtime_test::runtime_dir());
   _growing_wav_preserves_partial_samples();
   _finalized_wav_drains_last_samples_without_reading_metadata();
+  _live_reader_does_not_consume_finalized_metadata();
   _truncated_finalized_wav_is_not_reported_as_complete();
   _recovery_drains_complete_remaining_samples_without_rereading_prefix();
   std::cout << "test_follow passed\n";

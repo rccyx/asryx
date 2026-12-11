@@ -246,7 +246,7 @@ void _conflicting_boundary_is_replayed_with_both_sides()
         }
         ASSERT(decodes == 3);
         ASSERT(audio.size() == 8 * sec);
-        ASSERT(std::ranges::equal(prompt, std::vector<std::int32_t>{11}));
+        ASSERT(prompt.empty());
         return yx::ok(Words{
             {4 * sec, 5 * sec, " production"}
         });
@@ -312,17 +312,37 @@ void _collapsed_tail_timestamps_do_not_duplicate_a_matching_phrase()
   ASSERT(!seam.ambiguous);
 }
 
-void _decode_failure_is_propagated()
+void _decode_failure_is_retried_and_marked_unresolved()
 {
+  int calls = 0;
   rolling::Processor processor(
-      [](std::span<const float>, std::span<const std::int32_t>, rolling::Speech, Purpose)
-          -> yx::Result<Words> { return yx::fail(yx::ErrorCode::transcription, "decode failed"); },
+      [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech,
+          Purpose) -> yx::Result<Words> {
+        ++calls;
+        return yx::fail(yx::ErrorCode::transcription, "decode failed");
+      },
       _continuous);
-  const std::vector<float> samples(rolling::LIMIT);
-  const auto result = processor.append(samples);
+  ASSERT(processor.append(std::vector<float>(rolling::LIMIT)).has_value());
+  ASSERT(processor.finish().value().empty());
+  ASSERT(processor.missing_speech());
+  ASSERT(calls == 8);
+  ASSERT(processor.audio_end() == rolling::LIMIT);
+}
+
+void _cancellation_is_never_retried()
+{
+  int calls = 0;
+  rolling::Processor processor(
+      [&](std::span<const float>, std::span<const std::int32_t>, rolling::Speech,
+          Purpose) -> yx::Result<Words> {
+        ++calls;
+        return yx::fail(yx::ErrorCode::cancelled, "cancelled");
+      },
+      _continuous);
+  const auto result = processor.append(std::vector<float>(rolling::LIMIT));
   ASSERT(!result.has_value());
-  ASSERT(result.error().code == yx::ErrorCode::transcription);
-  ASSERT(result.error().message == "decode failed");
+  ASSERT(result.error().code == yx::ErrorCode::cancelled);
+  ASSERT(calls == 1);
 }
 
 } // namespace
@@ -339,6 +359,7 @@ void run_test_stream()
   _conflicting_boundary_is_replayed_with_both_sides();
   _tied_boundary_preserves_a_coherent_hypothesis();
   _collapsed_tail_timestamps_do_not_duplicate_a_matching_phrase();
-  _decode_failure_is_propagated();
+  _decode_failure_is_retried_and_marked_unresolved();
+  _cancellation_is_never_retried();
   std::cout << "test_stream passed\n";
 }

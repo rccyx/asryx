@@ -16,6 +16,7 @@ struct DeliveryInput
   config::Config config;
   std::string output;
   bool retain = false;
+  bool partial = false;
 };
 
 yx::Result<void> deliver(const DeliveryInput& input);

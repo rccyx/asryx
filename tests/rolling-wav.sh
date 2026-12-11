@@ -33,5 +33,9 @@ if [[ ! -f "$session/stream.done" ]]; then
   exit 1
 fi
 
+if [[ -e "$session/stream.warning" && "${ASRYX_TEST_ALLOW_PARTIAL:-0}" != 1 ]]; then
+  cat "$session/stream.warning" >&2
+  exit 1
+fi
 cat "$session/transcript.txt"
 printf '\n'

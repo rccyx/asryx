@@ -3,6 +3,7 @@
 #include "config/config.hpp"
 #include "constants/constants.hpp"
 #include "engine/engine.hpp"
+#include "engine/transcription/vad/speech.hpp"
 #include "platform/fs.hpp"
 #include "platform/process.hpp"
 #include "runtime/session/session.hpp"
@@ -95,12 +96,15 @@ yx::Result<void> _deliver(const Path& dir)
     YX_TRY(
         session::write_log(dir, "warning: " + warning + "\n" + session::recorder_error_text(dir)));
   }
+  if (!trimmed.empty() && engine::transcription::vad::content_units(trimmed) == 0) {
+    YX_TRY(session::write_log(dir, "warning: punctuation-only transcript rejected\n"));
+    yx::ignore_failure(engine::send_notification("no reliable transcription (recording retained)"));
+    return session::retain(dir).transform([](const Path&) {});
+  }
   if (trimmed.empty()) {
-    yx::ignore_failure(engine::send_notification("no output"));
-    if (interrupted) {
-      return session::retain(dir).transform([](const Path&) {});
-    }
-    return session::clean_payload(dir);
+    yx::ignore_failure(engine::send_notification(
+        interrupted ? "no reliable transcription (recording retained)" : "no output"));
+    return session::retain(dir).transform([](const Path&) {});
   }
   const auto cfg = config::load_config();
   if (!cfg) {
@@ -109,8 +113,11 @@ yx::Result<void> _deliver(const Path& dir)
   if (session::cancel_requested(dir)) {
     return session::clean_payload(dir);
   }
-  return transcription::deliver(
-      {.runtime_dir = dir, .config = *cfg, .output = trimmed, .retain = interrupted});
+  return transcription::deliver({.runtime_dir = dir,
+                                 .config = *cfg,
+                                 .output = trimmed,
+                                 .retain = true,
+                                 .partial = interrupted});
 }
 } // namespace
 

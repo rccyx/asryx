@@ -30,6 +30,7 @@ public:
   WavFollower& operator=(WavFollower&&) = delete;
   ~WavFollower();
   yx::Result<std::vector<float>> read(bool finalized = false);
+  yx::Result<std::vector<float>> read_range(std::uint64_t begin, std::uint64_t end) const;
   [[nodiscard]] std::uint64_t samples_read() const;
   [[nodiscard]] bool complete() const;
   yx::Result<void> recover_tail();

@@ -70,7 +70,9 @@ printf '%s\n' "$last" >> "$ASRYX_TEST_NOTIFY"
 MOCK
 chmod +x "$root/bin/"*
 printf 'clipboard sentinel\n' > "$ASRYX_TEST_CLIPBOARD"
+count=0
 for mode in empty silence hiss click silence; do
+  count=$((count + 1))
   export ASRYX_TEST_MODE="$mode"
   rm -f "$ASRYX_TEST_WRITTEN"
   "$binary"
@@ -83,13 +85,21 @@ for mode in empty silence hiss click silence; do
     fi
     sleep 0.02
   done
-  "$binary"
+  # A silence regression must fail on latency as well as text correctness.
+  started="$(date +%s%N)"
+  timeout "${ASRYX_TEST_QUIET_TIMEOUT:-3s}" "$binary"
+  elapsed_ms=$(( ($(date +%s%N) - started) / 1000000 ))
   [[ "$("$binary" status)" == idle ]]
   if [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFY")" != "no output" ]]; then
     cat "$ASRYX_TEST_NOTIFY" >&2
     exit 1
   fi
   test "$(cat "$ASRYX_TEST_CLIPBOARD")" = "clipboard sentinel"
-  test -z "$(find "${session%/*}" -mindepth 1 -maxdepth 1 -type d)"
-  printf 'silent rapid stop (%s): passed\n' "$mode"
+  test "$(find "${session%/*}" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq "$count"
+  if grep -E 'rolling: (loading Whisper model|whisper |decoded |suspicious output)' \
+      "${session%/*}"/*/stream.err; then
+    printf 'silence unexpectedly invoked Whisper\n' >&2
+    exit 1
+  fi
+  printf 'silent rapid stop (%s): passed in %s ms\n' "$mode" "$elapsed_ms"
 done

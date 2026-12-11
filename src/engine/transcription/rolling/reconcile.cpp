@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <iterator>
+#include <map>
 #include <numeric>
 #include <utility>
 
@@ -50,17 +51,21 @@ std::vector<std::string> _normalize_words(std::span<const Word> words)
   return normalized;
 }
 
-std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right)
+std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right, std::uint64_t tolerance,
+                     std::int64_t shift)
 {
   const auto& old = *left.word;
   const auto& next = *right.word;
-  if (old.begin > next.end + TOLERANCE || next.begin > old.end + TOLERANCE) {
+  const auto extent_guard = shift == 0 ? tolerance : 2 * TOLERANCE;
+  if (old.begin > next.end + extent_guard || next.begin > old.end + extent_guard) {
     return 0;
   }
-  const auto distance = old.timed && next.timed ? _distance(std::midpoint(old.begin, old.end),
-                                                            std::midpoint(next.begin, next.end))
-                                                : 0;
-  if (distance > TOLERANCE) {
+  const auto left_mid = static_cast<std::int64_t>(std::midpoint(old.begin, old.end));
+  const auto right_mid = static_cast<std::int64_t>(std::midpoint(next.begin, next.end));
+  const auto distance = old.timed && next.timed
+                            ? static_cast<std::uint64_t>(std::abs(left_mid - right_mid - shift))
+                            : 0;
+  if (distance > tolerance) {
     return 0;
   }
   if (old.text != next.text && (left.normalized.empty() || left.normalized != right.normalized)) {
@@ -80,9 +85,64 @@ std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
   }
   const auto left = _normalize_words(old);
   const auto right = _normalize_words(next);
+  std::map<std::string_view, std::size_t> left_counts;
+  std::map<std::string_view, std::size_t> right_counts;
+  for (const auto& word : left) {
+    ++left_counts[word];
+  }
+  for (const auto& word : right) {
+    ++right_counts[word];
+  }
+  std::vector<bool> unique_left;
+  std::vector<bool> unique_right;
+  for (const auto& word : left) {
+    unique_left.push_back(left_counts.at(word) == 1 && !word.empty());
+  }
+  for (const auto& word : right) {
+    unique_right.push_back(right_counts.at(word) == 1 && !word.empty());
+  }
+  // Estimate a shared timestamp drift from matching, duration-consistent
+  // anchors. A single match cannot establish an offset, especially when the
+  // speaker repeats a word. Keep the original timestamps for output.
+  constexpr auto bin = static_cast<std::int64_t>(RATE / 20);
+  std::map<std::int64_t, unsigned> offsets;
+  for (std::size_t i = 0; i < old.size(); ++i) {
+    for (std::size_t j = 0; j < next.size(); ++j) {
+      if (left[i].empty() || left[i] != right[j] || !old[i].timed || !next[j].timed ||
+          _distance(old[i].end - old[i].begin, next[j].end - next[j].begin) > RATE / 5)
+      {
+        continue;
+      }
+      const auto delta = static_cast<std::int64_t>(std::midpoint(old[i].begin, old[i].end)) -
+                         static_cast<std::int64_t>(std::midpoint(next[j].begin, next[j].end));
+      if (std::abs(delta) <= static_cast<std::int64_t>(2 * TOLERANCE)) {
+        const auto bucket = (delta + (delta >= 0 ? bin / 2 : -bin / 2)) / bin;
+        ++offsets[bucket];
+      }
+    }
+  }
+  std::int64_t shift = 0;
+  unsigned support = 1;
+  bool tied = false;
+  for (const auto& [bucket, count] : offsets) {
+    if (count > support) {
+      shift = bucket * bin;
+      support = count;
+      tied = false;
+    }
+    else if (count == support) {
+      tied = true;
+    }
+  }
+  if (tied || support < 2 || left_counts.size() < 2 || right_counts.size() < 2) {
+    shift = 0;
+  }
   const auto weight_at = [&](std::size_t i, std::size_t j) {
+    // A unique lexical anchor can tolerate more timestamp drift. Repeated
+    // words use the narrow guard so adjacent occurrences remain distinct.
+    const auto tolerance = unique_left[i] && unique_right[j] ? 2 * TOLERANCE : TOLERANCE;
     return _weight({.word = &old[i], .normalized = left[i]},
-                   {.word = &next[j], .normalized = right[j]});
+                   {.word = &next[j], .normalized = right[j]}, tolerance, shift);
   };
   const auto stride = next.size() + 1;
   std::vector<std::int64_t> scores((old.size() + 1) * stride);
@@ -207,28 +267,18 @@ Reconciliation reconcile(std::span<const Word> previous, std::span<const Word> c
 bool has_new_words(std::span<const Word> previous, std::span<const Word> current,
                    std::uint64_t previous_end)
 {
-  bool uncertain = false;
-  for (const auto& word : current) {
-    if (word.end <= previous_end) {
-      continue;
-    }
-    if (word.timed) {
-      return true;
-    }
-    uncertain = true;
-  }
-  if (!uncertain) {
-    return false;
-  }
-  // NOTE: coarse timestamps alone cannot prove new words were recovered. If every
-  // extending word matches the prior hypothesis, check the unseen audio.
   const auto matches = _align(previous, current);
   std::size_t cursor = 0;
   for (std::size_t j = 0; j < current.size(); ++j) {
     if (cursor < matches.size() && matches[cursor].second == j) {
       ++cursor;
+      continue;
     }
-    else if (current[j].end > previous_end) {
+    const auto& word = current[j];
+    if (vad::content_units(word.text) == 0 || word.end <= previous_end) {
+      continue;
+    }
+    if (!word.timed || word.begin >= previous_end || word.end - previous_end >= TOLERANCE) {
       return true;
     }
   }
