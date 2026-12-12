@@ -24,13 +24,14 @@ bool _wait_until_exited(pid_t pid)
     }
 
     if (result == -1) {
-      if (errno == EINTR) {
+      const int error = errno;
+      if (error == EINTR) {
         continue;
       }
-      if (errno != ECHILD) {
+      if (error != ECHILD) {
         return false;
       }
-
+      // ECHILD means the recorder isn't our child, so only /proc can tell if it's gone
       if (!platform::is_process_running(pid)) {
         return true;
       }
@@ -42,78 +43,40 @@ bool _wait_until_exited(pid_t pid)
   return false;
 }
 
-yx::Result<std::vector<std::string>> _args(const std::string& wav_path)
+// pw-record when it's there, arecord otherwise. neither installed surfaces as
+// ENOENT when the spawn tries arecord
+std::vector<std::string> _command(const std::string& wav_path)
 {
-  const auto has_pw_record = platform::command_exists("pw-record");
-  if (!has_pw_record) {
-    return std::unexpected(has_pw_record.error());
+  if (platform::command_exists("pw-record")) {
+    return {"pw-record", "--format=s16", "--rate=16000", "--channels=1", wav_path};
   }
 
-  if (*has_pw_record) {
-    return yx::ok(std::vector<std::string>{"pw-record", "--format=s16", "--rate=16000",
-                                           "--channels=1", wav_path});
-  }
+  return {"arecord", "-q", "-t", "wav", "-f", "S16_LE", "-c", "1", "-r", "16000", wav_path};
+}
 
-  const auto has_arecord = platform::command_exists("arecord");
-  if (!has_arecord) {
-    return std::unexpected(has_arecord.error());
-  }
-
-  if (*has_arecord) {
-    return yx::ok(std::vector<std::string>{"arecord", "-q", "-t", "wav", "-f", "S16_LE", "-c", "1",
-                                           "-r", "16000", wav_path});
-  }
-
-  return yx::fail(yx::ErrorCode::recorder, "No recorder tool found (need pw-record or arecord)");
+ryx::Result<bool, std::error_code> _signal_and_wait(pid_t pid, int signal)
+{
+  return platform::stop_process(pid, signal).transform([pid] { return _wait_until_exited(pid); });
 }
 
 } // namespace
 
-yx::Result<pid_t> start(const std::string& wav_path, const std::string& err_path)
+ryx::Result<pid_t, std::error_code> start(const std::string& wav_path, const std::string& err_path)
 {
-  const auto args = _args(wav_path);
-  if (!args) {
-    return std::unexpected(args.error());
-  }
-
-  const auto pid = platform::spawn_process_background(*args, err_path);
-  if (!pid) {
-    return std::unexpected(pid.error());
-  }
-
-  return yx::ok(*pid);
+  return platform::spawn_process_background(_command(wav_path), err_path);
 }
 
-yx::Result<bool> stop(pid_t pid)
+ryx::Result<void, std::error_code> stop(pid_t pid)
 {
-  if (pid <= 0) {
-    return yx::fail(yx::ErrorCode::recorder, "invalid recorder process id");
+  // escalate one signal at a time, so a recorder gets the chance to finalize its WAV
+  for (const int signal : {SIGINT, SIGTERM, SIGKILL}) {
+    auto exited = _signal_and_wait(pid, signal);
+    if (!exited || *exited) {
+      return exited.transform([](bool) {});
+    }
   }
 
-  const auto interrupted = platform::stop_process(pid, SIGINT);
-  if (!interrupted) {
-    return std::unexpected(interrupted.error());
-  }
-
-  if (_wait_until_exited(pid)) {
-    return yx::ok(true);
-  }
-
-  const auto terminated = platform::stop_process(pid, SIGTERM);
-  if (!terminated) {
-    return std::unexpected(terminated.error());
-  }
-
-  if (_wait_until_exited(pid)) {
-    return yx::ok(true);
-  }
-
-  const auto killed = platform::stop_process(pid, SIGKILL);
-  if (!killed) {
-    return std::unexpected(killed.error());
-  }
-
-  return yx::ok(_wait_until_exited(pid));
+  return ryx::err(std::make_error_code(std::errc::timed_out));
 }
 
 } // namespace engine::recorder

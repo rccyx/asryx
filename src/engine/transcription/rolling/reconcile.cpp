@@ -93,14 +93,14 @@ std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
   for (const auto& word : right) {
     ++right_counts[word];
   }
-  std::vector<bool> unique_left;
-  std::vector<bool> unique_right;
-  for (const auto& word : left) {
-    unique_left.push_back(left_counts.at(word) == 1 && !word.empty());
-  }
-  for (const auto& word : right) {
-    unique_right.push_back(right_counts.at(word) == 1 && !word.empty());
-  }
+  std::vector<bool> unique_left(left.size());
+  std::vector<bool> unique_right(right.size());
+  std::ranges::transform(left, unique_left.begin(), [&left_counts](const auto& word) {
+    return left_counts.at(word) == 1 && !word.empty();
+  });
+  std::ranges::transform(right, unique_right.begin(), [&right_counts](const auto& word) {
+    return right_counts.at(word) == 1 && !word.empty();
+  });
   // Estimate a shared timestamp drift from matching, duration-consistent
   // anchors. A single match cannot establish an offset, especially when the
   // speaker repeats a word. Keep the original timestamps for output.

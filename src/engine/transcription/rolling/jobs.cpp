@@ -2,15 +2,45 @@
 
 #include "engine/transcription/rolling/quality.hpp"
 #include "engine/transcription/rolling/reconcile.hpp"
+#include "platform/report.hpp"
 
 #include <algorithm>
-#include <iostream>
-#include <iterator>
 #include <numeric>
+#include <system_error>
 #include <utility>
 
 namespace engine::transcription::rolling {
 namespace {
+
+// whole window decodes come first, each a different way of asking whisper
+DecodePurpose _purpose(unsigned attempt)
+{
+  switch (attempt) {
+    case 1:
+      return DecodePurpose::primary;
+    case 2:
+      return DecodePurpose::configured;
+    case 3:
+      return DecodePurpose::independent;
+    case 4:
+      return DecodePurpose::beam;
+    default:
+      return DecodePurpose::beam_permissive;
+  }
+}
+
+// localized attempts narrow the window each time, in samples
+std::uint64_t _window(unsigned attempt)
+{
+  switch (attempt) {
+    case 5:
+      return std::uint64_t{15} * RATE;
+    case 6:
+      return std::uint64_t{10} * RATE;
+    default:
+      return std::uint64_t{7} * RATE;
+  }
+}
 using recovery::Words;
 constexpr auto STEP = 2 * RATE;
 constexpr auto PROBE = 3 * RATE;
@@ -27,6 +57,13 @@ bool _valid_candidate(Words& words, const Speech& speech, std::size_t size)
   }
   return recovery::_valid(words, speech, size);
 }
+
+auto _fault_in(const Job& job)
+{
+  return [&job](std::error_code cause) {
+    return Fault{.job = job.id, .begin = job.begin, .end = job.end, .cause = cause};
+  };
+}
 } // namespace
 
 Jobs::Jobs(Decode decode, Inspect inspect, Prepare prepare, ReadAudio read, SaveJob save,
@@ -41,16 +78,18 @@ Jobs::Jobs(Decode decode, Inspect inspect, Prepare prepare, ReadAudio read, Save
   _audio.reserve(LIMIT);
 }
 
-yx::Result<Words> Jobs::_infer(std::span<const float> audio, const Speech& speech,
-                               DecodePurpose purpose)
+ryx::Result<Words, std::error_code> Jobs::_infer(std::span<const float> audio, const Speech& speech,
+                                                 DecodePurpose purpose)
 {
-  if (!_prepared) {
-    if (_prepare) {
-      YX_TRY(prompt, _prepare());
-      _prompt = std::move(prompt);
+  // the model loads on the first window that needs it
+  if (!_prepared && _prepare) {
+    auto prompt = _prepare();
+    if (!prompt) {
+      return ryx::err(prompt.error());
     }
-    _prepared = true;
+    _prompt = *std::move(prompt);
   }
+  _prepared = true;
   std::vector<std::int32_t> prompt;
   if (purpose == DecodePurpose::primary || purpose == DecodePurpose::configured) {
     prompt = _prompt;
@@ -58,26 +97,19 @@ yx::Result<Words> Jobs::_infer(std::span<const float> audio, const Speech& speec
       prompt.insert(prompt.end(), _history.begin(), _history.end());
     }
   }
-  auto result = _decode(audio, prompt, speech, purpose);
-  if (!result && result.error().code == yx::ErrorCode::transcription) {
-    std::clog << "rolling: inference failed: " << result.error().message << '\n';
-    return yx::ok(Words{});
-  }
-  return result;
+  return _decode(audio, prompt, speech, purpose).transform([](Hypothesis decoded) {
+    return std::move(decoded.words);
+  });
 }
 
-yx::Result<void> Jobs::_attempt(Job& job, std::span<const float> audio, const Speech& speech)
+ryx::Result<void, std::error_code> Jobs::_attempt(Job& job, std::span<const float> audio,
+                                                  const Speech& speech)
 {
   ++job.attempt;
   if (job.attempt == 2 && _prompt.empty()) {
     ++job.attempt;
   }
-  while (job.attempt >= 5 && job.attempt <= 7 &&
-         audio.size() <= (job.attempt == 5   ? 15U
-                          : job.attempt == 6 ? 10U
-                                             : 7U) *
-                             RATE)
-  {
+  while (job.attempt >= 5 && job.attempt <= 7 && audio.size() <= _window(job.attempt)) {
     ++job.attempt;
   }
   if (speech.end == 0 && !speech.uncertain && !speech.detector_failed) {
@@ -85,20 +117,18 @@ yx::Result<void> Jobs::_attempt(Job& job, std::span<const float> audio, const Sp
       job.state = CoverageState::likely_silence;
     }
     // A later VAD negative cannot invalidate earlier positive speech evidence.
-    return yx::ok();
+    return ryx::ok();
   }
   Words words;
   if (job.attempt <= 4 || job.attempt == 8) {
-    const auto purpose = job.attempt == 1   ? DecodePurpose::primary
-                         : job.attempt == 2 ? DecodePurpose::configured
-                         : job.attempt == 3 ? DecodePurpose::independent
-                         : job.attempt == 4 ? DecodePurpose::beam
-                                            : DecodePurpose::beam_permissive;
-    YX_TRY(candidate, _infer(audio, speech, purpose));
-    words = std::move(candidate);
+    auto candidate = _infer(audio, speech, _purpose(job.attempt));
+    if (!candidate) {
+      return ryx::err(candidate.error());
+    }
+    words = *std::move(candidate);
   }
   else {
-    const auto width = (job.attempt == 5 ? 15U : job.attempt == 6 ? 10U : 7U) * RATE;
+    const auto width = _window(job.attempt);
     const auto overlap = 2 * RATE;
     std::uint64_t previous_end = 0;
     bool valid = true;
@@ -107,17 +137,19 @@ yx::Result<void> Jobs::_attempt(Job& job, std::span<const float> audio, const Sp
       const auto part = audio.subspan(begin, end - begin);
       auto activity = recovery::_clip_activity(speech, begin, end);
       if (speech.uncertain && activity.end == 0) {
-        YX_TRY(local, _inspect(part));
-        activity = std::move(local);
+        activity = _inspect(part);
       }
       if (activity.end != 0 || activity.uncertain) {
-        YX_TRY(local, _infer(part, activity, DecodePurpose::localized));
-        if (!_valid_candidate(local, activity, part.size())) {
+        auto local = _infer(part, activity, DecodePurpose::localized);
+        if (!local) {
+          return ryx::err(local.error());
+        }
+        if (!_valid_candidate(*local, activity, part.size())) {
           valid = false;
         }
         else {
-          recovery::_offset(local, begin);
-          auto merged = reconcile(words, local, std::midpoint(begin, previous_end), previous_end);
+          recovery::_offset(*local, begin);
+          auto merged = reconcile(words, *local, std::midpoint(begin, previous_end), previous_end);
           valid = valid && !merged.unresolved && !merged.unverified_extent;
           words = std::move(merged.words);
         }
@@ -129,33 +161,36 @@ yx::Result<void> Jobs::_attempt(Job& job, std::span<const float> audio, const Sp
       begin = end - overlap;
     }
     if (!valid) {
-      // Keep the valid regions for an explicitly incomplete final result.
+      // keep the valid regions for an explicitly incomplete final result.
       if (!speech.detector_failed && !speech.uncertain && words.size() > job.words.size()) {
         recovery::_offset(words, job.begin);
         job.words = std::move(words);
       }
-      return yx::ok();
+      return ryx::ok();
     }
   }
   if (_valid_candidate(words, speech, audio.size())) {
-    // A detector failure gives no independent acoustic evidence. Keep the
-    // text as a partial hypothesis rather than silently declaring success.
+    // A detector failure gives no independent acoustic evidence
     if (!speech.uncertain && !speech.detector_failed) {
       job.state = CoverageState::recognized;
       recovery::_offset(words, job.begin);
       job.words = std::move(words);
     }
   }
-  return yx::ok();
+  return ryx::ok();
 }
 
-yx::Result<void> Jobs::_seal(const Speech& speech, bool final)
+ryx::Result<void, Fault> Jobs::_seal(const Speech& speech, bool final)
 {
   Job job{.id = _count, .begin = _base, .end = _base + _audio.size(), .speech = speech};
-  // Persist the outstanding job before inference. The WAV is already on disk.
-  YX_TRY(_save(job));
-  YX_TRY(_attempt(job, _audio, speech));
-  YX_TRY(_save(job));
+  // the job is persisted before inference, so a crash mid decode still leaves it recoverable
+  auto sealed = _save(job)
+                    .and_then([&] { return _attempt(job, _audio, speech); })
+                    .and_then([&] { return _save(job); })
+                    .transform_error(_fault_in(job));
+  if (!sealed) {
+    return sealed;
+  }
   ++_count;
   _last_end = job.end;
   _history.clear();
@@ -178,84 +213,111 @@ yx::Result<void> Jobs::_seal(const Speech& speech, bool final)
   _audio.erase(_audio.begin(), _audio.begin() + static_cast<std::ptrdiff_t>(advance));
   _base += advance;
   _next_check = TARGET;
-  return yx::ok();
+  return ryx::ok();
 }
 
-yx::Result<void> Jobs::append(std::span<const float> samples)
+ryx::Result<void, Fault> Jobs::append(std::span<const float> samples)
 {
+  // once the tail is sealed the last job's end is final, so more audio has nowhere to go
   if (_finished) {
-    return yx::fail(yx::ErrorCode::transcription, "rolling queue already finished");
+    return ryx::err(Fault{.job = _count,
+                          .begin = _base,
+                          .end = _base + samples.size(),
+                          .cause = std::make_error_code(std::errc::invalid_argument)});
   }
   while (!samples.empty()) {
-    const auto count = std::min(samples.size(), _next_check - _audio.size());
+    const auto taken = std::min(samples.size(), _next_check - _audio.size());
     _audio.insert(_audio.end(), samples.begin(),
-                  samples.begin() + static_cast<std::ptrdiff_t>(count));
-    samples = samples.subspan(count);
+                  samples.begin() + static_cast<std::ptrdiff_t>(taken));
+    samples = samples.subspan(taken);
     if (_audio.size() != _next_check) {
       continue;
     }
     bool seal = _audio.size() == LIMIT;
     if (!seal) {
-      YX_TRY(tail, _inspect(std::span<const float>(_audio).last(PROBE)));
+      const auto tail = _inspect(std::span<const float>(_audio).last(PROBE));
       seal = !tail.uncertain && PROBE - std::min(PROBE, tail.end) >= PAUSE;
     }
     if (seal) {
-      YX_TRY(speech, _inspect(_audio));
+      const auto speech = _inspect(_audio);
       seal = _audio.size() == LIMIT ||
              (!speech.uncertain &&
               _audio.size() - std::min<std::uint64_t>(speech.end, _audio.size()) >= PAUSE);
       if (seal) {
-        YX_TRY(_seal(speech, false));
+        if (auto sealed = _seal(speech, false); !sealed) {
+          return sealed;
+        }
       }
     }
     if (!seal) {
       _next_check = std::min(LIMIT, _next_check + STEP);
     }
   }
-  return yx::ok();
+  return ryx::ok();
 }
 
-yx::Result<void> Jobs::recover_one()
+ryx::Result<void, Fault> Jobs::recover_one()
 {
   if (_retry.empty()) {
-    return yx::ok();
+    return ryx::ok();
   }
   const auto id = _retry.front();
-  _retry.pop_front();
-  YX_TRY(job, _load(id));
-  YX_TRY(audio, _read(job.begin, job.end));
-  if (audio.size() != job.end - job.begin) {
-    return yx::fail(yx::ErrorCode::audio_read, "recovery PCM extent mismatch");
-  }
-  if (job.speech.detector_failed) {
-    YX_TRY(observed, _inspect(audio));
-    if (observed.end != 0 && !observed.detector_failed) {
-      job.speech = std::move(observed);
+  auto retry =
+      _load(id)
+          .transform_error([id](std::error_code cause) {
+            return Fault{.job = id, .begin = 0, .end = 0, .cause = cause};
+          })
+          .and_then([this](Job job) {
+            return _read(job.begin, job.end)
+                .and_then([&](std::vector<float> audio) -> ryx::Result<void, std::error_code> {
+                  // a short read means the WAV lost samples this job was sealed over
+                  if (audio.size() != job.end - job.begin) {
+                    return ryx::err(std::make_error_code(std::errc::bad_message));
+                  }
+                  if (job.speech.detector_failed) {
+                    auto observed = _inspect(audio);
+                    if (observed.end != 0 && !observed.detector_failed) {
+                      job.speech = std::move(observed);
+                    }
+                  }
+                  return _attempt(job, audio, job.speech);
+                })
+                .and_then([&] { return _save(job); })
+                .transform([&] {
+                  return job.state == CoverageState::unresolved && job.attempt < MAX_ATTEMPTS;
+                })
+                .transform_error(_fault_in(job));
+          });
+  return retry.transform([this, id](bool again) {
+    _retry.pop_front();
+    if (again) {
+      _retry.push_back(id);
     }
-  }
-  YX_TRY(_attempt(job, audio, job.speech));
-  YX_TRY(_save(job));
-  if (job.state == CoverageState::unresolved && job.attempt < MAX_ATTEMPTS) {
-    _retry.push_back(id);
-  }
-  return yx::ok();
+  });
 }
 
-yx::Result<void> Jobs::seal_tail()
+ryx::Result<void, Fault> Jobs::seal_tail()
 {
   if (_finished) {
-    return yx::ok();
+    return ryx::ok();
   }
   if (audio_end() > _last_end) {
-    YX_TRY(speech, _inspect(_audio));
-    YX_TRY(_seal(speech, true));
+    if (auto sealed = _seal(_inspect(_audio), true); !sealed) {
+      return sealed;
+    }
   }
   else {
     _base += _audio.size();
     _audio.clear();
   }
   _finished = true;
-  return yx::ok();
+  return ryx::ok();
+}
+
+std::string describe(const Fault& fault)
+{
+  return "job " + std::to_string(fault.job) + ", samples " + std::to_string(fault.begin) + " to " +
+         std::to_string(fault.end) + ": " + platform::describe(fault.cause);
 }
 
 } // namespace engine::transcription::rolling

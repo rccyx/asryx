@@ -2,12 +2,14 @@
 
 #include "constants/constants.hpp"
 #include "engine/transcription/inference/backend.hpp"
+#include "platform/result.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
 #include <string>
+#include <unistd.h>
 #include <utility>
 
 #ifdef __GNUC__
@@ -59,14 +61,15 @@ bool _abort_requested(void* user_data)
   }
 
   const auto* marker_path = static_cast<const std::string*>(user_data);
-  return !marker_path->empty() && std::filesystem::exists(*marker_path);
+  std::error_code error;
+  return !marker_path->empty() && std::filesystem::exists(*marker_path, error);
 }
 
 void _silence_logs(ggml_log_level level, const char* text, void* user_data)
 {
   (void)user_data;
   if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
-    std::fputs(text, stderr);
+    (void)std::fputs(text, stderr);
   }
 }
 
@@ -158,54 +161,51 @@ Context::Context(std::unique_ptr<_context_state> state)
 {
 }
 
-yx::Result<Context> load_context(const std::string& model_path)
+ryx::Result<Context, std::error_code> load_context(const std::string& model_path)
 {
   whisper_log_set(_silence_logs, nullptr);
-
-  const auto context_params = _context_params();
-  auto state = std::make_unique<_context_state>();
-  state->ctx.reset(whisper_init_from_file_with_params(model_path.c_str(), context_params));
-
-  if (state->ctx == nullptr) {
-    return yx::fail(yx::ErrorCode::transcription,
-                    "failed to initialize whisper model: " + model_path);
-  }
-
-  return yx::ok(Context(std::move(state)));
+  // whisper gives no reason when it can't load a file, so check access first for a
+  // real errno. a readable file it still refuses isn't a model it understands
+  return platform::sys(access(model_path.c_str(), R_OK))
+      .and_then([&model_path](int) -> ryx::Result<Context, std::error_code> {
+        auto state = std::make_unique<_context_state>();
+        state->ctx.reset(whisper_init_from_file_with_params(model_path.c_str(), _context_params()));
+        if (state->ctx == nullptr) {
+          return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
+        }
+        return ryx::ok(Context(std::move(state)));
+      });
 }
 
-yx::Result<int> prompt_token_count(const Context& ctx, const std::string& prompt)
+int prompt_token_count(const Context& ctx, const std::string& prompt)
 {
   whisper_context* const raw_ctx = ctx._state->ctx.get();
   const int count = whisper_tokenize(raw_ctx, prompt.c_str(), nullptr, 0);
-  if (count > 0) {
-    return yx::ok(count);
-  }
-
-  return yx::ok(-count);
+  return count < 0 ? -count : count;
 }
 
-yx::Result<std::vector<std::int32_t>> tokenize_prompt(const Context& ctx, const std::string& prompt)
+ryx::Result<std::vector<std::int32_t>, std::error_code> tokenize_prompt(const Context& ctx,
+                                                                        const std::string& prompt)
 {
-  YX_TRY(count, prompt_token_count(ctx, prompt));
+  const int count = prompt_token_count(ctx, prompt);
   std::vector<std::int32_t> tokens(static_cast<std::size_t>(count));
   if (count != 0 &&
       whisper_tokenize(ctx._state->ctx.get(), prompt.c_str(), tokens.data(), count) != count)
   {
-    return yx::fail(yx::ErrorCode::transcription, "cannot tokenize configured prompt");
+    return ryx::err(std::make_error_code(std::errc::value_too_large));
   }
-  return yx::ok(std::move(tokens));
+  return ryx::ok(std::move(tokens));
 }
 
-bool transcribe(const TranscribeInput& input)
+ryx::Result<void, int> transcribe(const TranscribeInput& input)
 {
   whisper_context* const ctx = input.ctx->_state->ctx.get();
   auto params = _transcription_params(input, ctx);
   if (input.timings != nullptr) {
     whisper_reset_timings(ctx);
   }
-  const bool success =
-      whisper_full(ctx, params, input.samples.data(), static_cast<int>(input.samples.size())) == 0;
+  const int status =
+      whisper_full(ctx, params, input.samples.data(), static_cast<int>(input.samples.size()));
   if (input.timings != nullptr) {
     const std::unique_ptr<whisper_timings> timings(whisper_get_timings(ctx));
     if (timings) {
@@ -216,7 +216,10 @@ bool transcribe(const TranscribeInput& input)
                         .sample_ms = timings->sample_ms};
     }
   }
-  return success;
+  if (status == 0) {
+    return ryx::ok();
+  }
+  return ryx::err(status);
 }
 
 std::string read_output(const Context& ctx)
@@ -282,9 +285,7 @@ std::vector<Word> read_words(const Context& ctx)
     }
 
     // Whisper can collapse a suffix of token times onto the segment end,
-    // especially on a short final window. Those are not independent word
-    // locations. Use the real segment extent for sequence alignment instead
-    // of fabricating timestamps or treating every collapsed word as new.
+    // especially on a short final window
     const auto collapsed =
         std::ranges::count_if(seg_words, [](const Word& word) { return word.t0_cs == word.t1_cs; });
     if (collapsed > 1) {

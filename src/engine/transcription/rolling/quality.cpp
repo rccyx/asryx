@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace engine::transcription::rolling {
-
-namespace recovery {
+namespace engine::transcription::rolling::recovery {
 
 namespace {
 constexpr auto MAX_UNCOVERED = 2 * RATE;
@@ -128,6 +126,4 @@ void _offset(Words& words, std::uint64_t base)
   }
 }
 
-} // namespace recovery
-
-} // namespace engine::transcription::rolling
+} // namespace engine::transcription::rolling::recovery

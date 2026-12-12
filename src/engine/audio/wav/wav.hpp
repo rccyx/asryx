@@ -1,10 +1,11 @@
 #ifndef ASRYX_ENGINE_AUDIO_WAV_HPP
 #define ASRYX_ENGINE_AUDIO_WAV_HPP
 
-#include "error.hpp"
-
 #include <cstddef>
 #include <cstdint>
+#include <ryx/result.hpp>
+#include <string>
+#include <system_error>
 #include <vector>
 
 namespace engine::audio {
@@ -23,7 +24,7 @@ struct WavSampleData
   size_t size = 0;
 };
 
-yx::Result<WavSampleData> parse_pcm16_wav(const std::vector<std::uint8_t>& bytes);
+ryx::Result<WavSampleData, std::error_code> parse_pcm16_wav(const std::vector<std::uint8_t>& bytes);
 
 } // namespace engine::audio
 

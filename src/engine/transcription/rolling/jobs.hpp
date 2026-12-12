@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <string>
 
 namespace engine::transcription::rolling {
 
@@ -19,20 +20,34 @@ struct Job
   Speech speech{.end = 0, .seconds = 0.0};
 };
 
-using ReadAudio = std::function<yx::Result<std::vector<float>>(std::uint64_t, std::uint64_t)>;
-using SaveJob = std::function<yx::Result<void>(const Job&)>;
-using LoadJob = std::function<yx::Result<Job>(std::uint64_t)>;
-using Emit = std::function<yx::Result<void>(std::string_view)>;
+// where in the recording a rolling step failed, and the cause underneath it
+struct Fault
+{
+  std::uint64_t job;
+  std::uint64_t begin;
+  std::uint64_t end;
+  std::error_code cause;
+};
 
-// The recorder owns the PCM. Jobs retain offsets, never copies of a long recording.
+// "job 3, samples 48000 to 96000: <cause>", for the failure report
+std::string describe(const Fault& fault);
+
+using ReadAudio =
+    std::function<ryx::Result<std::vector<float>, std::error_code>(std::uint64_t, std::uint64_t)>;
+using SaveJob = std::function<ryx::Result<void, std::error_code>(const Job&)>;
+using LoadJob = std::function<ryx::Result<Job, std::error_code>(std::uint64_t)>;
+using Emit = std::function<ryx::Result<void, std::error_code>(std::string_view)>;
+
+
 class Jobs final
 {
 public:
   Jobs(Decode decode, Inspect inspect, Prepare prepare, ReadAudio read, SaveJob save, LoadJob load);
-  yx::Result<void> append(std::span<const float> samples);
-  yx::Result<void> recover_one();
-  yx::Result<void> seal_tail();
-  yx::Result<bool> assemble(const Emit& emit);
+  ryx::Result<void, Fault> append(std::span<const float> samples);
+  ryx::Result<void, Fault> recover_one();
+  ryx::Result<void, Fault> seal_tail();
+  // true when every job resolved
+  ryx::Result<bool, Fault> assemble(const Emit& emit);
   [[nodiscard]] bool pending() const
   {
     return !_retry.empty();
@@ -63,10 +78,11 @@ private:
   std::uint64_t _next_check = TARGET;
   bool _finished = false;
   bool _prepared = false;
-  yx::Result<void> _seal(const Speech& speech, bool final);
-  yx::Result<std::vector<Word>> _infer(std::span<const float> audio, const Speech& speech,
-                                       DecodePurpose purpose);
-  yx::Result<void> _attempt(Job& job, std::span<const float> audio, const Speech& speech);
+  ryx::Result<void, Fault> _seal(const Speech& speech, bool final);
+  ryx::Result<std::vector<Word>, std::error_code>
+  _infer(std::span<const float> audio, const Speech& speech, DecodePurpose purpose);
+  ryx::Result<void, std::error_code> _attempt(Job& job, std::span<const float> audio,
+                                              const Speech& speech);
 };
 
 } // namespace engine::transcription::rolling

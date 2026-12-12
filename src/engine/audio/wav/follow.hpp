@@ -1,11 +1,11 @@
 #ifndef ASRYX_ENGINE_AUDIO_WAV_FOLLOW_HPP
 #define ASRYX_ENGINE_AUDIO_WAV_FOLLOW_HPP
 
-#include "error.hpp"
-
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <ryx/result.hpp>
+#include <system_error>
 #include <vector>
 
 namespace engine::audio {
@@ -13,7 +13,7 @@ namespace engine::audio {
 class WavFollower final
 {
 public:
-  static yx::Result<WavFollower> open(const std::filesystem::path& path);
+  static ryx::Result<WavFollower, std::error_code> open(const std::filesystem::path& path);
 
 private:
   int _fd;
@@ -29,12 +29,15 @@ public:
   WavFollower& operator=(const WavFollower&) = delete;
   WavFollower& operator=(WavFollower&&) = delete;
   ~WavFollower();
-  yx::Result<std::vector<float>> read(bool finalized = false);
-  yx::Result<std::vector<float>> read_range(std::uint64_t begin, std::uint64_t end) const;
+  ryx::Result<std::vector<float>, std::error_code> read(bool finalized = false);
+  // a range outside what was already read is a caller bug
+  ryx::Result<std::vector<float>, std::error_code> read_range(std::uint64_t begin,
+                                                              std::uint64_t end) const;
   [[nodiscard]] std::uint64_t samples_read() const;
   [[nodiscard]] bool complete() const;
-  yx::Result<void> recover_tail();
-  yx::Result<void> sync() const;
+  // fails with bad_message when the PCM already read runs past the header's data extent
+  ryx::Result<void, std::error_code> recover_tail();
+  ryx::Result<void, std::error_code> sync() const;
 };
 
 } // namespace engine::audio

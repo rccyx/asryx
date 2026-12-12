@@ -6,19 +6,9 @@
 
 namespace engine::audio {
 
-yx::Result<std::vector<float>> read_pcm16_wav(const std::string& path)
+ryx::Result<std::vector<float>, std::error_code> read_pcm16_wav(const std::string& path)
 {
-  const auto bytes = read_audio_file(path);
-  if (!bytes) {
-    return std::unexpected(bytes.error());
-  }
-
-  const auto wav = parse_pcm16_wav(*bytes);
-  if (!wav) {
-    return std::unexpected(wav.error());
-  }
-
-  return decode_pcm16(*wav);
+  return read_audio_file(path).and_then(parse_pcm16_wav).and_then(decode_pcm16);
 }
 
 } // namespace engine::audio

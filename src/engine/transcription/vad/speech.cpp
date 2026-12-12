@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <locale.h>
-#include <wctype.h>
+// newlocale and iswalnum_l are POSIX, only the C headers declare them
+#include <locale.h> // NOLINT(hicpp-deprecated-headers,modernize-deprecated-headers)
+#include <wctype.h> // NOLINT(hicpp-deprecated-headers,modernize-deprecated-headers)
 
 namespace engine::transcription::vad {
 

@@ -19,15 +19,15 @@ constexpr auto RECOVERY_OVERLAP = 2 * RATE;
 
 using namespace recovery;
 
-yx::Result<Words> Processor::_decode_once(std::span<const float> audio, Speech speech,
-                                          DecodePurpose purpose)
+ryx::Result<Hypothesis, std::error_code>
+Processor::_decode_once(std::span<const float> audio, Speech speech, DecodePurpose purpose)
 {
   const auto prompt = purpose == DecodePurpose::primary && !speech.uncertain && !speech.weak
                           ? _build_prompt()
                           : std::vector<std::int32_t>{};
   auto decoded = _decode(audio, prompt, std::move(speech), purpose);
   if (decoded) {
-    for (auto& word : *decoded) {
+    for (auto& word : decoded->words) {
       // Whisper's final timestamp is quantized and may extend slightly into
       // padding. Do not turn a wholly out-of-range word into valid evidence.
       if (word.begin < audio.size() && word.end > audio.size() && word.end - audio.size() <= GUARD)
@@ -39,54 +39,60 @@ yx::Result<Words> Processor::_decode_once(std::span<const float> audio, Speech s
   return decoded;
 }
 
-yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::uint64_t base,
-                                           Speech speech, DecodePurpose purpose)
+ryx::Result<Words, std::error_code> Processor::_decode_words(std::span<const float> audio,
+                                                             std::uint64_t base,
+                                                             const Speech& speech,
+                                                             DecodePurpose purpose)
 {
   if (_prepare) {
-    YX_TRY(prompt, _prepare());
-    _base_prompt = std::move(prompt);
+    auto prompt = _prepare();
+    if (!prompt) {
+      return ryx::err(prompt.error());
+    }
+    _base_prompt = *std::move(prompt);
     _prepare = {};
   }
-  // Cancellation and non-inference errors propagate. Inference errors are
-  // retried using the same bounded cascade as invalid hypotheses.
+  // cancellation propagates. a failed inference is retried through the same
+  // bounded cascade as an invalid hypothesis
   bool inference_failed = false;
   const auto attempt = [&](std::span<const float> part, const Speech& activity,
-                           DecodePurpose mode) -> yx::Result<Words> {
-    auto decoded = _decode_once(part, activity, mode);
-    if (!decoded && decoded.error().code == yx::ErrorCode::transcription) {
-      inference_failed = true;
-      std::clog << "rolling: inference failed: " << decoded.error().message << std::endl;
-      return yx::ok(Words{});
-    }
-    return decoded;
+                           DecodePurpose mode) {
+    return _decode_once(part, activity, mode).transform([&](Hypothesis decoded) {
+      inference_failed = inference_failed || decoded.inference_failed;
+      return std::move(decoded.words);
+    });
   };
-  YX_TRY(primary, attempt(audio, speech, purpose));
+  auto decoded_primary = attempt(audio, speech, purpose);
+  if (!decoded_primary) {
+    return decoded_primary;
+  }
+  auto primary = *std::move(decoded_primary);
   const auto accept = [&](Words words) {
     _offset(words, base);
-    return yx::ok(std::move(words));
+    return ryx::ok(std::move(words));
   };
   const auto quality = _quality(primary, speech, audio.size());
   if (!speech.uncertain && quality.valid()) {
     return accept(std::move(primary));
   }
   // Sensitive-only speech evidence does not justify a recovery cascade.
-  // A valid first result is accepted above; all other audio remains retained.
+  // A valid first result is accepted above. All other audio remains retained.
   if (speech.weak) {
     if (inference_failed || vad::content_units(_text(primary)) != 0) {
       _mark_unresolved(base, base + audio.size());
     }
-    return yx::ok(Words{});
+    return ryx::ok(Words{});
   }
   // Two negative detectors plus an empty lexical hypothesis are evidence of
   // likely silence, not a proof. The original PCM is retained regardless.
   if (speech.uncertain && !speech.detector_failed && !inference_failed && audio.size() < RATE &&
       _text(primary).empty())
   {
-    return yx::ok(Words{});
+    return ryx::ok(Words{});
   }
 
   std::clog << "rolling: suspicious output at samples " << base << ".." << base + audio.size()
-            << ", recovering without context" << std::endl;
+            << ", recovering without context\n";
   // If timestamps locate one small omission, repair that region first instead
   // of retranscribing the full window. The merged candidate must pass again.
   if (!speech.uncertain && quality.lexical && quality.gaps.size() == 1) {
@@ -96,14 +102,20 @@ yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::ui
     if (end - begin <= RECOVERY_WINDOW && end - begin < audio.size()) {
       const auto activity = _clip_activity(speech, begin, end);
       const auto part = audio.subspan(begin, end - begin);
-      YX_TRY(local, attempt(part, activity, DecodePurpose::localized));
-      if (!_valid(local, activity, part.size())) {
-        YX_TRY(beam, attempt(part, activity, DecodePurpose::beam));
+      auto local = attempt(part, activity, DecodePurpose::localized);
+      if (!local) {
+        return local;
+      }
+      if (!_valid(*local, activity, part.size())) {
+        auto beam = attempt(part, activity, DecodePurpose::beam);
+        if (!beam) {
+          return beam;
+        }
         local = std::move(beam);
       }
-      if (_valid(local, activity, part.size())) {
-        _offset(local, begin);
-        auto repaired = reconcile(primary, local, std::midpoint(gap.begin, gap.end), end);
+      if (_valid(*local, activity, part.size())) {
+        _offset(*local, begin);
+        auto repaired = reconcile(primary, *local, std::midpoint(gap.begin, gap.end), end);
         if (!repaired.unresolved && !repaired.unverified_extent &&
             _valid(repaired.words, speech, audio.size()))
         {
@@ -116,8 +128,11 @@ yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::ui
   // greedy inference. Repeating the same configuration cannot recover speech.
   Words independent;
   if (purpose == DecodePurpose::primary) {
-    YX_TRY(retry, attempt(audio, speech, DecodePurpose::independent));
-    independent = std::move(retry);
+    auto retry = attempt(audio, speech, DecodePurpose::independent);
+    if (!retry) {
+      return retry;
+    }
+    independent = *std::move(retry);
   }
   else {
     independent = primary;
@@ -125,7 +140,7 @@ yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::ui
   if (speech.uncertain) {
     // Agreement between two decodes of the same model is not independent
     // acoustic evidence. Re-inspect a smaller acoustic region before trusting
-    // text that contradicts both VAD passes; otherwise preserve the WAV only.
+    // text that contradicts both VAD passes. Otherwise preserve the WAV only.
     if (_valid(primary, speech, audio.size()) && _valid(independent, speech, audio.size()) &&
         _text(primary) == _text(independent))
     {
@@ -135,13 +150,16 @@ yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::ui
       const auto end = std::min<std::uint64_t>(audio.size(), last + RATE);
       if (end > begin && end - begin < audio.size()) {
         const auto part = audio.subspan(begin, end - begin);
-        YX_TRY(activity, _inspect(part));
+        auto activity = _inspect(part);
         if (activity.end != 0 && !activity.uncertain) {
-          YX_TRY(local, attempt(part, activity, DecodePurpose::beam));
-          if (_valid(local, activity, part.size())) {
+          auto local = attempt(part, activity, DecodePurpose::beam);
+          if (!local) {
+            return local;
+          }
+          if (_valid(*local, activity, part.size())) {
             _mark_unresolved(base, base + audio.size());
-            _offset(local, begin);
-            return accept(std::move(local));
+            _offset(*local, begin);
+            return accept(*std::move(local));
           }
         }
       }
@@ -151,7 +169,7 @@ yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::ui
     {
       _mark_unresolved(base, base + audio.size());
     }
-    return yx::ok(Words{});
+    return ryx::ok(Words{});
   }
   if (_valid(independent, speech, audio.size())) {
     return accept(std::move(independent));
@@ -167,7 +185,7 @@ yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::ui
     for (std::uint64_t begin = 0; begin < audio.size();) {
       const auto end = std::min<std::uint64_t>(audio.size(), begin + RECOVERY_WINDOW);
       const auto part = audio.subspan(begin, end - begin);
-      YX_TRY(activity, _inspect(part));
+      auto activity = _inspect(part);
       // A positive original interval cannot disappear merely because the
       // local VAD run missed it. Carry the original evidence into recovery.
       for (const auto& interval : speech.intervals) {
@@ -199,26 +217,32 @@ yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::ui
       }
       bool current_valid = false;
       if (activity.end != 0 || activity.uncertain) {
-        YX_TRY(local, attempt(part, activity, DecodePurpose::localized));
-        if (!_valid(local, activity, part.size())) {
-          YX_TRY(beam, attempt(part, activity, DecodePurpose::beam));
+        auto local = attempt(part, activity, DecodePurpose::localized);
+        if (!local) {
+          return local;
+        }
+        if (!_valid(*local, activity, part.size())) {
+          auto beam = attempt(part, activity, DecodePurpose::beam);
+          if (!beam) {
+            return beam;
+          }
           local = std::move(beam);
         }
-        if (!_valid(local, activity, part.size()) || activity.uncertain) {
+        if (!_valid(*local, activity, part.size()) || activity.uncertain) {
           valid = false;
           _mark_unresolved(base + begin, base + end);
         }
         else {
           current_valid = true;
-          _offset(local, begin);
+          _offset(*local, begin);
           if (!previous_valid || recovered.empty()) {
             // Keep earlier valid regions even if an intervening decode failed.
-            recovered.insert(recovered.end(), std::make_move_iterator(local.begin()),
-                             std::make_move_iterator(local.end()));
+            recovered.insert(recovered.end(), std::make_move_iterator(local->begin()),
+                             std::make_move_iterator(local->end()));
           }
           else {
             auto merged =
-                reconcile(recovered, local, std::midpoint(begin, previous_end), previous_end);
+                reconcile(recovered, *local, std::midpoint(begin, previous_end), previous_end);
             if (merged.unresolved || merged.unverified_extent) {
               valid = false;
               _mark_unresolved(base + begin, base + previous_end, false);
@@ -247,15 +271,18 @@ yx::Result<Words> Processor::_decode_words(std::span<const float> audio, std::ui
     }
   }
   else {
-    YX_TRY(beam, attempt(audio, speech, DecodePurpose::beam));
-    if (_valid(beam, speech, audio.size())) {
-      return accept(std::move(beam));
+    auto beam = attempt(audio, speech, DecodePurpose::beam);
+    if (!beam) {
+      return beam;
+    }
+    if (_valid(*beam, speech, audio.size())) {
+      return accept(*std::move(beam));
     }
   }
   if (purpose != DecodePurpose::seam) {
     _mark_unresolved(base, base + audio.size());
   }
-  return yx::ok(Words{});
+  return ryx::ok(Words{});
 }
 
 } // namespace engine::transcription::rolling

@@ -12,11 +12,11 @@ namespace whisper {
 class Context;
 } // namespace whisper
 
-yx::Result<std::string> decode_buffer(whisper::Context& context, TranscriptionRequest& request,
-                                      std::span<const float> samples, double speech_seconds);
-
-yx::Result<void> validate_prompt(const std::string& model_path, const std::string& prompt);
-yx::Result<std::string> run(const TranscriptionRequest& request);
+Transcript decode_buffer(whisper::Context& context, TranscriptionRequest& request,
+                         std::span<const float> samples, double speech_seconds);
+ryx::Result<int, std::error_code> prompt_tokens(const std::string& model_path,
+                                                const std::string& prompt);
+ryx::Result<Transcript, platform::FileFault> run(const TranscriptionRequest& request);
 
 } // namespace engine::transcription
 

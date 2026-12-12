@@ -2,14 +2,16 @@
 #define ASRYX_ENGINE_TRANSCRIPTION_ROLLING_HPP
 
 #include "engine/transcription/vad/speech.hpp"
-#include "error.hpp"
 
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
+#include <ryx/result.hpp>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace engine::transcription::rolling {
@@ -65,9 +67,19 @@ enum class DecodePurpose
   beam_permissive,
 };
 
-using Prepare = std::function<yx::Result<std::vector<std::int32_t>>()>;
-using Inspect = std::function<yx::Result<Speech>(std::span<const float>)>;
-using Decode = std::function<yx::Result<std::vector<Word>>(
+// what whisper made of one window. a failed inference has no words, and the
+// recovery cascade treats it like any other hypothesis it can't trust
+struct Hypothesis
+{
+  std::vector<Word> words;
+  bool inference_failed = false;
+};
+
+using Prepare = std::function<ryx::Result<std::vector<std::int32_t>, std::error_code>()>;
+// a detector that can't decide reports it in Speech::detector_failed
+using Inspect = std::function<Speech(std::span<const float>)>;
+// the only failure is cancellation, as operation_canceled
+using Decode = std::function<ryx::Result<Hypothesis, std::error_code>(
     std::span<const float>, std::span<const std::int32_t>, Speech, DecodePurpose purpose)>;
 
 class Processor final
@@ -104,11 +116,10 @@ private:
 public:
   explicit Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt = {},
                      Prepare prepare = {});
-  yx::Result<void> append(std::span<const float> samples);
-  yx::Result<std::string> finish();
+  ryx::Result<void, std::error_code> append(std::span<const float> samples);
+  ryx::Result<std::string, std::error_code> finish();
   std::string take_committed();
   std::vector<Coverage> take_coverage();
-  std::vector<vad::Interval> take_unresolved();
   [[nodiscard]] std::uint64_t audio_end() const
   {
     return _base + _audio.size();
@@ -134,14 +145,16 @@ private:
   [[nodiscard]] std::vector<std::int32_t> _build_prompt() const;
   void _commit(const Word& word);
   void _mark_unresolved(std::uint64_t begin, std::uint64_t end, bool missing = true);
-  yx::Result<std::vector<Word>> _decode_once(std::span<const float> audio, Speech speech,
-                                             DecodePurpose purpose);
-  yx::Result<std::vector<Word>> _decode_words(std::span<const float> audio, std::uint64_t base,
-                                              Speech speech,
-                                              DecodePurpose purpose = DecodePurpose::primary);
-  yx::Result<std::vector<Word>> _recover_tail(std::vector<Word> words, Speech speech);
-  yx::Result<void> _seal(Speech speech, bool final);
-  yx::Result<void> _merge(std::vector<Word> words, std::uint64_t next_base, bool final);
+  ryx::Result<Hypothesis, std::error_code> _decode_once(std::span<const float> audio, Speech speech,
+                                                        DecodePurpose purpose);
+  ryx::Result<std::vector<Word>, std::error_code>
+  _decode_words(std::span<const float> audio, std::uint64_t base, const Speech& speech,
+                DecodePurpose purpose = DecodePurpose::primary);
+  ryx::Result<std::vector<Word>, std::error_code> _recover_tail(std::vector<Word> words,
+                                                                const Speech& speech);
+  ryx::Result<void, std::error_code> _seal(Speech speech, bool final);
+  ryx::Result<void, std::error_code> _merge(std::vector<Word> words, std::uint64_t next_base,
+                                            bool final);
 };
 
 } // namespace engine::transcription::rolling

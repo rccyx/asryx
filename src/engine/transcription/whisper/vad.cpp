@@ -1,9 +1,11 @@
 #include "engine/transcription/inference/backend.hpp"
 #include "engine/transcription/whisper/api.hpp"
+#include "platform/result.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <unistd.h>
 #include <utility>
 
 #ifdef __GNUC__
@@ -92,25 +94,29 @@ VadContext::VadContext(std::unique_ptr<_vad_state> state)
 {
 }
 
-yx::Result<VadContext> load_vad_context(const std::string& model_path)
+ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& model_path)
 {
-  auto state = std::make_unique<_vad_state>();
-  auto params = whisper_vad_default_context_params();
-  params.n_threads = std::min(2, inference::resolve_threads());
-  state->ctx.reset(whisper_vad_init_from_file_with_params(model_path.c_str(), params));
-  if (!state->ctx) {
-    return yx::fail(yx::ErrorCode::transcription, "failed to initialize VAD model: " + model_path);
-  }
-  return yx::ok(VadContext(std::move(state)));
+  // same reasoning as load_context: access gives the errno whisper won't
+  return platform::sys(access(model_path.c_str(), R_OK))
+      .and_then([&model_path](int) -> ryx::Result<VadContext, std::error_code> {
+        auto state = std::make_unique<_vad_state>();
+        auto params = whisper_vad_default_context_params();
+        params.n_threads = std::min(2, inference::resolve_threads());
+        state->ctx.reset(whisper_vad_init_from_file_with_params(model_path.c_str(), params));
+        if (!state->ctx) {
+          return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
+        }
+        return ryx::ok(VadContext(std::move(state)));
+      });
 }
 
-yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples,
-                                           SpeechMode mode)
+std::optional<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples,
+                                              SpeechMode mode)
 {
   // Digital silence contains no speech. Avoid a neural-network pass without
   // applying an amplitude threshold that could discard quiet words.
   if (std::ranges::all_of(samples, [](float sample) { return sample == 0.0F; })) {
-    return yx::ok(SpeechActivity{.end = 0, .seconds = 0.0});
+    return SpeechActivity{.end = 0, .seconds = 0.0};
   }
   auto params = whisper_vad_default_params();
   if (mode != SpeechMode::standard) {
@@ -124,12 +130,12 @@ yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<cons
   const _vad_segments segments(whisper_vad_segments_from_samples(
       ctx._state->ctx.get(), params, samples.data(), static_cast<int>(samples.size())));
   if (!segments) {
-    return yx::fail(yx::ErrorCode::transcription, "cannot detect speech in rolling audio");
+    return std::nullopt;
   }
 
   const int count = whisper_vad_segments_n_segments(segments.get());
   if (count == 0) {
-    return yx::ok(SpeechActivity{.end = 0, .seconds = 0.0});
+    return SpeechActivity{.end = 0, .seconds = 0.0};
   }
 
   SpeechActivity activity{.end = 0, .seconds = 0.0};
@@ -142,7 +148,7 @@ yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<cons
     const auto t0 = whisper_vad_segments_get_segment_t0(segments.get(), i);
     const auto t1 = whisper_vad_segments_get_segment_t1(segments.get(), i);
     if (!std::isfinite(t0) || !std::isfinite(t1) || t1 < t0) {
-      return yx::fail(yx::ErrorCode::transcription, "invalid VAD segment");
+      return std::nullopt;
     }
     const auto begin = sample_at(t0);
     const auto end = sample_at(t1);
@@ -160,7 +166,7 @@ yx::Result<SpeechActivity> speech_activity(const VadContext& ctx, std::span<cons
     activity.seconds += static_cast<double>(interval.end - interval.begin) / WHISPER_SAMPLE_RATE;
     activity.end = static_cast<std::size_t>(interval.end);
   }
-  return yx::ok(std::move(activity));
+  return activity;
 }
 
 } // namespace engine::transcription::whisper

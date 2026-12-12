@@ -1,48 +1,26 @@
 #include "engine/transcription/transcription.hpp"
 
 #include "engine/audio/audio.hpp"
-#include "engine/transcription/request/request.hpp"
 #include "engine/transcription/vad/speech.hpp"
 #include "engine/transcription/whisper/api.hpp"
 
-#include <filesystem>
+#include <iostream>
 #include <span>
 #include <string>
 #include <utility>
 
 namespace engine::transcription {
 
-namespace {
-
-constexpr int MAX_PROMPT_TOKENS = 224;
-
-yx::Result<void> _validate_prompt_tokens(int tokens)
+ryx::Result<int, std::error_code> prompt_tokens(const std::string& model_path,
+                                                const std::string& prompt)
 {
-  if (tokens <= MAX_PROMPT_TOKENS) {
-    return yx::ok();
-  }
-
-  return yx::fail(yx::ErrorCode::transcription, "prompt is " + std::to_string(tokens) +
-                                                    " tokens, maximum is " +
-                                                    std::to_string(MAX_PROMPT_TOKENS));
-}
-
-} // namespace
-
-yx::Result<void> validate_prompt(const std::string& model_path, const std::string& prompt)
-{
-  auto ctx = whisper::load_context(model_path);
-  if (!ctx) {
-    return std::unexpected(ctx.error());
-  }
-
-  return whisper::prompt_token_count(*ctx, prompt).and_then([](int tokens) {
-    return _validate_prompt_tokens(tokens);
+  return whisper::load_context(model_path).transform([&prompt](const whisper::Context& context) {
+    return whisper::prompt_token_count(context, prompt);
   });
 }
 
-yx::Result<std::string> decode_buffer(whisper::Context& context, TranscriptionRequest& request,
-                                      std::span<const float> samples, double speech_seconds)
+Transcript decode_buffer(whisper::Context& context, TranscriptionRequest& request,
+                         std::span<const float> samples, double speech_seconds)
 {
   const auto primary_input = whisper::TranscribeInput{
       .ctx = &context,
@@ -53,60 +31,49 @@ yx::Result<std::string> decode_buffer(whisper::Context& context, TranscriptionRe
       .prompt_override = {},
   };
 
-  if (!whisper::transcribe(primary_input)) {
-    if (!request.cancel_marker_path.empty() && std::filesystem::exists(request.cancel_marker_path))
-    {
-      return yx::fail(yx::ErrorCode::cancelled, "transcription canceled");
-    }
-
-    return yx::fail(yx::ErrorCode::transcription, "transcription failed");
+  // a failed decode is reported here
+  if (auto decoded = whisper::transcribe(primary_input); !decoded) {
+    std::clog << "whisper_full returned " << decoded.error() << " for " << request.wav_path << "\n";
+    return {.text = {}, .reliable = false};
   }
 
   auto text = whisper::read_output(context);
-  if (vad::looks_suspicious(text, speech_seconds)) {
-    auto fallback_input = primary_input;
-    fallback_input.use_vad = false;
-    fallback_input.no_prompt = true;
-    fallback_input.deterministic = true;
-    fallback_input.beam_search = true;
-    if (whisper::transcribe(fallback_input)) {
-      const auto fallback = whisper::read_output(context);
-      if (vad::retry_is_better(text, fallback, speech_seconds)) {
-        text = fallback;
-      }
-    }
-    if (vad::looks_suspicious(text, speech_seconds)) {
-      return yx::fail(yx::ErrorCode::transcription, "unresolved speech after recovery");
+  if (!vad::looks_suspicious(text, speech_seconds)) {
+    return {.text = std::move(text), .reliable = true};
+  }
+
+  auto fallback_input = primary_input;
+  fallback_input.use_vad = false;
+  fallback_input.no_prompt = true;
+  fallback_input.deterministic = true;
+  fallback_input.beam_search = true;
+  if (whisper::transcribe(fallback_input)) {
+    auto fallback = whisper::read_output(context);
+    if (vad::retry_is_better(text, fallback, speech_seconds)) {
+      text = std::move(fallback);
     }
   }
 
-  return yx::ok(std::move(text));
+  const bool reliable = !vad::looks_suspicious(text, speech_seconds);
+  return {.text = std::move(text), .reliable = reliable};
 }
 
-yx::Result<std::string> run(const TranscriptionRequest& request)
+ryx::Result<Transcript, platform::FileFault> run(const TranscriptionRequest& request)
 {
-  const auto valid_request = request::validate(request);
-  if (!valid_request) {
-    return std::unexpected(valid_request.error());
-  }
-
-  const auto samples = audio::read_pcm16_wav(request.wav_path);
-  if (!samples) {
-    return std::unexpected(samples.error());
-  }
-
-  auto ctx = whisper::load_context(request.model_path);
-  if (!ctx) {
-    return std::unexpected(ctx.error());
-  }
-
-  auto transcription_request = request;
-
-  const double speech_seconds = whisper::detected_speech_seconds({
-      .vad_model_path = request.vad_model_path,
-      .samples = std::span<const float>(*samples),
-  });
-  return decode_buffer(*ctx, transcription_request, *samples, speech_seconds);
+  return audio::read_pcm16_wav(request.wav_path)
+      .transform_error(platform::at(request.wav_path))
+      .and_then([&request](const std::vector<float>& samples) {
+        return whisper::load_context(request.model_path)
+            .transform_error(platform::at(request.model_path))
+            .transform([&](whisper::Context context) {
+              auto input = request;
+              const double speech_seconds = whisper::detected_speech_seconds({
+                  .vad_model_path = input.vad_model_path,
+                  .samples = std::span<const float>(samples),
+              });
+              return decode_buffer(context, input, samples, speech_seconds);
+            });
+      });
 }
 
 } // namespace engine::transcription
