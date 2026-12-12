@@ -12,7 +12,6 @@ inline constexpr std::string_view app_name = "asryx";
 namespace config {
 
 inline constexpr std::string_view file_name = ".asryx.conf";
-inline constexpr std::string_view temp_suffix = ".tmp";
 inline constexpr std::string_view model_key = "model";
 inline constexpr std::string_view language_key = "language";
 inline constexpr std::string_view pipe_to_key = "pipe_to";
