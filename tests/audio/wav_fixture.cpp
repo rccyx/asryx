@@ -1,7 +1,6 @@
 #include "tests/audio/wav_fixture.hpp"
 
 #include "engine/audio/audio.hpp"
-#include "error.hpp"
 #include "platform/fs.hpp"
 
 #include <algorithm>
@@ -9,6 +8,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <libassert/assert.hpp>
+#include <ryx/result.hpp>
 
 namespace audio_test {
 
@@ -37,9 +38,12 @@ struct U32Write
   std::uint32_t value = 0;
 };
 
+// inside asryx's own state, so the safe delete is allowed to clean it up
 std::filesystem::path _wav_path()
 {
-  return std::filesystem::absolute("./.asryx-test-audio-sample.wav");
+  const auto dir = platform::get_runtime_directory().parent_path();
+  std::filesystem::create_directories(dir);
+  return dir / "audio-sample.wav";
 }
 
 void _append_fourcc(std::vector<std::uint8_t>& bytes, const Fourcc& id)
@@ -224,7 +228,8 @@ void write_bytes(std::ostream& out, std::span<const std::uint8_t> bytes)
   }
 }
 
-yx::Result<std::vector<float>> read_samples(const std::vector<std::uint8_t>& bytes)
+ryx::Result<std::vector<float>, std::error_code>
+read_samples(const std::vector<std::uint8_t>& bytes)
 {
   const auto path = _wav_path();
   {
@@ -232,7 +237,7 @@ yx::Result<std::vector<float>> read_samples(const std::vector<std::uint8_t>& byt
     write_bytes(out, bytes);
   }
   const auto samples = engine::audio::read_pcm16_wav(path.string());
-  yx::ignore_failure(platform::safe_delete_file(path));
+  ASSERT(platform::safe_delete_file(path).has_value());
   return samples;
 }
 

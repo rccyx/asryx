@@ -2,8 +2,10 @@
 #define ASRYX_TESTS_RUNTIME_CONTEXT_HPP
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <sys/types.h>
+#include <system_error>
 
 namespace engine {
 struct TranscriptionRequest;
@@ -21,8 +23,11 @@ struct TestState
   std::string copied_text;
   std::string last_notification;
   std::string transcript = " transcript text \n";
-  std::string transcribe_error;
+  std::optional<std::error_code> transcribe_error;
+  bool transcript_reliable = true;
   std::string last_cancel_marker_path;
+  std::string clipboard_session = "wayland";
+  int prompt_tokens = 10;
   bool clipboard_result = true;
   bool cancel_during_transcribe = false;
   bool stop_result = true;

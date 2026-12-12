@@ -8,6 +8,7 @@
 #include <iostream>
 #include <libassert/assert.hpp>
 #include <span>
+#include <system_error>
 
 namespace {
 
@@ -120,7 +121,7 @@ void _truncated_finalized_wav_is_not_reported_as_complete()
   ASSERT(follower.has_value());
   const auto final = follower->read(true);
   ASSERT(!final.has_value());
-  ASSERT(final.error().code == yx::ErrorCode::audio_format);
+  ASSERT(final.error() == std::errc::illegal_byte_sequence);
   ASSERT(!follower->complete());
   ASSERT(follower->samples_read() == 0);
   ASSERT(platform::safe_delete_file(path).has_value());
@@ -164,6 +165,10 @@ void _recovery_drains_complete_remaining_samples_without_rereading_prefix()
   ASSERT(eof->empty());
   ASSERT(follower->samples_read() == samples.size());
   ASSERT(follower->complete());
+  ASSERT(follower->read_range(0, samples.size()).has_value());
+  // recovery can only reread PCM the follower already read, anything else is refused
+  ASSERT(follower->read_range(0, samples.size() + 1).error() == std::errc::result_out_of_range);
+  ASSERT(follower->read_range(2, 2).error() == std::errc::result_out_of_range);
   ASSERT(platform::safe_delete_file(path).has_value());
 }
 

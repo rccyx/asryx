@@ -1,11 +1,12 @@
 #ifndef ASRYX_TESTS_AUDIO_WAV_FIXTURE_HPP
 #define ASRYX_TESTS_AUDIO_WAV_FIXTURE_HPP
 
-#include "error.hpp"
-
 #include <cstdint>
 #include <iosfwd>
+#include <ryx/result.hpp>
 #include <span>
+#include <string>
+#include <system_error>
 #include <vector>
 
 namespace audio_test {
@@ -18,7 +19,8 @@ std::vector<std::uint8_t> wav_with_padded_chunk(std::span<const std::int16_t> sa
 std::vector<std::uint8_t> extensible_pcm16_wav(std::span<const std::int16_t> samples);
 void write_riff_size(std::vector<std::uint8_t>& bytes, std::uint32_t value);
 void write_bytes(std::ostream& out, std::span<const std::uint8_t> bytes);
-yx::Result<std::vector<float>> read_samples(const std::vector<std::uint8_t>& bytes);
+ryx::Result<std::vector<float>, std::error_code>
+read_samples(const std::vector<std::uint8_t>& bytes);
 
 } // namespace audio_test
 

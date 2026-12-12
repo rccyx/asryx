@@ -9,6 +9,7 @@
 #include <iostream>
 #include <libassert/assert.hpp>
 #include <string>
+#include <system_error>
 #include <unistd.h>
 
 using namespace runtime_test;
@@ -143,19 +144,83 @@ void test_pipe_failure_keeps_clipboard_copy()
   assert_lock_released();
 }
 
-void test_runtime_failure_logs_exact_error_and_notifies_short_message()
+// the log names the failing step and keeps the file and errno underneath it
+void test_runtime_failure_logs_the_failure_and_keeps_the_session()
 {
   reset_runtime();
-  state().transcribe_error = "invalid wav format: block alignment is zero";
+  state().transcribe_error = std::make_error_code(std::errc::illegal_byte_sequence);
   write_recording_payload();
 
-  const auto toggled = runtime::toggle();
+  ASSERT(runtime::toggle() == platform::Exit::data);
 
-  ASSERT(!toggled.has_value());
-  ASSERT(state().last_notification == std::string(constants::notifications::audio_parse_failed));
-  ASSERT(read_text(retained_session() / std::string(constants::runtime::error_log_file)) ==
-         "error: invalid wav format: block alignment is zero\n");
+  ASSERT(state().last_notification == "couldn't transcribe the recording");
+  const auto log = read_text(retained_session() / std::string(constants::runtime::error_log_file));
+  ASSERT(log.find("[RecordingUntranscribable]") != std::string::npos);
+  ASSERT(log.find("recording.wav") != std::string::npos);
+  ASSERT(log.find("EILSEQ") != std::string::npos);
   ASSERT(!runtime_payload_exists());
+  assert_lock_released();
+}
+
+// regression: a recorder that outlived every signal used to count as a finished toggle
+void test_recorder_that_wont_stop_fails_the_toggle()
+{
+  reset_runtime();
+  state().stop_result = false;
+  write_recording_payload();
+
+  ASSERT(runtime::toggle() == platform::Exit::software);
+
+  ASSERT(state().transcribe_calls == 0);
+  ASSERT(state().last_notification == "the recorder didn't stop, the recording is kept");
+  ASSERT(std::filesystem::exists(runtime_file(std::string(constants::runtime::recorder_wav_file))));
+  const auto log = read_text(runtime_file(std::string(constants::runtime::error_log_file)));
+  ASSERT(log.find("[RecorderUnstoppable]") != std::string::npos);
+  assert_lock_released();
+}
+
+// regression: a lock that couldn't be taken used to exit 1 with nothing said
+void test_unusable_lock_is_reported()
+{
+  reset_runtime();
+  std::filesystem::create_directories(lock_dir());
+
+  ASSERT(runtime::toggle() == platform::Exit::io);
+  ASSERT(state().start_calls == 0);
+  ASSERT(state().last_notification == "couldn't take the session lock");
+
+  ASSERT(platform::safe_delete_directory(lock_dir()).has_value());
+}
+
+// an unreliable transcript isn't a failure, the recording is kept for another try
+void test_unreliable_transcript_is_kept_not_delivered()
+{
+  reset_runtime();
+  state().transcript_reliable = false;
+  write_recording_payload();
+
+  toggle_runtime();
+
+  ASSERT(state().clipboard_calls == 0);
+  ASSERT(state().last_notification == "no reliable transcription (recording retained)");
+  ASSERT(read_text(retained_session() / "recording.wav") == "fake wav\n");
+  assert_lock_released();
+}
+
+void test_missing_clipboard_keeps_the_transcript()
+{
+  reset_runtime();
+  state().clipboard_session = "tty";
+  write_recording_payload();
+
+  ASSERT(runtime::toggle() == platform::Exit::unavailable);
+
+  ASSERT(state().clipboard_calls == 0);
+  const auto retained = retained_session();
+  ASSERT(read_text(retained / "transcript.txt") == "transcript text\n");
+  const auto log = read_text(retained / std::string(constants::runtime::error_log_file));
+  ASSERT(log.find("[ClipboardUnavailable]") != std::string::npos);
+  ASSERT(log.find("'tty'") != std::string::npos);
   assert_lock_released();
 }
 
@@ -210,7 +275,11 @@ void run_test_runtime()
   test_pipe_delivery();
   test_empty_transcription_does_not_route();
   test_pipe_failure_keeps_clipboard_copy();
-  test_runtime_failure_logs_exact_error_and_notifies_short_message();
+  test_runtime_failure_logs_the_failure_and_keeps_the_session();
+  test_recorder_that_wont_stop_fails_the_toggle();
+  test_unusable_lock_is_reported();
+  test_unreliable_transcript_is_kept_not_delivered();
+  test_missing_clipboard_keeps_the_transcript();
   test_cancel_recording();
   test_cancel_transcribing();
 

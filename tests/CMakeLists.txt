@@ -18,7 +18,7 @@ target_include_directories(
 )
 target_compile_definitions(asryx_tests PRIVATE ASRYX_BUILD_DIR="${CMAKE_BINARY_DIR}"
                                                ${BACKEND_DEFINITION})
-target_link_libraries(asryx_tests PRIVATE libassert::assert whisper)
+target_link_libraries(asryx_tests PRIVATE libassert::assert ryx::ryx whisper)
 
 enable_warnings(asryx_tests)
 enable_hardening(asryx_tests)

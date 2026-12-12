@@ -2,7 +2,6 @@
 
 #include "config/config.hpp"
 #include "constants/constants.hpp"
-#include "error.hpp"
 #include "platform/fs.hpp"
 #include "platform/process.hpp"
 #include "runtime/runtime.hpp"
@@ -68,7 +67,7 @@ pid_t dead_pid()
 void clean_runtime()
 {
   ASSERT(runtime::stream::cancel_worker(runtime_dir()).has_value());
-  ASSERT(runtime::session::release_lock(runtime_dir()).has_value());
+  runtime::session::release_lock();
   ASSERT(platform::safe_delete_directory(runtime_dir().parent_path()).has_value());
   state() = TestState{};
 }
@@ -130,7 +129,7 @@ void write_lock_pid(pid_t pid)
 {
   ASSERT(runtime::session::acquire_lock(runtime_dir()).value_or(false));
   if (pid != getpid()) {
-    ASSERT(runtime::session::release_lock(runtime_dir()).has_value());
+    runtime::session::release_lock();
   }
   else if (std::filesystem::exists(runtime_dir())) {
     write_text(runtime_file("boot"), platform::boot_id());
@@ -172,32 +171,28 @@ pid_t read_recorded_pid()
 
 std::string runtime_status()
 {
-  const auto status = runtime::get_status();
-  ASSERT(status.has_value());
-  return *status;
+  return runtime::status();
 }
 
 void toggle_runtime()
 {
-  const auto toggled = runtime::toggle();
-  ASSERT(toggled.has_value());
+  ASSERT(runtime::toggle() == platform::Exit::ok);
 }
 
 void cancel_runtime()
 {
-  const auto cancelled = runtime::cancel();
-  ASSERT(cancelled.has_value());
+  ASSERT(runtime::cancel() == platform::Exit::ok);
 }
 
 void delete_lock()
 {
-  ASSERT(runtime::session::release_lock(runtime_dir()).has_value());
+  runtime::session::release_lock();
 }
 
 void assert_lock_released()
 {
   ASSERT(runtime::session::acquire_lock(runtime_dir()).value_or(false));
-  ASSERT(runtime::session::release_lock(runtime_dir()).has_value());
+  runtime::session::release_lock();
 }
 
 void write_recording_payload()

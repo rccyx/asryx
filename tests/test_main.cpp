@@ -10,7 +10,7 @@
 int main(int argc, char* argv[])
 {
   if (argc == 2) {
-    return app::run({argv[1]}).value_or(1);
+    return static_cast<int>(app::run({argv[1]}));
   }
 
   try {
@@ -71,6 +71,7 @@ int main(int argc, char* argv[])
     run_test_runtime();
     run_test_stream();
     run_test_stream_coverage();
+    run_test_stream_recovery();
     run_test_stream_lifecycle();
     run_test_stream_silence();
     run_test_stream_jobs();

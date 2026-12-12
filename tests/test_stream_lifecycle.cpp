@@ -6,6 +6,7 @@
 #include "runtime/stream/stream.hpp"
 #include "tests/tests.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -20,17 +21,18 @@ void _worker_failure_preserves_audio_and_never_retranscribes()
   runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
                            std::to_string(runtime_test::dead_pid()));
   runtime_test::write_text(runtime_test::runtime_file("stream.failed"), "decode failed");
-  const auto result = runtime::toggle();
-  ASSERT(!result.has_value());
-  ASSERT(result.error().message == "rolling transcription failed: decode failed");
+  // the worker's own report arrives as the cause, under the controller's tag
+  ASSERT(runtime::toggle() == platform::Exit::software);
+  ASSERT(runtime_test::state().last_notification == "rolling transcription failed");
   ASSERT(runtime_test::state().stop_calls == 1);
   ASSERT(runtime_test::state().transcribe_calls == 0);
   ASSERT(runtime_test::state().clipboard_calls == 0);
   ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
   const auto retained = runtime_test::retained_session();
   ASSERT(runtime_test::read_text(retained / "recording.wav") == "fake wav\n");
-  ASSERT(runtime_test::read_text(retained / "error.log").find("decode failed") !=
-         std::string::npos);
+  const auto log = runtime_test::read_text(retained / "error.log");
+  ASSERT(log.find("[RollingFailed]") != std::string::npos);
+  ASSERT(log.find("decode failed") != std::string::npos);
   runtime_test::assert_lock_released();
 }
 
@@ -138,9 +140,9 @@ void _clipboard_failure_retains_recording_and_transcript()
   runtime_test::write_text(runtime_test::runtime_file("transcript.txt"), "complete");
   runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
   runtime_test::state().clipboard_result = false;
-  const auto result = runtime::toggle();
-  ASSERT(!result.has_value());
-  ASSERT(result.error().code == yx::ErrorCode::clipboard);
+  ASSERT(runtime::toggle() == platform::Exit::unavailable);
+  ASSERT(runtime_test::state().last_notification ==
+         "the clipboard tool failed, the transcript wasn't copied");
   const auto saved = runtime_test::retained_session();
   ASSERT(runtime_test::read_text(saved / "recording.wav") == "fake wav\n");
   ASSERT(runtime_test::read_text(saved / "transcript.txt") == "complete\n");
@@ -161,15 +163,10 @@ void _empty_rolling_result_retains_clean_silence()
     ASSERT(runtime_test::state().clipboard_calls == 0);
     ASSERT(runtime_test::state().last_notification == "no output");
     ASSERT(!std::filesystem::exists(runtime_test::runtime_dir()));
-    std::size_t archives = 0;
-    for (const auto& entry :
-         std::filesystem::directory_iterator(runtime_test::runtime_dir().parent_path()))
-    {
-      if (entry.is_directory()) {
-        ++archives;
-      }
-    }
-    ASSERT(archives == static_cast<std::size_t>(i + 1));
+    const auto archives = std::ranges::count_if(
+        std::filesystem::directory_iterator(runtime_test::runtime_dir().parent_path()),
+        [](const std::filesystem::directory_entry& entry) { return entry.is_directory(); });
+    ASSERT(archives == i + 1);
     runtime_test::assert_lock_released();
   }
 }
