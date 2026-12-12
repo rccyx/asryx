@@ -6,6 +6,9 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <filesystem>
+#include <ryx/result.hpp>
+#include <string_view>
+#include <system_error>
 #include <unistd.h>
 
 namespace runtime::stream::worker {
@@ -14,10 +17,13 @@ class TranscriptFile final
 {
 private:
   int _fd;
+  int _opened;
 
 public:
-  explicit TranscriptFile(const std::filesystem::path& path)
-      : _fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600))
+  // O_EXCL by default, since a transcript is written once. job temps pass O_TRUNC
+  explicit TranscriptFile(const std::filesystem::path& path, int mode = O_EXCL)
+      : _fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | mode, 0600))
+      , _opened(_fd >= 0 ? 0 : errno)
   {
   }
   TranscriptFile(const TranscriptFile&) = delete;
@@ -30,12 +36,16 @@ public:
       ::close(_fd);
     }
   }
-  [[nodiscard]] bool valid() const
+  // the errno open failed with, so callers report why the file couldn't be created
+  [[nodiscard]] ryx::Result<void, std::error_code> opened() const
   {
-    return _fd >= 0;
+    if (_fd < 0) {
+      return ryx::err(std::error_code(_opened, std::generic_category()));
+    }
+    return ryx::ok();
   }
 
-  [[nodiscard]] yx::Result<void> append(std::string_view text) const
+  [[nodiscard]] ryx::Result<void, std::error_code> append(std::string_view text) const
   {
     while (!text.empty()) {
       const auto bytes = ::write(_fd, text.data(), text.size());
@@ -43,7 +53,7 @@ public:
         continue;
       }
       if (bytes <= 0) {
-        return yx::fail(yx::ErrorCode::filesystem, "cannot save rolling transcript");
+        return ryx::err(std::error_code(bytes < 0 ? errno : EIO, std::generic_category()));
       }
       text.remove_prefix(static_cast<std::size_t>(bytes));
     }
@@ -52,9 +62,9 @@ public:
       status = ::fdatasync(_fd);
     } while (status < 0 && errno == EINTR);
     if (status != 0) {
-      return yx::fail(yx::ErrorCode::filesystem, "cannot sync rolling transcript");
+      return ryx::err(std::error_code(errno, std::generic_category()));
     }
-    return yx::ok();
+    return ryx::ok();
   }
 };
 
@@ -62,9 +72,11 @@ class JobStore final
 {
 public:
   explicit JobStore(std::filesystem::path dir);
-  yx::Result<void> save(const engine::transcription::rolling::Job& job) const;
-  yx::Result<engine::transcription::rolling::Job> load(std::uint64_t id) const;
-  yx::Result<void> write_coverage(std::uint64_t count, std::uint64_t end) const;
+  ryx::Result<void, std::error_code> save(const engine::transcription::rolling::Job& job) const;
+  // a record that doesn't parse back into a sane job fails with bad_message
+  ryx::Result<engine::transcription::rolling::Job, std::error_code> load(std::uint64_t id) const;
+  ryx::Result<void, engine::transcription::rolling::Fault> write_coverage(std::uint64_t count,
+                                                                          std::uint64_t end) const;
 
 private:
   std::filesystem::path _dir;

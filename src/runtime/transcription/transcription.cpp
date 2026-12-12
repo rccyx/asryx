@@ -1,171 +1,173 @@
 #include "runtime/transcription/transcription.hpp"
 
-#include "config/config.hpp"
 #include "constants/constants.hpp"
-#include "engine/engine.hpp"
-#include "model/model.hpp"
-#include "platform/process.hpp"
 #include "runtime/session/session.hpp"
 #include "runtime/session/storage.hpp"
 
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <string>
-#include <sys/types.h>
 #include <utility>
 
 namespace runtime::transcription {
 
 namespace {
 
-struct TranscriptionContext
-{
-  config::Config config;
-  engine::TranscriptionRequest request;
-};
+using Path = std::filesystem::path;
 
-yx::Result<void> _clean_cancelled(const std::filesystem::path& runtime_dir)
+// keeps the session for a later look and says where it went
+ryx::Result<void, platform::FileFault> _keep(const Path& dir)
 {
-  return session::clean_payload(runtime_dir).transform([] {
-    yx::ignore_failure(engine::send_notification(std::string(constants::notifications::cancelled)));
-  });
+  return session::retain(dir)
+      .transform([](const Path& kept) { std::cerr << "recording kept in " << kept << '\n'; })
+      .transform_error(platform::at(dir));
 }
 
-yx::Result<TranscriptionContext> _build_context(const std::filesystem::path& runtime_dir,
-                                                config::Config config)
+ryx::Result<void, platform::FileFault> _discard(const Path& dir)
 {
-  return model::transcription_language_for(config).and_then(
-      [&runtime_dir, config = std::move(config)](const std::string& language) {
-        return model::get_model_path(config.model)
-            .and_then([&runtime_dir, config, language](const std::string& model_path) {
-              return model::get_vad_model_path().transform(
-                  [&runtime_dir, config, language, model_path](std::string vad_model_path) {
-                    return TranscriptionContext{
-                        .config = config,
-                        .request = {.model_path = model_path,
-                                    .vad_model_path = std::move(vad_model_path),
-                                    .wav_path = session::recorder_wav_path(runtime_dir).string(),
-                                    .language = language,
-                                    .prompt = config.prompt,
-                                    .cancel_marker_path =
-                                        session::cancel_marker_path(runtime_dir).string()}
-                    };
-                  });
-            });
-      });
+  return session::clean_payload(dir).transform_error(platform::at(dir));
+}
+
+ryx::Result<void, platform::FileFault> _log(const Path& dir, const std::string& content)
+{
+  return session::write_log(dir, content)
+      .transform([](const Path&) {})
+      .transform_error(platform::at(dir / std::string(constants::runtime::error_log_file)));
 }
 
 } // namespace
 
-yx::Result<void> deliver(const DeliveryInput& input)
+ryx::Result<Delivery, std::error_code> with_config(Delivery delivery)
 {
-  const auto& [runtime_dir, config, output, retain, partial] = input;
-  const auto cleanup = [&]() -> yx::Result<void> {
-    if (!retain) {
-      return session::clean_payload(runtime_dir);
-    }
-    return session::retain(runtime_dir).transform([](const std::filesystem::path& path) {
-      std::cerr << "session retained: " << path << '\n';
-    });
-  };
-  const auto copied = engine::copy_to_clipboard(output);
-  if (!copied) {
-    return std::unexpected(copied.error());
-  }
-
-  if (!*copied) {
-    return yx::fail(yx::ErrorCode::clipboard, "clipboard copy failed (transcript was not copied)");
-  }
-
-  if (partial) {
-    yx::ignore_failure(
-        engine::send_notification("partial transcription copied (recording retained)"));
-    return cleanup();
-  }
-  if (config.pipe_to.empty()) {
-    yx::ignore_failure(
-        engine::send_notification(std::string(constants::notifications::transcription_copied)));
-    return cleanup();
-  }
-
-  const auto piped = platform::run_process_with_stdin({"sh", "-c", config.pipe_to}, output);
-  if (!piped) {
-    return std::unexpected(piped.error());
-  }
-
-  if (!*piped) {
-    std::cerr << "pipe target failed (transcript was copied to clipboard)\n";
-    YX_TRY(session::write_log(runtime_dir, "warning: pipe target failed (transcript copied)\n"));
-    YX_TRY(saved, session::retain(runtime_dir));
-    std::cerr << "session retained: " << saved << '\n';
-    yx::ignore_failure(
-        engine::send_notification(std::string(constants::notifications::pipe_failed)));
-    return yx::ok();
-  }
-
-  yx::ignore_failure(engine::send_notification(std::string(constants::notifications::pipe_copied)));
-  return cleanup();
-}
-
-yx::Result<void> stop_and_transcribe(const std::filesystem::path& runtime_dir, pid_t rec_pid)
-{
-  const auto stopped = engine::stop_recording(rec_pid);
-  if (!stopped) {
-    return std::unexpected(stopped.error());
-  }
-
-  if (!*stopped) {
-    yx::ignore_failure(engine::send_notification("recorder didn't stop"));
-    return yx::ok();
-  }
-
-  const auto state_written =
-      session::write_state(runtime_dir, std::string(constants::runtime::transcribing_state));
-  if (!state_written) {
-    return std::unexpected(state_written.error());
-  }
-
-  return transcribe_stopped(runtime_dir);
-}
-
-yx::Result<void> transcribe_stopped(const std::filesystem::path& runtime_dir)
-{
-  const auto context = config::load_config().and_then([&runtime_dir](config::Config config) {
-    return _build_context(runtime_dir, std::move(config));
+  return config::load_config().transform([&delivery](config::Config cfg) {
+    delivery.config = std::move(cfg);
+    return std::move(delivery);
   });
-  if (!context) {
-    return std::unexpected(context.error());
+}
+
+ryx::Result<Delivery, std::string> with_clipboard(Delivery& delivery)
+{
+  return engine::clipboard_command().transform([&delivery](std::vector<std::string> command) {
+    delivery.clipboard = std::move(command);
+    return std::move(delivery);
+  });
+}
+
+ryx::Result<Delivery, std::error_code> copy(Delivery& delivery)
+{
+  return engine::copy_to_clipboard(delivery.clipboard, delivery.output)
+      .transform([&delivery](platform::ExitStatus status) {
+        delivery.copied = status;
+        return std::move(delivery);
+      });
+}
+
+ryx::Result<Delivery, platform::ExitStatus> copied(Delivery& delivery)
+{
+  return platform::succeeded(delivery.copied).transform([&delivery] {
+    return std::move(delivery);
+  });
+}
+
+ryx::Result<Delivery, std::error_code> pipe(Delivery& delivery)
+{
+  // a partial transcript is for the user to check, never for a command to act on
+  if (delivery.config.pipe_to.empty() || delivery.partial) {
+    return ryx::ok(std::move(delivery));
   }
+  return platform::run_process_with_stdin({"sh", "-c", delivery.config.pipe_to}, delivery.output)
+      .transform([&delivery](platform::ExitStatus status) {
+        delivery.pipe_failed = !platform::succeeded(status);
+        return std::move(delivery);
+      });
+}
 
-  const auto transcription = engine::transcribe(context->request);
-  if (!transcription) {
-    if (session::cancel_requested(runtime_dir)) {
-      return _clean_cancelled(runtime_dir);
-    }
-
-    return std::unexpected(transcription.error());
+ryx::Result<void, platform::FileFault> conclude(Delivery& delivery)
+{
+  const auto& dir = delivery.dir;
+  if (delivery.pipe_failed) {
+    std::cerr << "pipe target failed (transcript was copied to clipboard)\n";
+    engine::notify(constants::notifications::pipe_failed);
+    return _log(dir, "warning: pipe target failed (transcript copied)\n").and_then([&dir] {
+      return _keep(dir);
+    });
   }
-
-  if (session::cancel_requested(runtime_dir)) {
-    return _clean_cancelled(runtime_dir);
+  if (delivery.partial) {
+    engine::notify("partial transcription copied (recording retained)");
   }
+  else {
+    engine::notify(delivery.config.pipe_to.empty() ? constants::notifications::transcription_copied
+                                                   : constants::notifications::pipe_copied);
+  }
+  return delivery.retain ? _keep(dir) : _discard(dir);
+}
 
-  const auto output = session::trim(*transcription);
+ryx::Result<void, std::error_code> mark_transcribing(const Path& dir)
+{
+  return session::write_state(dir, constants::runtime::transcribing_state);
+}
+
+ryx::Result<Batch, std::string> plan_batch(const Path& dir, const config::Config& cfg)
+{
+  return model::installed_model(cfg.model).transform([&](const Path& model_path) {
+    return Batch{
+        .dir = dir,
+        .request = {.model_path = model_path.string(),
+                    .vad_model_path = {},
+                    .wav_path = session::recorder_wav_path(dir).string(),
+                    .language = model::transcription_language(cfg),
+                    .prompt = cfg.prompt,
+                    .cancel_marker_path = session::cancel_marker_path(dir).string()}
+    };
+  });
+}
+
+ryx::Result<Batch, Path> plan_vad(Batch& batch)
+{
+  return model::installed_vad_model().transform([&batch](const Path& vad) {
+    batch.request.vad_model_path = vad.string();
+    return std::move(batch);
+  });
+}
+
+ryx::Result<engine::Transcript, platform::FileFault> transcribe(const Batch& batch)
+{
+  return engine::transcribe(batch.request);
+}
+
+ryx::Result<std::optional<Delivery>, platform::FileFault> settle(const Path& dir,
+                                                                 engine::Transcript& transcript)
+{
+  const auto nothing = [] {
+    return std::optional<Delivery>{};
+  };
+  // a cancel that landed mid decode wins over whatever whisper produced
+  if (session::cancel_requested(dir)) {
+    engine::notify(constants::notifications::cancelled);
+    return _discard(dir).transform(nothing);
+  }
+  auto output = session::trim(std::move(transcript.text));
+  if (!transcript.reliable) {
+    engine::notify("no reliable transcription (recording retained)");
+    return _log(dir, "warning: transcript failed the reliability checks\n")
+        .and_then([&dir] { return _keep(dir); })
+        .transform(nothing);
+  }
   if (output.empty()) {
-    yx::ignore_failure(engine::send_notification("no output"));
-    return session::clean_payload(runtime_dir);
+    engine::notify("no output");
+    return _discard(dir).transform(nothing);
   }
-
-  std::ofstream saved(runtime_dir / "transcript.txt");
-  if (!(saved << output) || !saved.flush()) {
-    return yx::fail(yx::ErrorCode::filesystem, "cannot save transcript");
-  }
-  saved.close();
-  if (!saved) {
-    return yx::fail(yx::ErrorCode::filesystem, "cannot close transcript");
-  }
-  return deliver({.runtime_dir = runtime_dir, .config = context->config, .output = output});
+  const auto saved = dir / "transcript.txt";
+  return platform::write_file(saved, output).transform_error(platform::at(saved)).transform([&] {
+    return std::optional<Delivery>(Delivery{.dir = dir,
+                                            .output = output,
+                                            .retain = false,
+                                            .partial = false,
+                                            .config = {},
+                                            .clipboard = {},
+                                            .copied = {},
+                                            .pipe_failed = false});
+  });
 }
 
 } // namespace runtime::transcription

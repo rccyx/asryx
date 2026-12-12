@@ -1,16 +1,19 @@
 #ifndef ASRYX_RUNTIME_RUNTIME_HPP
 #define ASRYX_RUNTIME_RUNTIME_HPP
 
-#include "error.hpp"
+#include "platform/exit.hpp"
 
 #include <string>
 
 namespace runtime {
 
-yx::Result<std::string> get_status();
-yx::Result<void> cancel();
-yx::Result<void> toggle();
-yx::Result<int> run_rolling_worker();
+// each of these is a boundary: it reports its own failures, recovers the session,
+// and answers with the exit status
+
+std::string status();
+platform::Exit toggle();
+platform::Exit cancel();
+platform::Exit run_worker();
 
 } // namespace runtime
 

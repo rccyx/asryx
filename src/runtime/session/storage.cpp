@@ -2,6 +2,7 @@
 
 #include "platform/fs.hpp"
 #include "platform/process.hpp"
+#include "platform/result.hpp"
 
 #include <chrono>
 #include <ctime>
@@ -58,78 +59,74 @@ bool current_boot(const Path& dir)
   return !saved.empty() && saved == platform::boot_id();
 }
 
-yx::Result<Path> retain(const Path& dir)
+ryx::Result<Path, std::error_code> retain(const Path& dir)
 {
   const auto parent = dir.parent_path();
   const auto stamp = _timestamp();
   for (unsigned int suffix = 0;; ++suffix) {
-    const auto target = parent / (stamp + (suffix == 0 ? "" : "-" + std::to_string(suffix)));
-    std::error_code ec;
-    if (std::filesystem::exists(std::filesystem::symlink_status(target, ec))) {
+    auto target = parent / (stamp + (suffix == 0 ? "" : "-" + std::to_string(suffix)));
+    std::error_code error;
+    if (std::filesystem::exists(std::filesystem::symlink_status(target, error))) {
       continue;
     }
-    if (ec && ec != std::errc::no_such_file_or_directory) {
-      return yx::fail(yx::ErrorCode::filesystem, "cannot inspect recovery path: " + ec.message());
+    if (error && error != std::errc::no_such_file_or_directory) {
+      return ryx::err(error);
     }
     // Same filesystem: one rename retains audio, partial text and diagnostics.
-    std::filesystem::rename(dir, target, ec);
-    if (ec) {
-      return yx::fail(yx::ErrorCode::filesystem, "cannot retain session: " + ec.message());
-    }
-    // Archive age starts at the failure, not the first sample.
-    std::filesystem::last_write_time(target, std::filesystem::file_time_type::clock::now(), ec);
-    return yx::ok(target);
+    return platform::checked(
+               [&](std::error_code& renamed) { std::filesystem::rename(dir, target, renamed); })
+        .transform([&target] {
+          // archive age starts at the failure, not the first sample. a stale mtime
+          // only makes expiry earlier, so it isn't worth failing the retain over
+          std::error_code ignored;
+          std::filesystem::last_write_time(target, std::filesystem::file_time_type::clock::now(),
+                                           ignored);
+          return target;
+        });
   }
 }
 
-yx::Result<void> expire(const Path& dir)
+ryx::Result<void, std::error_code> expire(const Path& dir)
 {
-  const auto parent = dir.parent_path();
   const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::days(10);
-  std::error_code ec;
-  std::filesystem::directory_iterator entries(parent, ec);
-  if (ec) {
-    return yx::fail(yx::ErrorCode::filesystem, "cannot inspect sessions: " + ec.message());
-  }
-  for (; entries != std::filesystem::directory_iterator{}; entries.increment(ec)) {
-    if (ec) {
-      break;
-    }
+  std::error_code error;
+  std::filesystem::directory_iterator entries(dir.parent_path(), error);
+  for (; !error && entries != std::filesystem::directory_iterator{}; entries.increment(error)) {
     const auto& entry = *entries;
+    std::error_code skipped;
     if (!_archive_name(entry.path().filename().string()) ||
-        !std::filesystem::is_directory(entry.symlink_status(ec)))
+        !std::filesystem::is_directory(entry.symlink_status(skipped)))
     {
-      ec.clear();
       continue;
     }
-    const auto age = entry.last_write_time(ec);
-    if (!ec && age <= cutoff) {
-      YX_TRY(platform::safe_delete_directory(entry.path()));
+    const auto age = entry.last_write_time(skipped);
+    if (skipped || age > cutoff) {
+      continue;
     }
-    ec.clear();
+    if (auto deleted = platform::safe_delete_directory(entry.path()); !deleted) {
+      return deleted;
+    }
   }
-  if (ec) {
-    return yx::fail(yx::ErrorCode::filesystem, "cannot inspect sessions: " + ec.message());
+  if (error) {
+    return ryx::err(error);
   }
-  return yx::ok();
+  return ryx::ok();
 }
 
-yx::Result<void> prepare(const Path& dir)
+ryx::Result<void, std::error_code> prepare(const Path& dir)
 {
-  // Called under the controller lock, only after checking for live capture.
-  if (std::filesystem::exists(dir)) {
-    YX_TRY(retain(dir));
-  }
-  YX_TRY(expire(dir));
-  if (::mkdir(dir.c_str(), 0700) != 0) {
-    return yx::fail(yx::ErrorCode::filesystem, "cannot create recording session");
-  }
-  const auto boot = platform::boot_id();
-  std::ofstream marker(dir / "boot");
-  if (boot.empty() || !(marker << boot << '\n') || !marker.flush()) {
-    return yx::fail(yx::ErrorCode::filesystem, "cannot identify recording session");
-  }
-  return yx::ok();
+  auto retained = std::filesystem::exists(dir) ? retain(dir).transform([](const Path&) {})
+                                               : ryx::Result<void, std::error_code>(ryx::ok());
+  return retained.and_then([&dir] { return expire(dir); })
+      .and_then([&dir] { return platform::sys(::mkdir(dir.c_str(), 0700)); })
+      .and_then([&dir](int) -> ryx::Result<void, std::error_code> {
+        // without a boot id the session can't later tell a stale pid from a live one
+        const auto boot = platform::boot_id();
+        if (boot.empty()) {
+          return ryx::err(std::make_error_code(std::errc::no_such_file_or_directory));
+        }
+        return platform::write_file(dir / "boot", boot + "\n");
+      });
 }
 
 } // namespace runtime::session
