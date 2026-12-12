@@ -1,7 +1,6 @@
 #include "platform/process.hpp"
 
 #include <cerrno>
-#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -29,7 +28,7 @@ bool is_process_running(pid_t pid)
       return line[close + 2] != 'Z' && line[close + 2] != 'X';
     }
   }
-  // A failed /proc read is inconclusive. Only ESRCH proves disappearance.
+  // a failed /proc read is inconclusive, only ESRCH proves the process is gone
   return kill(pid, 0) == 0 || errno != ESRCH;
 }
 
@@ -41,30 +40,30 @@ std::string boot_id()
   return id;
 }
 
-yx::Result<std::string> process_identity(pid_t pid)
+ryx::Result<std::string, std::error_code> process_identity(pid_t pid)
 {
   std::ifstream file("/proc/" + std::to_string(pid) + "/stat");
   std::string line;
   if (pid <= 0 || !std::getline(file, line)) {
-    return yx::fail(yx::ErrorCode::process, "cannot identify process " + std::to_string(pid));
+    return ryx::err(std::make_error_code(std::errc::no_such_process));
   }
   const auto close = line.rfind(')');
   if (close == std::string::npos || close + 2 >= line.size()) {
-    return yx::fail(yx::ErrorCode::process, "invalid process stat");
+    return ryx::err(std::make_error_code(std::errc::bad_message));
   }
   std::istringstream fields(line.substr(close + 2));
   std::string field;
-  // /proc/pid/stat field 22 is the start time; field 3 follows the command.
+  // /proc/pid/stat field 22 is the start time, and field 3 follows the command
   for (int index = 3; index <= 22; ++index) {
     if (!(fields >> field)) {
-      return yx::fail(yx::ErrorCode::process, "cannot identify process start time");
+      return ryx::err(std::make_error_code(std::errc::bad_message));
     }
   }
   const auto boot = boot_id();
   if (boot.empty()) {
-    return yx::fail(yx::ErrorCode::process, "cannot identify current boot");
+    return ryx::err(std::make_error_code(std::errc::no_such_file_or_directory));
   }
-  return yx::ok(std::to_string(pid) + " " + field + " " + boot);
+  return ryx::ok(std::to_string(pid) + " " + field + " " + boot);
 }
 
 std::optional<pid_t> read_live_process(std::istream& input)
@@ -82,22 +81,18 @@ std::optional<pid_t> read_live_process(std::istream& input)
   return std::nullopt;
 }
 
-yx::Result<bool> stop_process(pid_t pid, int sig)
+ryx::Result<void, std::error_code> stop_process(pid_t pid, int sig)
 {
   if (pid <= 0) {
-    return yx::fail(yx::ErrorCode::process, "invalid process id");
+    return ryx::err(std::make_error_code(std::errc::invalid_argument));
   }
 
-  if (kill(pid, sig) == 0) {
-    return yx::ok(true);
+  // a process that already exited has nothing left to stop
+  if (kill(pid, sig) == 0 || errno == ESRCH) {
+    return ryx::ok();
   }
 
-  if (errno == ESRCH) {
-    return yx::ok(true);
-  }
-
-  return yx::fail(yx::ErrorCode::process,
-                  "failed to signal process: " + std::string(std::strerror(errno)));
+  return ryx::err(std::error_code(errno, std::system_category()));
 }
 
 } // namespace platform

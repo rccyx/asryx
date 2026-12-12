@@ -1,113 +1,170 @@
 #include "platform/fs.hpp"
 
 #include "constants/constants.hpp"
+#include "platform/process/exec.hpp"
+#include "platform/result.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
-#include <system_error>
+#include <fcntl.h>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace platform {
 
 namespace {
 
-yx::Result<std::filesystem::path> _require_home_path()
+// owns one descriptor so every path out of a pipeline closes it
+class Descriptor final
 {
-  const char* const home = std::getenv("HOME");
-  if (!home || *home == '\0') {
-    return yx::fail(yx::ErrorCode::filesystem, "HOME environment variable not set");
+private:
+  int _fd;
+
+public:
+  explicit Descriptor(int fd)
+      : _fd(fd)
+  {
+  }
+  Descriptor(const Descriptor&) = delete;
+  Descriptor& operator=(const Descriptor&) = delete;
+  Descriptor(Descriptor&&) = delete;
+  Descriptor& operator=(Descriptor&&) = delete;
+  ~Descriptor()
+  {
+    if (_fd >= 0) {
+      close(_fd);
+    }
   }
 
-  return yx::ok(std::filesystem::path(home));
+  [[nodiscard]] int get() const
+  {
+    return _fd;
+  }
+
+  ryx::Result<void, std::error_code> close_now()
+  {
+    return sys(close(std::exchange(_fd, -1))).transform([](int) {});
+  }
+};
+
+ryx::Result<std::string, std::error_code> _drain(int fd)
+{
+  std::string content;
+  std::array<char, 4096> buffer{};
+  while (true) {
+    const ssize_t count = read(fd, buffer.data(), buffer.size());
+    if (count == -1 && errno == EINTR) {
+      continue;
+    }
+    if (count <= 0) {
+      return sys(static_cast<int>(count)).transform([&content](int) { return std::move(content); });
+    }
+    content.append(buffer.data(), static_cast<std::size_t>(count));
+  }
 }
 
 } // namespace
 
-yx::Result<std::filesystem::path> get_home_relative_path(const std::string& rel_path)
+ryx::Result<std::filesystem::path, std::string> home()
 {
-  return _require_home_path().transform(
-      [&rel_path](const std::filesystem::path& home) { return home / rel_path; });
+  // a relative HOME would scatter state wherever asryx happened to be started
+  const char* const value = std::getenv("HOME");
+  if (!value || !std::filesystem::path(value).is_absolute()) {
+    return ryx::err(std::string(value ? value : ""));
+  }
+
+  return ryx::ok(std::filesystem::path(value));
+}
+
+// app::run refuses to start without an absolute HOME, so it's always set by the time we get here
+std::filesystem::path home_directory()
+{
+  return std::getenv("HOME");
+}
+
+std::filesystem::path get_home_relative_path(const std::string& rel_path)
+{
+  return home_directory() / rel_path;
 }
 
 std::filesystem::path get_runtime_directory()
 {
-  const auto home = _require_home_path();
-  return home ? *home / constants::runtime::state_dir_rel / "sessions" / "active"
-              : std::filesystem::path{};
+  return home_directory() / constants::runtime::state_dir_rel / "sessions" / "active";
 }
 
 bool is_owned_path(const std::filesystem::path& path)
 {
-  std::filesystem::path canonical_path = std::filesystem::weakly_canonical(path);
-  const auto home_path = _require_home_path();
-  if (!home_path) {
+  const auto root = home();
+  if (!root) {
     return false;
   }
 
-  std::vector<std::filesystem::path> allowed =
-      constants::paths::owned_home_paths(std::filesystem::weakly_canonical(*home_path));
+  const std::filesystem::path canonical_path = std::filesystem::weakly_canonical(path);
+  const std::vector<std::filesystem::path> allowed =
+      constants::paths::owned_home_paths(std::filesystem::weakly_canonical(*root));
 
-  for (const auto& prefix : allowed) {
-    const std::filesystem::path canonical_prefix = std::filesystem::weakly_canonical(prefix);
-    const auto relative_path = canonical_path.lexically_relative(canonical_prefix);
-    if (!relative_path.empty() && relative_path.string().find("..") == std::string::npos) {
-      return true;
-    }
-  }
-
-  return false;
+  return std::ranges::any_of(allowed, [&canonical_path](const std::filesystem::path& prefix) {
+    const auto relative =
+        canonical_path.lexically_relative(std::filesystem::weakly_canonical(prefix));
+    return !relative.empty() && relative.string().find("..") == std::string::npos;
+  });
 }
 
-yx::Result<void> safe_delete_file(const std::filesystem::path& path)
+ryx::Result<std::string, std::error_code> read_file(const std::filesystem::path& path)
 {
-  if (!is_owned_path(path)) {
-    return yx::fail(yx::ErrorCode::filesystem,
-                    "Permission denied: path is not owned by asryx: " + path.string());
-  }
-
-  std::error_code error;
-  const auto status = std::filesystem::symlink_status(path, error);
-  if (error == std::errc::no_such_file_or_directory) {
-    return yx::ok();
-  }
-
-  if (error) {
-    return yx::fail(yx::ErrorCode::filesystem,
-                    "failed to inspect file for deletion: " + error.message());
-  }
-
-  if (!std::filesystem::exists(status)) {
-    return yx::ok();
-  }
-
-  std::filesystem::remove(path, error);
-  if (error) {
-    return yx::fail(yx::ErrorCode::filesystem, "failed to delete file: " + error.message());
-  }
-
-  return yx::ok();
+  return sys(open(path.c_str(), O_RDONLY | O_CLOEXEC)).and_then([](int fd) {
+    const Descriptor file(fd);
+    return _drain(file.get());
+  });
 }
 
-yx::Result<void> safe_delete_directory(const std::filesystem::path& path)
+ryx::Result<void, std::error_code> write_file(const std::filesystem::path& path,
+                                              const std::string& content)
+{
+  return sys(open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600))
+      .and_then([&content](int fd) {
+        Descriptor file(fd);
+        return process_detail::write_all(file.get(), content).and_then([&file] {
+          return file.close_now();
+        });
+      });
+}
+
+ryx::Result<void, std::error_code> replace_file(const std::filesystem::path& path,
+                                                const std::string& content)
+{
+  auto staged = path;
+  staged += ".tmp";
+  return write_file(staged, content).and_then([&] {
+    return checked([&](std::error_code& error) { std::filesystem::rename(staged, path, error); });
+  });
+}
+
+ryx::Result<void, std::error_code> create_directories(const std::filesystem::path& path)
+{
+  return checked(
+      [&path](std::error_code& error) { std::filesystem::create_directories(path, error); });
+}
+
+ryx::Result<void, std::error_code> safe_delete_file(const std::filesystem::path& path)
 {
   if (!is_owned_path(path)) {
-    return yx::fail(yx::ErrorCode::filesystem,
-                    "Permission denied: path is not owned by asryx: " + path.string());
+    return ryx::err(std::make_error_code(std::errc::permission_denied));
   }
 
-  std::error_code error;
-  if (std::filesystem::exists(path, error)) {
-    std::filesystem::remove_all(path, error);
-    if (error) {
-      return yx::fail(yx::ErrorCode::filesystem, "failed to delete directory: " + error.message());
-    }
+  // remove reports a missing file as false, not as an error, so absence is already success
+  return checked([&path](std::error_code& error) { std::filesystem::remove(path, error); });
+}
+
+ryx::Result<void, std::error_code> safe_delete_directory(const std::filesystem::path& path)
+{
+  if (!is_owned_path(path)) {
+    return ryx::err(std::make_error_code(std::errc::permission_denied));
   }
 
-  if (error) {
-    return yx::fail(yx::ErrorCode::filesystem,
-                    "failed to inspect directory for deletion: " + error.message());
-  }
-
-  return yx::ok();
+  return checked([&path](std::error_code& error) { std::filesystem::remove_all(path, error); });
 }
 
 } // namespace platform
