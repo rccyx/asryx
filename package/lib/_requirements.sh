@@ -39,6 +39,7 @@ _asryx_require_install_dependencies() {
   _asryx_require_command install
   _asryx_require_command curl
   _asryx_require_command sha256sum
+  _asryx_require_command timeout
   _asryx_require_audio_backend
   _asryx_require_clipboard_backend
   _asryx_require_command notify-send

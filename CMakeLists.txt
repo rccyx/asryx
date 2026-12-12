@@ -25,6 +25,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BUILD_TESTS "Build tests" OFF)
 
+find_package(ryx CONFIG QUIET HINTS "$ENV{HOME}/.local/share/asryx/deps/ryx/install")
+if(NOT ryx_FOUND)
+  message(FATAL_ERROR "missing RYX package. run ./package/install first.")
+endif()
+
 set(
   BACKEND
   "cpu"
@@ -118,7 +123,7 @@ add_executable(asryx ${SOURCES} ${HEADERS})
 target_include_directories(asryx PRIVATE "${PROJECT_SOURCE_DIR}/src")
 # compile-time branching via #ifdef blocks.
 target_compile_definitions(asryx PRIVATE ${BACKEND_DEFINITION})
-target_link_libraries(asryx PRIVATE whisper)
+target_link_libraries(asryx PRIVATE ryx::ryx whisper)
 
 if(OpenMP_FOUND)
   target_link_libraries(asryx PRIVATE OpenMP::OpenMP_CXX)

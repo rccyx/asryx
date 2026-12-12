@@ -2,7 +2,10 @@
 set -Eeuo pipefail
 
 _asryx_install_package_deps() {
-  local recipes=("${ASRYX_PACKAGE_DIR}/lib/deps/whisper-cpp.sh")
+  local recipes=(
+    "${ASRYX_PACKAGE_DIR}/lib/deps/whisper-cpp.sh"
+    "${ASRYX_PACKAGE_DIR}/lib/deps/ryx.sh"
+  )
 
   if [[ "${ASRYX_INSTALL_DEV}" -eq 1 ]]; then
     recipes+=("${ASRYX_PACKAGE_DIR}/lib/deps/libassert.sh")
@@ -36,6 +39,9 @@ _asryx_install_dep_recipe() {
     return 0
   fi
 
+  if declare -F dep_repo_url >/dev/null; then
+    dep_repo="$(dep_repo_url)"
+  fi
   _asryx_sync_git_dep "${dep_name}" "${dep_repo}" "${dep_rev}" "${dep_source_dir}"
   _asryx_sync_dep_submodules_if_needed
   _asryx_build_dep_if_needed
@@ -132,5 +138,5 @@ _asryx_reset_dep_recipe() {
   unset DEP_NAME DEP_REPO DEP_REV DEP_DIR_REL DEP_BUILD_DIR_REL DEP_INSTALL_DIR_REL
   unset DEP_READY_PATH_REL DEP_SOURCE_DIR DEP_BUILD_DIR DEP_INSTALL_DIR DEP_READY_PATH
   unset DEP_SYNC_SUBMODULES
-  unset -f dep_build
+  unset -f dep_build dep_repo_url
 }
