@@ -44,11 +44,16 @@ ryx::Result<pid_t, Exited> still_running(pid_t recorder)
       Exited{.pid = recorder, .status = status ? std::optional(*status) : std::nullopt});
 }
 
-ryx::Result<pid_t, std::error_code> record_recorder(const std::filesystem::path& dir,
-                                                    pid_t recorder)
+ryx::Result<pid_t, std::error_code> record_pid(const std::filesystem::path& dir, pid_t recorder)
 {
   return session::write_recorder_pid(dir, recorder)
-      .and_then([&dir] { return session::write_state(dir, constants::runtime::recording_state); })
+      .or_else([recorder](std::error_code cause) { return _abandon(recorder, cause); })
+      .transform([recorder] { return recorder; });
+}
+
+ryx::Result<pid_t, std::error_code> record_state(const std::filesystem::path& dir, pid_t recorder)
+{
+  return session::write_state(dir, constants::runtime::recording_state)
       .or_else([recorder](std::error_code cause) { return _abandon(recorder, cause); })
       .transform([recorder] { return recorder; });
 }

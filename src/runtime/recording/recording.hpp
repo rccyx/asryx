@@ -29,8 +29,8 @@ std::string describe(const Exited& exited);
 
 ryx::Result<pid_t, Exited> still_running(pid_t recorder);
 // the recorder is stopped again on failure, since nothing else could find it
-ryx::Result<pid_t, std::error_code> record_recorder(const std::filesystem::path& dir,
-                                                    pid_t recorder);
+ryx::Result<pid_t, std::error_code> record_pid(const std::filesystem::path& dir, pid_t recorder);
+ryx::Result<pid_t, std::error_code> record_state(const std::filesystem::path& dir, pid_t recorder);
 ryx::Result<void, std::error_code> start_worker(const std::filesystem::path& dir, pid_t recorder);
 
 inline auto start(const std::filesystem::path& dir)
@@ -51,7 +51,9 @@ inline auto start(const std::filesystem::path& dir)
       .msg<"couldn't start pw-record or arecord">()
       .next<"RecorderExited">(still_running)
       .msg<"the recorder exited right after starting, check the microphone">()
-      .next<"SessionUnwritable">([dir](pid_t recorder) { return record_recorder(dir, recorder); })
+      .next<"RecorderPidWriteFailed">([dir](pid_t recorder) { return record_pid(dir, recorder); })
+      .msg<"couldn't save the recorder identity">()
+      .next<"SessionUnwritable">([dir](pid_t recorder) { return record_state(dir, recorder); })
       .msg<"couldn't record the session state">()
       .next<"WorkerUnstarted">([dir](pid_t recorder) { return start_worker(dir, recorder); })
       .msg<"couldn't start the rolling worker">()

@@ -163,6 +163,7 @@ Exit _start(const Path& dir)
       ryx::on<"SessionUnprepared">(_fail(dir, Exit::io)),
       ryx::on<"RecorderUnavailable">(_fail(dir, Exit::unavailable)),
       ryx::on<"RecorderExited">(_fail(dir, Exit::unavailable)),
+      ryx::on<"RecorderPidWriteFailed">(_fail(dir, Exit::io)),
       ryx::on<"SessionUnwritable">(_fail(dir, Exit::io)),
       ryx::on<"WorkerUnstarted">(_fail(dir, Exit::software)));
 }
