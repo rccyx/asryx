@@ -16,6 +16,7 @@ namespace runtime::stream::worker {
 struct Transcript
 {
   std::string warning;
+  bool review_only = false;
 };
 
 class Capture final

@@ -31,7 +31,7 @@ ryx::Result<void, std::error_code> start(const std::filesystem::path& dir, pid_t
 ryx::Result<void, std::error_code> cancel_worker(const std::filesystem::path& dir);
 
 ryx::Result<void, platform::FileFault> mark_transcribing(const std::filesystem::path& dir);
-// true when the recorder was already gone, which means capture ended on its own
+// true if capture ended early, needed escalation, or its stop could not be verified
 ryx::Result<bool, std::error_code> stop_capture(const std::filesystem::path& dir);
 ryx::Result<void, platform::FileFault> signal_finish(const std::filesystem::path& dir,
                                                      bool interrupted);

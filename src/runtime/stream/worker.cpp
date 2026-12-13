@@ -1,6 +1,8 @@
 #include "runtime/stream/worker.hpp"
 
+#include "engine/transcription/transcription.hpp"
 #include "engine/transcription/whisper/api.hpp"
+#include "platform/report.hpp"
 #include "runtime/session/session.hpp"
 #include "runtime/stream/job_store.hpp"
 
@@ -26,18 +28,16 @@ std::string_view _attempt_name(Purpose purpose)
   switch (purpose) {
     case Purpose::primary:
       return "primary";
-    case Purpose::seam:
-      return "seam";
-    case Purpose::tail_retry:
-      return "tail recovery";
+    case Purpose::batch:
+      return "full WAV fallback";
     case Purpose::independent:
       return "independent";
     case Purpose::beam:
       return "beam";
     case Purpose::localized:
       return "localized";
-    case Purpose::configured:
-      return "configured prompt";
+    case Purpose::greedy_permissive:
+      return "greedy permissive";
     case Purpose::beam_permissive:
       return "beam permissive";
   }
@@ -76,28 +76,40 @@ std::vector<asr::rolling::Word> _words(const asr::whisper::Context& context)
   return decoded;
 }
 
-// a whisper failure is data for the recovery ladder, and only a cancel stops it.
-// the ladder swallows the status, so it gets reported here, once
-ryx::Result<asr::rolling::Hypothesis, std::error_code>
-_decode(asr::whisper::TranscribeInput input, const asr::rolling::Speech& speech, Purpose purpose)
+using Decoded = ryx::Result<asr::rolling::Hypothesis, std::error_code>;
+
+Decoded _decode(asr::whisper::TranscribeInput input, Purpose purpose)
 {
-  const bool recovery = purpose != Purpose::primary || speech.uncertain || speech.weak;
-  input.no_prompt = recovery && purpose != Purpose::configured;
-  input.deterministic = recovery;
+  input.no_prompt =
+      purpose != Purpose::primary && purpose != Purpose::batch && purpose != Purpose::localized;
+  input.deterministic = input.no_prompt;
   input.beam_search = purpose == Purpose::beam || purpose == Purpose::beam_permissive;
-  input.permissive_no_speech = purpose == Purpose::beam_permissive;
+  input.permissive_no_speech = purpose == Purpose::localized ||
+                               purpose == Purpose::beam_permissive ||
+                               purpose == Purpose::greedy_permissive;
   const auto attempt = _attempt_name(purpose);
-  const auto decoded = _transcribe(input, attempt);
-  if (decoded) {
-    return ryx::ok(asr::rolling::Hypothesis{.words = _words(*input.ctx)});
-  }
-  std::error_code ignored;
-  if (std::filesystem::exists(input.request->cancel_marker_path, ignored)) {
-    return ryx::err(std::make_error_code(std::errc::operation_canceled));
-  }
-  std::clog << "rolling: whisper_full returned " << decoded.error() << " during " << attempt << " ("
-            << input.samples.size() << " samples, model " << input.request->model_path << ")\n";
-  return ryx::ok(asr::rolling::Hypothesis{.words = {}, .inference_failed = true});
+  std::clog << "whisper mode=" << attempt << " prompt=" << !input.no_prompt
+            << " beam=" << input.beam_search << " deterministic=" << input.deterministic
+            << " permissive=" << input.permissive_no_speech << '\n'
+            << std::flush;
+  return ryx::run<"WhisperFullFailed">([&] { return _transcribe(input, attempt); })
+      .ctx(input.request->model_path)
+      .ctx(attempt)
+      .match(
+          [&]() -> Decoded {
+            return ryx::ok(
+                asr::rolling::Hypothesis{.words = _words(*input.ctx),
+                                         .original = asr::whisper::read_output(*input.ctx)});
+          },
+          ryx::on<"WhisperFullFailed">([&](const auto& failure) -> Decoded {
+            std::error_code error;
+            if (std::filesystem::exists(input.request->cancel_marker_path, error)) {
+              return ryx::err(std::make_error_code(std::errc::operation_canceled));
+            }
+            std::clog << '[' << failure.tag() << "] whisper_full status=" << failure.cause
+                      << platform::describe(failure.ctx) << '\n';
+            return ryx::ok(asr::rolling::Hypothesis{.words = {}, .failure = failure.cause});
+          }));
 }
 
 asr::rolling::Speech _undecided()
@@ -113,7 +125,6 @@ private:
   std::string _model_path;
   std::optional<asr::whisper::VadContext> _vad;
   bool _unavailable = false;
-  std::chrono::microseconds _spent{};
 
 public:
   explicit Detector(std::string model_path)
@@ -121,15 +132,9 @@ public:
   {
   }
 
-  // VAD time since the last call, for the per decode timing line
-  std::chrono::microseconds take_spent()
-  {
-    return std::exchange(_spent, {});
-  }
-
   asr::rolling::Speech inspect(std::span<const float> audio)
   {
-    if (std::ranges::all_of(audio, [](float sample) { return sample == 0.0F; })) {
+    if (!_vad && std::ranges::all_of(audio, [](float sample) { return sample == 0.0F; })) {
       return {.end = 0, .seconds = 0.0};
     }
     if (!_vad && !_unavailable) {
@@ -146,24 +151,14 @@ public:
     if (!_vad) {
       return _undecided();
     }
-    const auto started = Clock::now();
     auto observed = asr::whisper::speech_activity(*_vad, audio);
-    const bool primary_failed = !observed;
-    const bool primary_negative = observed && observed->end == 0;
-    if (!observed || observed->end == 0) {
-      observed = asr::whisper::speech_activity(*_vad, audio, asr::whisper::SpeechMode::sensitive);
-    }
-    _spent += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started);
     if (!observed) {
       std::clog << "rolling: VAD gave no answer for " << audio.size() << " samples\n";
       return _undecided();
     }
     return {.end = observed->end,
             .seconds = observed->seconds,
-            .intervals = std::move(observed->intervals),
-            .uncertain = primary_failed && observed->end == 0,
-            .detector_failed = primary_failed && observed->end == 0,
-            .weak = primary_negative && observed->end != 0};
+            .intervals = std::move(observed->intervals)};
   }
 };
 
@@ -210,42 +205,61 @@ ryx::Result<Transcript, asr::rolling::Fault> follow(Live& live)
   std::optional<asr::whisper::Context> context;
   Detector detector(request.vad_model_path);
   JobStore store(live.plan.dir);
-  asr::rolling::Jobs jobs(
-      [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
-          const asr::rolling::Speech& speech, Purpose purpose) {
-        const auto started = Clock::now();
-        auto decoded = _decode({.ctx = &*context,
-                                .request = &request,
-                                .samples = audio,
-                                .use_vad = false,
-                                .permissive_no_speech = false,
-                                .prompt_override = {},
-                                .token_timestamps = true,
-                                .prompt_tokens = prompt},
-                               speech, purpose);
-        std::clog
-            << "rolling: decoded " << audio.size() << " samples in "
-            << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()
-            << " ms, VAD since previous decode: "
-            << std::chrono::duration_cast<std::chrono::milliseconds>(detector.take_spent()).count()
-            << " ms\n"
+  std::clog << "recording=" << request.wav_path << " model=" << request.model_path
+            << " language=" << request.language << " vad=" << request.vad_model_path
+            << " rate=16000 window=400000 stride=320000 prompt_bytes=" << request.prompt.size()
+            << '\n'
             << std::flush;
-        return decoded;
-      },
-      [&](std::span<const float> audio) { return detector.inspect(audio); },
-      [&]() {
-        std::clog << "rolling: loading Whisper model\n" << std::flush;
-        return asr::whisper::load_context(request.model_path)
-            .and_then([&](asr::whisper::Context loaded) {
-              context.emplace(std::move(loaded));
-              return asr::whisper::tokenize_prompt(*context, request.prompt);
-            });
-      },
-      [&](std::uint64_t begin, std::uint64_t end) { return live.wav.read_range(begin, end); },
-      [&](const asr::rolling::Job& job) {
-        return live.wav.sync().and_then([&] { return store.save(job); });
-      },
-      [&](std::uint64_t id) { return store.load(id); });
+  asr::rolling::Jobs jobs(
+      {.decode = [&](asr::rolling::DecodeInput window) -> Decoded {
+         if (!context) {
+           std::clog << "rolling: loading Whisper model\n" << std::flush;
+           auto loaded = ryx::run<"WhisperLoadFailed">(
+                             [&] { return asr::whisper::load_context(request.model_path); })
+                             .ctx(request.model_path)
+                             .match(
+                                 [](asr::whisper::Context& model)
+                                     -> ryx::Result<asr::whisper::Context, std::error_code> {
+                                   return ryx::ok(std::move(model));
+                                 },
+                                 ryx::on<"WhisperLoadFailed">(
+                                     [](const auto& failure)
+                                         -> ryx::Result<asr::whisper::Context, std::error_code> {
+                                       std::clog << platform::render(failure) << '\n';
+                                       return ryx::err(failure.cause);
+                                     }));
+           if (!loaded) {
+             return ryx::err(loaded.error());
+           }
+           context.emplace(*std::move(loaded));
+         }
+         auto input = asr::batch_input(*context, request);
+         input.samples = window.samples;
+         // Internal filtering would load another Silero and remove samples.
+         input.use_vad = false;
+         input.token_timestamps = true;
+         return _decode(input, window.purpose);
+       },
+       .inspect = [&](std::span<const float> audio) { return detector.inspect(audio); },
+       .read =
+           [&](asr::rolling::Range range) { return live.wav.read_range(range.begin, range.end); },
+       .save =
+           [&](const asr::rolling::Job& job) {
+             return ryx::run<"WavSyncFailed">([&] { return live.wav.sync(); })
+                 .next<"ChunkWriteFailed">([&] { return store.save(job); })
+                 .ctx(live.plan.dir / ("chunk-" + std::to_string(job.id) + ".txt"))
+                 .match([]() -> ryx::Result<void, std::error_code> { return ryx::ok(); },
+                        ryx::on<"WavSyncFailed">(
+                            [](const auto& failure) -> ryx::Result<void, std::error_code> {
+                              std::clog << platform::render(failure) << '\n';
+                              return ryx::err(failure.cause);
+                            }),
+                        ryx::on<"ChunkWriteFailed">(
+                            [](const auto& failure) -> ryx::Result<void, std::error_code> {
+                              std::clog << platform::render(failure) << '\n';
+                              return ryx::err(failure.cause);
+                            }));
+           }});
   return live.capture.follow(live.wav, jobs);
 }
 
@@ -258,8 +272,10 @@ ryx::Result<void, platform::FileFault> publish(const Path& dir, const Transcript
                     : platform::write_file(warning, transcript.warning + "\n")
                           .transform_error(platform::at(warning));
   // stream.done goes last, since the controller reads everything once it appears
-  return warned.and_then(
-      [&done] { return platform::write_file(done, "").transform_error(platform::at(done)); });
+  return warned.and_then([&] {
+    return platform::replace_file(done, transcript.review_only ? "review" : "")
+        .transform_error(platform::at(done));
+  });
 }
 
 } // namespace runtime::stream::worker

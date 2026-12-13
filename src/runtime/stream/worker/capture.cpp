@@ -1,12 +1,15 @@
 #include "runtime/stream/worker/capture.hpp"
 
 #include "engine/engine.hpp"
+#include "platform/fs.hpp"
+#include "platform/report.hpp"
 #include "runtime/session/session.hpp"
 #include "runtime/stream/job_store.hpp"
 #include "runtime/stream/stream.hpp"
 
 #include <iostream>
 #include <optional>
+#include <ryx/ryx.hpp>
 #include <thread>
 #include <utility>
 
@@ -47,35 +50,56 @@ ryx::Result<Transcript, rolling::Fault> _finish(const engine::audio::WavFollower
   if (!wav.complete() && warning.empty()) {
     warning = "recording did not reach finalized PCM end";
   }
-  // the transcript only exists once every job is settled
-  std::optional<TranscriptFile> file;
-  const auto here = [&jobs](std::error_code cause) {
-    return _past(jobs, cause);
+  using Outcome = ryx::Result<Transcript, rolling::Fault>;
+  const auto failed = [&](const auto& failure) -> Outcome {
+    auto fault = failure.cause;
+    std::clog << platform::render(failure) << '\n' << std::flush;
+    return ryx::err(fault);
   };
-  return jobs.seal_tail()
-      .and_then([&]() -> ryx::Result<void, rolling::Fault> {
-        // every sample read has to belong to a job, or the transcript has a hole
+  const auto write_failed = [&](const auto& failure) -> Outcome {
+    auto fault = _past(jobs, failure.cause);
+    std::clog << platform::render(failure) << '\n' << std::flush;
+    fault.operation = failure.tag();
+    return ryx::err(fault);
+  };
+  bool complete = false;
+  std::clog << "stop wav_samples=" << wav.samples_read()
+            << " processed_samples=" << jobs.audio_end() << " finalized=" << wav.complete()
+            << " warning=" << warning << '\n'
+            << std::flush;
+  return ryx::run<"TailFailed">([&] { return jobs.seal_tail(); })
+      .next<"SampleCountMismatch">([&]() -> ryx::Result<void, std::error_code> {
         if (jobs.audio_end() != wav.samples_read()) {
-          return ryx::err(_past(jobs, std::make_error_code(std::errc::bad_message)));
+          return ryx::err(std::make_error_code(std::errc::bad_message));
         }
-        return _drain(jobs, dir);
+        return ryx::ok();
       })
-      .and_then([&] {
-        file.emplace(dir / "transcript.txt");
-        return file->opened().transform_error(here);
+      .next<"RecoveryFailed">([&] { return _drain(jobs, dir); })
+      .next<"AssemblyFailed">([&] {
+        return jobs.assemble([&](std::string_view text) { return JobStore(dir).transcript(text); });
       })
-      .and_then([&] {
-        return jobs.assemble([&file](std::string_view text) { return file->append(text); });
+      .next<"CoverageFailed">([&](bool settled) {
+        complete = settled;
+        return JobStore(dir).write_coverage(jobs.count(), jobs.audio_end());
       })
-      .and_then([&](bool complete) {
-        return JobStore(dir).write_coverage(jobs.count(), jobs.audio_end()).transform([&] {
-          if (!complete) {
-            warning += (warning.empty() ? "" : ". ");
-            warning += "unresolved speech or overlap (see chunk records)";
-          }
-          return Transcript{.warning = std::move(warning)};
-        });
-      });
+      .next<"UnresolvedWriteFailed">(
+          [&] { return platform::replace_file(dir / "unresolved.tsv", jobs.unresolved()); })
+      .ctx(dir)
+      .match(
+          [&]() -> Outcome {
+            if (!complete) {
+              warning += warning.empty() ? "" : ". ";
+              warning += "incomplete transcription (see unresolved.tsv and stream.err)";
+            }
+            const bool review = !complete && jobs.review_only();
+            if (review) {
+              warning += ". Unverified text kept in transcript.txt for review";
+            }
+            return ryx::ok(Transcript{.warning = std::move(warning), .review_only = review});
+          },
+          ryx::on<"TailFailed">(failed), ryx::on<"SampleCountMismatch">(write_failed),
+          ryx::on<"RecoveryFailed">(failed), ryx::on<"AssemblyFailed">(failed),
+          ryx::on<"CoverageFailed">(failed), ryx::on<"UnresolvedWriteFailed">(write_failed));
 }
 
 } // namespace
@@ -140,6 +164,15 @@ ryx::Result<Transcript, rolling::Fault> Capture::follow(engine::audio::WavFollow
 {
   const auto& dir = _dir;
   std::string warning;
+  using Clock = std::chrono::steady_clock;
+  auto estimate = std::chrono::milliseconds(500);
+  const auto checkpoint = [&]() -> ryx::Result<void, rolling::Fault> {
+    return JobStore(dir).transcript(jobs.transcript()).transform_error([&](std::error_code cause) {
+      auto fault = _past(jobs, cause);
+      fault.operation = "TranscriptCheckpointFailed";
+      return fault;
+    });
+  };
   while (!session::cancel_requested(dir)) {
     observe(dir);
     const bool finished = std::filesystem::exists(dir / "stream.finish");
@@ -170,24 +203,24 @@ ryx::Result<Transcript, rolling::Fault> Capture::follow(engine::audio::WavFollow
     }
     if (!audio->empty()) {
       const auto before = jobs.count();
-      // Give old recovery jobs one turn after a new primary window, even
-      // if capture is continuously producing data. New work stays moving.
-      auto appended = jobs.append(*audio).and_then([&]() -> ryx::Result<void, rolling::Fault> {
-        if (jobs.count() != before && jobs.pending()) {
-          return jobs.recover_one();
-        }
-        return ryx::ok();
-      });
-      if (!appended) {
+      const auto started = Clock::now();
+      if (auto appended = jobs.append(*audio); !appended) {
         return ryx::err(appended.error());
+      }
+      if (jobs.count() != before) {
+        estimate = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+        if (auto saved = checkpoint(); !saved) {
+          return ryx::err(saved.error());
+        }
       }
       continue;
     }
     if (finished) {
       return _finish(wav, jobs, dir, std::move(warning));
     }
-    if (jobs.pending()) {
-      if (auto recovered = jobs.recover_one(); !recovered) {
+    const auto room = std::chrono::milliseconds(jobs.until_primary() * 1000 / rolling::RATE);
+    if (jobs.pending() && room > estimate) {
+      if (auto recovered = jobs.recover_one().and_then(checkpoint); !recovered) {
         return ryx::err(recovered.error());
       }
       continue;

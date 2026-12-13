@@ -92,13 +92,9 @@ ryx::Result<void, platform::FileFault> conclude(Delivery& delivery)
       return _keep(dir);
     });
   }
-  if (delivery.partial) {
-    engine::notify("partial transcription copied (recording retained)");
-  }
-  else {
-    engine::notify(delivery.config.pipe_to.empty() ? constants::notifications::transcription_copied
-                                                   : constants::notifications::pipe_copied);
-  }
+  const bool piped = !delivery.partial && !delivery.config.pipe_to.empty();
+  engine::notify(piped ? constants::notifications::pipe_copied
+                       : constants::notifications::transcription_copied);
   return delivery.retain ? _keep(dir) : _discard(dir);
 }
 

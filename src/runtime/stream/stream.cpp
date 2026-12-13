@@ -73,9 +73,14 @@ bool _waiting(const Path& dir, const std::optional<pid_t>& pid)
 std::string _warning(const Path& dir)
 {
   auto warning = _first_line(dir / "stream.warning");
+  if (warning.empty() && std::filesystem::exists(dir / "stream.warning")) {
+    warning = "unreadable or empty worker warning";
+  }
   if (std::filesystem::exists(dir / "stream.interrupted")) {
-    warning =
-        warning.empty() ? "recorder exited before stop" : "recorder exited before stop. " + warning;
+    const auto signal = _first_line(dir / "rec.stop");
+    const auto reason = signal.empty() ? std::string("recorder exited before stop")
+                                       : "recorder required signal " + signal + " to stop";
+    warning = warning.empty() ? reason : reason + ". " + warning;
   }
   return warning;
 }
@@ -164,7 +169,14 @@ ryx::Result<bool, std::error_code> stop_capture(const Path& dir)
   if (!recorder) {
     return ryx::ok(true);
   }
-  return engine::stop_recording(*recorder).transform([] { return false; });
+  return engine::stop_recording(*recorder).transform([&](int signal) {
+    const auto saved = platform::write_file(dir / "rec.stop", std::to_string(signal) + "\n");
+    if (!saved) {
+      std::cerr << "[RecorderSignalWriteFailed] " << dir << " signal=" << signal << ' '
+                << platform::describe(saved.error()) << '\n';
+    }
+    return signal != SIGINT || !saved;
+  });
 }
 
 ryx::Result<void, platform::FileFault> signal_finish(const Path& dir, bool interrupted)
@@ -221,7 +233,7 @@ ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> settle(
             return _keep(dir);
           });
         }
-        if (output.empty()) {
+        if (output.empty() || _first_line(dir / "stream.done") == "review") {
           engine::notify(warning.empty() ? "no output"
                                          : "no reliable transcription (recording retained)");
           return _keep(dir);
