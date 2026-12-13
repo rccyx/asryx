@@ -224,29 +224,28 @@ ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> settle(
             warning.empty()
                 ? ryx::Result<void, platform::FileFault>(ryx::ok())
                 : _log(dir, "warning: " + warning + "\n" + session::recorder_error_text(dir));
-        if (!logged) {
-          return ryx::err(logged.error());
-        }
-        if (!output.empty() && engine::transcription::vad::content_units(output) == 0) {
-          engine::notify("no reliable transcription (recording retained)");
-          return _log(dir, "warning: punctuation-only transcript rejected\n").and_then([&dir] {
+        return std::move(logged).and_then([&]() -> Settled {
+          if (!output.empty() && engine::transcription::vad::content_units(output) == 0) {
+            engine::notify("no reliable transcription (recording retained)");
+            return _log(dir, "warning: punctuation-only transcript rejected\n").and_then([&dir] {
+              return _keep(dir);
+            });
+          }
+          if (output.empty() || _first_line(dir / "stream.done") == "review") {
+            engine::notify(warning.empty() ? "no output"
+                                           : "no reliable transcription (recording retained)");
             return _keep(dir);
-          });
-        }
-        if (output.empty() || _first_line(dir / "stream.done") == "review") {
-          engine::notify(warning.empty() ? "no output"
-                                         : "no reliable transcription (recording retained)");
-          return _keep(dir);
-        }
-        return ryx::ok(std::optional<transcription::Delivery>(
-            transcription::Delivery{.dir = dir,
-                                    .output = output,
-                                    .retain = true,
-                                    .partial = !warning.empty(),
-                                    .config = {},
-                                    .clipboard = {},
-                                    .copied = {},
-                                    .pipe_failed = false}));
+          }
+          return ryx::ok(std::optional<transcription::Delivery>(
+              transcription::Delivery{.dir = dir,
+                                      .output = output,
+                                      .retain = true,
+                                      .partial = !warning.empty(),
+                                      .config = {},
+                                      .clipboard = {},
+                                      .copied = {},
+                                      .pipe_failed = false}));
+        });
       });
 }
 

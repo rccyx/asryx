@@ -212,33 +212,30 @@ ryx::Result<Transcript, asr::rolling::Fault> follow(Live& live)
             << std::flush;
   asr::rolling::Jobs jobs(
       {.decode = [&](asr::rolling::DecodeInput window) -> Decoded {
-         if (!context) {
-           std::clog << "rolling: loading Whisper model\n" << std::flush;
-           auto loaded = ryx::run<"WhisperLoadFailed">(
-                             [&] { return asr::whisper::load_context(request.model_path); })
-                             .ctx(request.model_path)
-                             .match(
-                                 [](asr::whisper::Context& model)
-                                     -> ryx::Result<asr::whisper::Context, std::error_code> {
-                                   return ryx::ok(std::move(model));
-                                 },
-                                 ryx::on<"WhisperLoadFailed">(
-                                     [](const auto& failure)
-                                         -> ryx::Result<asr::whisper::Context, std::error_code> {
-                                       std::clog << platform::render(failure) << '\n';
-                                       return ryx::err(failure.cause);
-                                     }));
-           if (!loaded) {
-             return ryx::err(loaded.error());
-           }
-           context.emplace(*std::move(loaded));
-         }
-         auto input = asr::batch_input(*context, request);
-         input.samples = window.samples;
-         // Internal filtering would load another Silero and remove samples.
-         input.use_vad = false;
-         input.token_timestamps = true;
-         return _decode(input, window.purpose);
+         const auto decode = [&] {
+           auto input = asr::batch_input(*context, request);
+           input.samples = window.samples;
+           // Internal filtering would load another Silero and remove samples.
+           input.use_vad = false;
+           input.token_timestamps = true;
+           return _decode(input, window.purpose);
+         };
+         if (context)
+           return decode();
+
+         std::clog << "rolling: loading Whisper model\n" << std::flush;
+         return ryx::run<"WhisperLoadFailed">(
+                    [&] { return asr::whisper::load_context(request.model_path); })
+             .ctx(request.model_path)
+             .match(
+                 [&](asr::whisper::Context& model) {
+                   context.emplace(std::move(model));
+                   return decode();
+                 },
+                 ryx::on<"WhisperLoadFailed">([](const auto& failure) -> Decoded {
+                   std::clog << platform::render(failure) << '\n';
+                   return ryx::err(failure.cause);
+                 }));
        },
        .inspect = [&](std::span<const float> audio) { return detector.inspect(audio); },
        .read =

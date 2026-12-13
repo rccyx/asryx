@@ -173,7 +173,8 @@ ryx::Result<Transcript, rolling::Fault> Capture::follow(engine::audio::WavFollow
       return fault;
     });
   };
-  while (!session::cancel_requested(dir)) {
+  ryx::Result<void, rolling::Fault> progress = ryx::ok();
+  while (progress && !session::cancel_requested(dir)) {
     observe(dir);
     const bool finished = std::filesystem::exists(dir / "stream.finish");
     if (!finished && std::filesystem::exists(dir / "stream.stopping")) {
@@ -204,15 +205,12 @@ ryx::Result<Transcript, rolling::Fault> Capture::follow(engine::audio::WavFollow
     if (!audio->empty()) {
       const auto before = jobs.count();
       const auto started = Clock::now();
-      if (auto appended = jobs.append(*audio); !appended) {
-        return ryx::err(appended.error());
-      }
-      if (jobs.count() != before) {
+      progress = jobs.append(*audio).and_then([&]() -> ryx::Result<void, rolling::Fault> {
+        if (jobs.count() == before)
+          return ryx::ok();
         estimate = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
-        if (auto saved = checkpoint(); !saved) {
-          return ryx::err(saved.error());
-        }
-      }
+        return checkpoint();
+      });
       continue;
     }
     if (finished) {
@@ -220,14 +218,14 @@ ryx::Result<Transcript, rolling::Fault> Capture::follow(engine::audio::WavFollow
     }
     const auto room = std::chrono::milliseconds(jobs.until_primary() * 1000 / rolling::RATE);
     if (jobs.pending() && room > estimate) {
-      if (auto recovered = jobs.recover_one().and_then(checkpoint); !recovered) {
-        return ryx::err(recovered.error());
-      }
+      progress = jobs.recover_one().and_then(checkpoint);
       continue;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
-  return ryx::err(_past(jobs, _cancelled()));
+  return std::move(progress).and_then([&]() -> ryx::Result<Transcript, rolling::Fault> {
+    return ryx::err(_past(jobs, _cancelled()));
+  });
 }
 
 } // namespace runtime::stream::worker
