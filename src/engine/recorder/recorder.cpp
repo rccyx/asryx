@@ -66,13 +66,13 @@ ryx::Result<pid_t, std::error_code> start(const std::string& wav_path, const std
   return platform::spawn_process_background(_command(wav_path), err_path);
 }
 
-ryx::Result<void, std::error_code> stop(pid_t pid)
+ryx::Result<int, std::error_code> stop(pid_t pid)
 {
   // escalate one signal at a time, so a recorder gets the chance to finalize its WAV
   for (const int signal : {SIGINT, SIGTERM, SIGKILL}) {
     auto exited = _signal_and_wait(pid, signal);
     if (!exited || *exited) {
-      return exited.transform([](bool) {});
+      return exited.transform([signal](bool) { return signal; });
     }
   }
 

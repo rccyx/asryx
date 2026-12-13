@@ -13,7 +13,7 @@ ryx::Result<pid_t, std::error_code> start_recording(const std::string& wav_path,
   return recorder::start(wav_path, err_path);
 }
 
-ryx::Result<void, std::error_code> stop_recording(pid_t pid)
+ryx::Result<int, std::error_code> stop_recording(pid_t pid)
 {
   return recorder::stop(pid);
 }

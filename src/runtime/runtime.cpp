@@ -189,7 +189,7 @@ ryx::Result<void, std::error_code> _stop(std::optional<pid_t> recorder)
   if (!recorder) {
     return ryx::ok();
   }
-  return engine::stop_recording(*recorder);
+  return engine::stop_recording(*recorder).transform([](int) {});
 }
 
 Exit _cancel_recording(const Path& dir)

@@ -9,7 +9,7 @@
 namespace engine::recorder {
 
 ryx::Result<pid_t, std::error_code> start(const std::string& wav_path, const std::string& err_path);
-ryx::Result<void, std::error_code> stop(pid_t pid);
+ryx::Result<int, std::error_code> stop(pid_t pid);
 
 } // namespace engine::recorder
 

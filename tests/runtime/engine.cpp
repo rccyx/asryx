@@ -3,6 +3,7 @@
 #include "constants/constants.hpp"
 #include "runtime/context.hpp"
 
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -22,7 +23,7 @@ ryx::Result<pid_t, std::error_code> start_recording(const std::string& wav_path,
   return ryx::ok(state.last_started_pid);
 }
 
-ryx::Result<void, std::error_code> stop_recording(pid_t pid)
+ryx::Result<int, std::error_code> stop_recording(pid_t pid)
 {
   auto& state = runtime_test::state();
   ++state.stop_calls;
@@ -30,7 +31,7 @@ ryx::Result<void, std::error_code> stop_recording(pid_t pid)
   if (!state.stop_result || pid != getpid()) {
     return ryx::err(std::make_error_code(std::errc::timed_out));
   }
-  return ryx::ok();
+  return ryx::ok(SIGINT);
 }
 
 ryx::Result<int, std::error_code> prompt_tokens(const std::string& model_path,

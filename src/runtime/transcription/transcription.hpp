@@ -77,7 +77,8 @@ ryx::Result<std::optional<Delivery>, platform::FileFault> settle(const std::file
 
 inline auto stop_and_transcribe(const std::filesystem::path& dir, pid_t recorder)
 {
-  return ryx::run<"RecorderUnstoppable">([recorder] { return engine::stop_recording(recorder); })
+  return ryx::run<"RecorderUnstoppable">(
+             [recorder] { return engine::stop_recording(recorder).transform([](int) {}); })
       .msg<"the recorder didn't stop, the recording is kept">()
       .next<"StateUnwritable">([dir] { return mark_transcribing(dir); })
       .msg<"couldn't record the transcribing state">()
