@@ -1,288 +1,274 @@
+#include "engine/transcription/rolling/jobs.hpp"
 #include "engine/transcription/rolling/quality.hpp"
 #include "engine/transcription/rolling/reconcile.hpp"
-#include "engine/transcription/rolling/rolling.hpp"
+#include "platform/report.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iostream>
-#include <iterator>
-#include <numeric>
+#include <limits>
 #include <utility>
 
 namespace engine::transcription::rolling {
-
 namespace {
-constexpr auto GUARD = RATE * 3 / 4;
-constexpr auto REPLAY_MARGIN = 2 * RATE;
-constexpr auto RECOVERY_WINDOW = 12 * RATE;
-constexpr auto RECOVERY_OVERLAP = 2 * RATE;
-} // namespace
 
-using namespace recovery;
-
-ryx::Result<Hypothesis, std::error_code>
-Processor::_decode_once(std::span<const float> audio, Speech speech, DecodePurpose purpose)
+struct Attempt
 {
-  const auto prompt = purpose == DecodePurpose::primary && !speech.uncertain && !speech.weak
-                          ? _build_prompt()
-                          : std::vector<std::int32_t>{};
-  auto decoded = _decode(audio, prompt, std::move(speech), purpose);
-  if (decoded) {
-    for (auto& word : decoded->words) {
-      // Whisper's final timestamp is quantized and may extend slightly into
-      // padding. Do not turn a wholly out-of-range word into valid evidence.
-      if (word.begin < audio.size() && word.end > audio.size() && word.end - audio.size() <= GUARD)
-      {
-        word.end = audio.size();
-      }
-    }
-  }
-  return decoded;
+  DecodePurpose purpose;
+  std::uint64_t margin;
+};
+
+constexpr std::array<Attempt, 5> ATTEMPTS{
+    {
+     {DecodePurpose::localized, 2 * RATE},
+     {DecodePurpose::independent, 4 * RATE},
+     {DecodePurpose::beam, 3 * RATE},
+     {DecodePurpose::beam_permissive, RATE},
+     {DecodePurpose::greedy_permissive, 6 * RATE},
+     }
+};
+
+Range _context(Range target, std::uint64_t margin)
+{
+  margin = std::min(margin, (LIMIT - (target.end - target.begin)) / 2);
+  return {target.begin - std::min(target.begin, margin), target.end + margin};
 }
 
-ryx::Result<Words, std::error_code> Processor::_decode_words(std::span<const float> audio,
-                                                             std::uint64_t base,
-                                                             const Speech& speech,
-                                                             DecodePurpose purpose)
+std::string_view _rejection(const Speech& activity, std::span<const Word> local)
 {
-  if (_prepare) {
-    auto prompt = _prepare();
-    if (!prompt) {
-      return ryx::err(prompt.error());
+  if (activity.uncertain || activity.intervals.empty()) {
+    return "no reliable VAD evidence";
+  }
+  const auto text = text_of(local);
+  if (vad::content_units(text) == 0) {
+    return text.empty() ? "empty target" : "punctuation only";
+  }
+  if (looping(local)) {
+    return "repetition";
+  }
+  if (vad::looks_suspicious(text, activity.seconds)) {
+    return "too little text for detected speech";
+  }
+  if (low_confidence(local)) {
+    return "low confidence";
+  }
+  return {};
+}
+
+std::string_view _check(const Issue& issue, const Speech& activity, std::span<const Word> words)
+{
+  const auto local = within(words, issue.target);
+  if (const auto reason = _rejection(activity, local); !reason.empty()) {
+    return reason;
+  }
+  for (auto interval : activity.intervals) {
+    if (interval.end - interval.begin < RATE / 5 && activity.seconds > 1.0) {
+      continue;
     }
-    _base_prompt = *std::move(prompt);
-    _prepare = {};
-  }
-  // cancellation propagates. a failed inference is retried through the same
-  // bounded cascade as an invalid hypothesis
-  bool inference_failed = false;
-  const auto attempt = [&](std::span<const float> part, const Speech& activity,
-                           DecodePurpose mode) {
-    return _decode_once(part, activity, mode).transform([&](Hypothesis decoded) {
-      inference_failed = inference_failed || decoded.inference_failed;
-      return std::move(decoded.words);
-    });
-  };
-  auto decoded_primary = attempt(audio, speech, purpose);
-  if (!decoded_primary) {
-    return decoded_primary;
-  }
-  auto primary = *std::move(decoded_primary);
-  const auto accept = [&](Words words) {
-    _offset(words, base);
-    return ryx::ok(std::move(words));
-  };
-  const auto quality = _quality(primary, speech, audio.size());
-  if (!speech.uncertain && quality.valid()) {
-    return accept(std::move(primary));
-  }
-  // Sensitive-only speech evidence does not justify a recovery cascade.
-  // A valid first result is accepted above. All other audio remains retained.
-  if (speech.weak) {
-    if (inference_failed || vad::content_units(_text(primary)) != 0) {
-      _mark_unresolved(base, base + audio.size());
+    interval.begin += issue.target.begin;
+    interval.end += issue.target.begin;
+    if (!covers(local, interval)) {
+      std::clog << "uncovered job=" << issue.job << " samples=" << interval.begin << ".."
+                << interval.end << '\n';
+      return "uncovered speech";
     }
-    return ryx::ok(Words{});
   }
-  // Two negative detectors plus an empty lexical hypothesis are evidence of
-  // likely silence, not a proof. The original PCM is retained regardless.
-  if (speech.uncertain && !speech.detector_failed && !inference_failed && audio.size() < RATE &&
-      _text(primary).empty())
+  return {};
+}
+
+} // namespace
+
+bool Jobs::_repair(const Issue& issue, std::span<const Word> candidate)
+{
+  const auto id = issue.job;
+  auto& job = _jobs[id];
+  const auto reject = [id](std::string_view reason) {
+    std::clog << "retain previous job=" << id << " reason=" << reason << '\n';
+    return false;
+  };
+  const auto activity = _activity(issue.target);
+  if (const auto reason = _check(issue, activity, candidate); !reason.empty()) {
+    return reject(reason);
+  }
+  if (issue.reason == "boundary") {
+    if (!_joins[id].disputed) {
+      return true;
+    }
+    const auto joined = reconcile({_jobs[id - 1], job}, candidate);
+    if (joined.disputed ||
+        joined.trim_left + _joins[id - 1].skip_right > _jobs[id - 1].words.size() ||
+        (id + 1 < count() && joined.skip_right + _joins[id + 1].trim_left > job.words.size()))
+    {
+      return reject(joined.disputed ? "ambiguous alignment" : "adjacent join conflict");
+    }
+    std::clog << "join repaired job=" << id << " trim_left=" << joined.trim_left
+              << " skip_right=" << joined.skip_right << " bridge=" << text_of(joined.bridge)
+              << '\n';
+    _joins[id] = joined;
+    return true;
+  }
+  Job proposal = job;
+  const auto local = within(candidate, {job.begin, job.end});
+  const bool gap = issue.reason == "speech_gap" || issue.reason == "overlap_only";
+  if (gap) {
+    if (!insert_passage(proposal, local)) {
+      return reject("cannot place new words without losing existing text");
+    }
+  }
+  else {
+    // A hallucinated window must not require its replacement to repeat the hallucination.
+    proposal.words.assign(local.begin(), local.end());
+  }
+  for (auto& word : proposal.words) {
+    word.begin = std::clamp(word.begin, job.begin, job.end);
+    word.end = std::clamp(word.end, word.begin, job.end);
+  }
+  if (const auto reason = _check(issue, activity, proposal.words); !reason.empty()) {
+    return reject(reason);
+  }
+  if (issue.reason == "overlap_only" && repeats_tail({_jobs[id - 1], proposal})) {
+    return reject("still only overlap");
+  }
+  if (issue.reason == "speech_gap" &&
+      vad::content_units(text_of(proposal.words)) <= vad::content_units(text_of(job.words)))
   {
-    return ryx::ok(Words{});
+    return reject("no new words for gap");
   }
+  job.words = std::move(proposal.words);
+  std::clog << "updated job=" << id << " text=" << text_of(job.words) << '\n';
+  return true;
+}
 
-  std::clog << "rolling: suspicious output at samples " << base << ".." << base + audio.size()
-            << ", recovering without context\n";
-  // If timestamps locate one small omission, repair that region first instead
-  // of retranscribing the full window. The merged candidate must pass again.
-  if (!speech.uncertain && quality.lexical && quality.gaps.size() == 1) {
-    const auto& gap = quality.gaps.front();
-    const auto begin = gap.begin > REPLAY_MARGIN ? gap.begin - REPLAY_MARGIN : 0;
-    const auto end = std::min<std::uint64_t>(audio.size(), gap.end + REPLAY_MARGIN);
-    if (end - begin <= RECOVERY_WINDOW && end - begin < audio.size()) {
-      const auto activity = _clip_activity(speech, begin, end);
-      const auto part = audio.subspan(begin, end - begin);
-      auto local = attempt(part, activity, DecodePurpose::localized);
-      if (!local) {
-        return local;
-      }
-      if (!_valid(*local, activity, part.size())) {
-        auto beam = attempt(part, activity, DecodePurpose::beam);
-        if (!beam) {
-          return beam;
-        }
-        local = std::move(beam);
-      }
-      if (_valid(*local, activity, part.size())) {
-        _offset(*local, begin);
-        auto repaired = reconcile(primary, *local, std::midpoint(gap.begin, gap.end), end);
-        if (!repaired.unresolved && !repaired.unverified_extent &&
-            _valid(repaired.words, speech, audio.size()))
-        {
-          return accept(std::move(repaired.words));
-        }
-      }
-    }
+void Jobs::_settle(Issue& issue)
+{
+  issue.resolved = true;
+  issue.candidates.clear();
+  if (issue.reason == "boundary") {
+    return;
   }
-  // Seam, tail and localized decodes already use deterministic prompt-free
-  // greedy inference. Repeating the same configuration cannot recover speech.
-  Words independent;
-  if (purpose == DecodePurpose::primary) {
-    auto retry = attempt(audio, speech, DecodePurpose::independent);
-    if (!retry) {
-      return retry;
-    }
-    independent = *std::move(retry);
+  const auto id = issue.job;
+  if (id && issue.target.begin < _jobs[id - 1].end) {
+    _join(id);
   }
-  else {
-    independent = primary;
+  if (id + 1 < count() && issue.target.end > _jobs[id + 1].begin) {
+    _join(id + 1);
   }
-  if (speech.uncertain) {
-    // Agreement between two decodes of the same model is not independent
-    // acoustic evidence. Re-inspect a smaller acoustic region before trusting
-    // text that contradicts both VAD passes. Otherwise preserve the WAV only.
-    if (_valid(primary, speech, audio.size()) && _valid(independent, speech, audio.size()) &&
-        _text(primary) == _text(independent))
-    {
-      const auto first = std::ranges::min_element(independent, {}, &Word::begin)->begin;
-      const auto last = std::ranges::max_element(independent, {}, &Word::end)->end;
-      const auto begin = first > RATE ? first - RATE : 0;
-      const auto end = std::min<std::uint64_t>(audio.size(), last + RATE);
-      if (end > begin && end - begin < audio.size()) {
-        const auto part = audio.subspan(begin, end - begin);
-        auto activity = _inspect(part);
-        if (activity.end != 0 && !activity.uncertain) {
-          auto local = attempt(part, activity, DecodePurpose::beam);
-          if (!local) {
-            return local;
-          }
-          if (_valid(*local, activity, part.size())) {
-            _mark_unresolved(base, base + audio.size());
-            _offset(*local, begin);
-            return accept(*std::move(local));
-          }
-        }
-      }
-    }
-    if (speech.detector_failed || inference_failed || vad::content_units(_text(primary)) != 0 ||
-        vad::content_units(_text(independent)) != 0)
-    {
-      _mark_unresolved(base, base + audio.size());
-    }
-    return ryx::ok(Words{});
-  }
-  if (_valid(independent, speech, audio.size())) {
-    return accept(std::move(independent));
-  }
+}
 
-  // Recover small acoustic windows only after the cheap primary and context-free
-  // attempts fail. Preserve overlap and reject unresolved reconciliation.
-  if (audio.size() > RECOVERY_WINDOW) {
-    Words recovered;
-    std::uint64_t previous_end = 0;
-    bool valid = true;
-    bool previous_valid = false;
-    for (std::uint64_t begin = 0; begin < audio.size();) {
-      const auto end = std::min<std::uint64_t>(audio.size(), begin + RECOVERY_WINDOW);
-      const auto part = audio.subspan(begin, end - begin);
-      auto activity = _inspect(part);
-      // A positive original interval cannot disappear merely because the
-      // local VAD run missed it. Carry the original evidence into recovery.
-      for (const auto& interval : speech.intervals) {
-        const auto left = std::max(interval.begin, begin);
-        const auto right = std::min(interval.end, end);
-        if (right <= left) {
-          continue;
-        }
-        activity.intervals.push_back({left - begin, right - begin});
-      }
-      std::ranges::sort(activity.intervals, {}, &vad::Interval::begin);
-      std::vector<vad::Interval> combined;
-      for (const auto& interval : activity.intervals) {
-        if (!combined.empty() && interval.begin <= combined.back().end) {
-          combined.back().end = std::max(combined.back().end, interval.end);
-        }
-        else {
-          combined.push_back(interval);
-        }
-      }
-      activity.intervals = std::move(combined);
-      if (!activity.intervals.empty()) {
-        activity.end = activity.intervals.back().end;
-        activity.seconds = 0;
-        activity.uncertain = false;
-        for (const auto& interval : activity.intervals) {
-          activity.seconds += static_cast<double>(interval.end - interval.begin) / RATE;
-        }
-      }
-      bool current_valid = false;
-      if (activity.end != 0 || activity.uncertain) {
-        auto local = attempt(part, activity, DecodePurpose::localized);
-        if (!local) {
-          return local;
-        }
-        if (!_valid(*local, activity, part.size())) {
-          auto beam = attempt(part, activity, DecodePurpose::beam);
-          if (!beam) {
-            return beam;
-          }
-          local = std::move(beam);
-        }
-        if (!_valid(*local, activity, part.size()) || activity.uncertain) {
-          valid = false;
-          _mark_unresolved(base + begin, base + end);
-        }
-        else {
-          current_valid = true;
-          _offset(*local, begin);
-          if (!previous_valid || recovered.empty()) {
-            // Keep earlier valid regions even if an intervening decode failed.
-            recovered.insert(recovered.end(), std::make_move_iterator(local->begin()),
-                             std::make_move_iterator(local->end()));
-          }
-          else {
-            auto merged =
-                reconcile(recovered, *local, std::midpoint(begin, previous_end), previous_end);
-            if (merged.unresolved || merged.unverified_extent) {
-              valid = false;
-              _mark_unresolved(base + begin, base + previous_end, false);
-              _ambiguous = _ambiguous || merged.unresolved;
-              _unverified_extent = _unverified_extent || merged.unverified_extent;
-            }
-            recovered = std::move(merged.words);
-          }
-        }
-      }
-      previous_valid = current_valid;
-      previous_end = end;
-      if (end == audio.size()) {
-        break;
-      }
-      begin = end - RECOVERY_OVERLAP;
+ryx::Result<void, Fault> Jobs::recover_one()
+{
+  if (_retry.empty()) {
+    return ryx::ok();
+  }
+  const auto index = _retry.front();
+  auto& issue = _issues[index];
+  const auto attempt = ATTEMPTS[issue.attempts];
+  auto audio = _context(issue.target, attempt.margin);
+  audio.end = std::min(audio.end, audio_end());
+  const auto id = issue.job;
+  std::clog << "recovery job=" << id << " reason=" << issue.reason
+            << " attempt=" << issue.attempts + 1 << " target=" << issue.target.begin << ".."
+            << issue.target.end << '\n'
+            << std::flush;
+  auto samples = _session.read(audio);
+  if (!samples || samples->size() != audio.end - audio.begin) {
+    const auto cause = samples ? std::make_error_code(std::errc::bad_message) : samples.error();
+    const Fault fault{id, audio.begin, audio.end, cause, "read recovery WAV"};
+    std::clog << "[RecoveryReadFailed] " << describe(fault)
+              << " received=" << (samples ? samples->size() : 0) << '\n'
+              << std::flush;
+    _retry.pop_front();
+    if (++_issues[index].attempts < ATTEMPTS.size()) {
+      _retry.push_back(index);
     }
-    if (valid && _valid(recovered, speech, audio.size())) {
-      return accept(std::move(recovered));
-    }
-    if (!recovered.empty()) {
-      if (valid) {
-        _mark_unresolved(base, base + audio.size());
+    return ryx::ok();
+  }
+  auto decoded = _infer({*samples, audio, attempt.purpose}, id);
+  if (!decoded) {
+    return ryx::err(decoded.error());
+  }
+  ++issue.attempts;
+  if (!decoded->failure) {
+    if (issue.reason == "boundary") {
+      if (_repair(issue, decoded->words)) {
+        _settle(issue);
       }
-      return accept(std::move(recovered));
+    }
+    else if (const auto reason = _check(issue, _activity(issue.target), decoded->words);
+             !reason.empty())
+    {
+      std::clog << "rejected job=" << id << " attempt=" << issue.attempts << " reason=" << reason
+                << '\n';
+    }
+    else {
+      issue.candidates.push_back(std::move(decoded->words));
+      std::clog << "candidate job=" << id << " attempt=" << issue.attempts
+                << " candidate=" << issue.candidates.size() << '\n';
+      const auto winner = consensus(issue);
+      if (winner) {
+        std::clog << "consensus job=" << id << " selected_candidate=" << *winner + 1 << '\n';
+        if (_repair(issue, issue.candidates[*winner])) {
+          _settle(issue);
+        }
+      }
+      else if (issue.attempts == ATTEMPTS.size()) {
+        std::clog << "no consensus job=" << id << " candidates=" << issue.candidates.size() << '\n';
+      }
     }
   }
-  else {
-    auto beam = attempt(audio, speech, DecodePurpose::beam);
-    if (!beam) {
-      return beam;
+  _retry.pop_front();
+  if (!issue.resolved && issue.attempts < ATTEMPTS.size()) {
+    _retry.push_back(index);
+  }
+  std::clog << "recovery job=" << id << " reason=" << issue.reason << " resolved=" << issue.resolved
+            << " attempt=" << issue.attempts << '\n'
+            << std::flush;
+  _jobs[id].attempt = std::max(_jobs[id].attempt, 1 + issue.attempts);
+  return _save(id);
+}
+
+ryx::Result<void, Fault> Jobs::_fallback()
+{
+  const Range all{0, audio_end()};
+  if (all.end > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+    return ryx::err(Fault{count(), 0, all.end, std::make_error_code(std::errc::value_too_large),
+                          "whole WAV exceeds whisper_full input limit"});
+  }
+  std::vector<float> samples;
+  samples.reserve(all.end);
+  for (std::uint64_t begin = 0; begin < all.end; begin += LIMIT) {
+    const auto end = std::min(all.end, begin + LIMIT);
+    auto part = _session.read({begin, end});
+    if (!part || part->size() != end - begin) {
+      const auto cause = part ? std::make_error_code(std::errc::bad_message) : part.error();
+      return ryx::err(Fault{count(), begin, end, cause, "read batch WAV"});
     }
-    if (_valid(*beam, speech, audio.size())) {
-      return accept(*std::move(beam));
+    samples.insert(samples.end(), part->begin(), part->end());
+  }
+  auto batch = _infer({samples, all, DecodePurpose::batch}, count());
+  if (!batch) {
+    return ryx::err(batch.error());
+  }
+  if (batch->failure) {
+    return ryx::ok();
+  }
+  const auto outstanding = _issues.size();
+  for (std::size_t i = 0; i < outstanding; ++i) {
+    auto& issue = _issues[i];
+    if (!issue.recoverable()) {
+      continue;
+    }
+    const auto context = _context(issue.target, 4 * RATE);
+    if (_repair(issue, within(batch->words, context))) {
+      _settle(issue);
+    }
+    std::clog << "batch job=" << issue.job << " reason=" << issue.reason
+              << " resolved=" << issue.resolved << '\n';
+    if (auto saved = _save(issue.job); !saved) {
+      return saved;
     }
   }
-  if (purpose != DecodePurpose::seam) {
-    _mark_unresolved(base, base + audio.size());
-  }
-  return ryx::ok(Words{});
+  return ryx::ok();
 }
 
 } // namespace engine::transcription::rolling

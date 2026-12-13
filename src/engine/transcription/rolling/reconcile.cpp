@@ -1,288 +1,263 @@
 #include "engine/transcription/rolling/reconcile.hpp"
 
+#include "engine/transcription/rolling/quality.hpp"
+
 #include <algorithm>
-#include <cctype>
-#include <iterator>
-#include <map>
-#include <numeric>
-#include <utility>
 
 namespace engine::transcription::rolling {
-
 namespace {
 
-struct AlignmentWord
+using View = std::span<const Word>;
+
+struct Anchor
 {
-  const Word* word;
-  std::string_view normalized;
+  std::size_t original;
+  std::size_t replay;
 };
 
-constexpr std::uint64_t TOLERANCE = RATE * 3 / 4;
-
-std::uint64_t _distance(std::uint64_t left, std::uint64_t right)
+bool _same(const Word& a, const Word& b)
 {
-  return left > right ? left - right : right - left;
+  constexpr auto DRIFT = RATE * 2;
+  if (a.end + DRIFT < b.begin || b.end + DRIFT < a.begin) {
+    return false;
+  }
+  const auto key = word_key(a);
+  return !key.empty() && key == word_key(b);
 }
 
-std::string _normalize(std::string_view text)
+// Count every occurrence, including overlapping repeats.
+bool _unique(View words, View phrase)
 {
-  const auto letter = [](char ch) {
-    const auto byte = static_cast<unsigned char>(ch);
-    return std::isalnum(byte) != 0 || byte >= 0x80U;
-  };
-  while (!text.empty() && !letter(text.front())) {
-    text.remove_prefix(1);
+  bool found = false;
+  for (std::size_t i = 0; i + phrase.size() <= words.size(); ++i) {
+    if (std::ranges::equal(words.subspan(i, phrase.size()), phrase,
+                           [](const Word& a, const Word& b) { return word_key(a) == word_key(b); }))
+    {
+      if (found) {
+        return false;
+      }
+      found = true;
+    }
   }
-  while (!text.empty() && !letter(text.back())) {
-    text.remove_suffix(1);
-  }
-  std::string normalized(text);
-  std::ranges::transform(normalized, normalized.begin(), [](char ch) {
-    return static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  });
-  return normalized;
+  return found;
 }
 
-std::vector<std::string> _normalize_words(std::span<const Word> words)
+bool _distinct(View phrase)
 {
-  std::vector<std::string> normalized;
-  normalized.reserve(words.size());
-  std::ranges::transform(words, std::back_inserter(normalized), _normalize, &Word::text);
-  return normalized;
+  return phrase.size() >= 2 && std::ranges::any_of(phrase, [&](const Word& word) {
+           return word_key(word) != word_key(phrase.front());
+         });
 }
 
-std::int64_t _weight(const AlignmentWord& left, const AlignmentWord& right, std::uint64_t tolerance,
-                     std::int64_t shift)
+std::optional<Anchor> _anchor(View original, View replay)
 {
-  const auto& old = *left.word;
-  const auto& next = *right.word;
-  const auto extent_guard = shift == 0 ? tolerance : 2 * TOLERANCE;
-  if (old.begin > next.end + extent_guard || next.begin > old.end + extent_guard) {
-    return 0;
-  }
-  const auto left_mid = static_cast<std::int64_t>(std::midpoint(old.begin, old.end));
-  const auto right_mid = static_cast<std::int64_t>(std::midpoint(next.begin, next.end));
-  const auto distance = old.timed && next.timed
-                            ? static_cast<std::uint64_t>(std::abs(left_mid - right_mid - shift))
-                            : 0;
-  if (distance > tolerance) {
-    return 0;
-  }
-  if (old.text != next.text && (left.normalized.empty() || left.normalized != right.normalized)) {
-    return 0;
-  }
-  return static_cast<std::int64_t>(1'000'000 - distance);
-}
-
-using Match = std::pair<std::size_t, std::size_t>;
-
-// match acoustic occurrences in order, since a gap can represent an insertion,
-// omission, or substitution, a matching anchor does not authorize deleting it.
-std::vector<Match> _align(std::span<const Word> old, std::span<const Word> next)
-{
-  if (old.empty() || next.empty()) {
-    return {};
-  }
-  const auto left = _normalize_words(old);
-  const auto right = _normalize_words(next);
-  std::map<std::string_view, std::size_t> left_counts;
-  std::map<std::string_view, std::size_t> right_counts;
-  for (const auto& word : left) {
-    ++left_counts[word];
-  }
-  for (const auto& word : right) {
-    ++right_counts[word];
-  }
-  std::vector<bool> unique_left(left.size());
-  std::vector<bool> unique_right(right.size());
-  std::ranges::transform(left, unique_left.begin(), [&left_counts](const auto& word) {
-    return left_counts.at(word) == 1 && !word.empty();
-  });
-  std::ranges::transform(right, unique_right.begin(), [&right_counts](const auto& word) {
-    return right_counts.at(word) == 1 && !word.empty();
-  });
-  // Estimate a shared timestamp drift from matching, duration-consistent
-  // anchors. A single match cannot establish an offset, especially when the
-  // speaker repeats a word. Keep the original timestamps for output.
-  constexpr auto bin = static_cast<std::int64_t>(RATE / 20);
-  std::map<std::int64_t, unsigned> offsets;
-  for (std::size_t i = 0; i < old.size(); ++i) {
-    for (std::size_t j = 0; j < next.size(); ++j) {
-      if (left[i].empty() || left[i] != right[j] || !old[i].timed || !next[j].timed ||
-          _distance(old[i].end - old[i].begin, next[j].end - next[j].begin) > RATE / 5)
+  // Search for a distinctive phrase, in the order supplied by the decoder.
+  for (std::size_t i = 0; i + 1 < original.size(); ++i) {
+    for (std::size_t j = 0; j + 1 < replay.size(); ++j) {
+      const auto a = original.subspan(i, 2);
+      const auto b = replay.subspan(j, 2);
+      if (std::ranges::equal(a, b, _same) && _distinct(a) && _unique(original, a) &&
+          _unique(replay, b))
       {
-        continue;
-      }
-      const auto delta = static_cast<std::int64_t>(std::midpoint(old[i].begin, old[i].end)) -
-                         static_cast<std::int64_t>(std::midpoint(next[j].begin, next[j].end));
-      if (std::abs(delta) <= static_cast<std::int64_t>(2 * TOLERANCE)) {
-        const auto bucket = (delta + (delta >= 0 ? bin / 2 : -bin / 2)) / bin;
-        ++offsets[bucket];
+        return Anchor{i, j};
       }
     }
   }
-  std::int64_t shift = 0;
-  unsigned support = 1;
-  bool tied = false;
-  for (const auto& [bucket, count] : offsets) {
-    if (count > support) {
-      shift = bucket * bin;
-      support = count;
-      tied = false;
-    }
-    else if (count == support) {
-      tied = true;
-    }
-  }
-  if (tied || support < 2 || left_counts.size() < 2 || right_counts.size() < 2) {
-    shift = 0;
-  }
-  const auto weight_at = [&](std::size_t i, std::size_t j) {
-    // A unique lexical anchor can tolerate more timestamp drift. Repeated
-    // words use the narrow guard so adjacent occurrences remain distinct.
-    const auto tolerance = unique_left[i] && unique_right[j] ? 2 * TOLERANCE : TOLERANCE;
-    return _weight({.word = &old[i], .normalized = left[i]},
-                   {.word = &next[j], .normalized = right[j]}, tolerance, shift);
-  };
-  const auto stride = next.size() + 1;
-  std::vector<std::int64_t> scores((old.size() + 1) * stride);
-  const auto score = [&](std::size_t i, std::size_t j) -> std::int64_t& {
-    return scores[(i * stride) + j];
-  };
-  for (std::size_t i = old.size(); i-- > 0;) {
-    for (std::size_t j = next.size(); j-- > 0;) {
-      score(i, j) = std::max(score(i + 1, j), score(i, j + 1));
-      if (const auto weight = weight_at(i, j); weight != 0) {
-        score(i, j) = std::max(score(i, j), weight + score(i + 1, j + 1));
-      }
-    }
-  }
-  std::vector<Match> matches;
-  for (std::size_t i = 0, j = 0; i < old.size() && j < next.size();) {
-    if (const auto weight = weight_at(i, j); weight != 0) {
-      if (score(i, j) == weight + score(i + 1, j + 1)) {
-        matches.emplace_back(i++, j++);
-        continue;
-      }
-    }
-    if (score(i + 1, j) >= score(i, j + 1)) {
-      ++i;
-    }
-    else {
-      ++j;
-    }
-  }
-  return matches;
+  return std::nullopt;
 }
 
-void _append(std::vector<Word>& out, std::span<const Word> words)
+bool _preserves(View original, View replay)
 {
-  out.insert(out.end(), words.begin(), words.end());
-}
-
-void _gap(Reconciliation& result, std::span<const Word> old, std::span<const Word> next,
-          std::uint64_t middle, std::uint64_t previous_end, std::span<const Word> replay)
-{
-  while (!old.empty() && !next.empty()) {
-    // preserve unmatched words whose acoustic intervals are distinct.
-    if (old.front().end <= next.front().begin) {
-      result.words.push_back(old.front());
-      old = old.subspan(1);
+  for (const auto& word : original) {
+    if (word_key(word).empty()) {
       continue;
     }
-    if (next.front().end <= old.front().begin) {
-      result.words.push_back(next.front());
-      next = next.subspan(1);
-      continue;
+    const auto found =
+        std::ranges::find_if(replay, [&](const Word& next) { return _same(word, next); });
+    if (found == replay.end()) {
+      return false;
     }
-
-    // competing hypotheses for the same interval, possibly different word
-    // counts. Keep one complete hypothesis rather than splicing its words.
-    result.ambiguous = true;
-    const auto begin = std::min(old.front().begin, next.front().begin);
-    auto end = std::max(old.front().end, next.front().end);
-    std::size_t i = 1;
-    std::size_t j = 1;
-    while ((i < old.size() && old[i].begin < end) || (j < next.size() && next[j].begin < end)) {
-      if (i < old.size() && old[i].begin < end) {
-        end = std::max(end, old[i++].end);
-      }
-      if (j < next.size() && next[j].begin < end) {
-        end = std::max(end, next[j++].end);
-      }
-    }
-
-    const auto left = old.first(i);
-    const auto right = next.first(j);
-    const auto left_matches = _align(left, replay).size();
-    const auto right_matches = _align(right, replay).size();
-    // compare the fraction supported by a boundary re-decode. Without
-    // agreement prefer the hypothesis with greater acoustic margin.
-    const auto left_support = left_matches * right.size();
-    const auto right_support = right_matches * left.size();
-    result.unresolved = result.unresolved || left_support == right_support;
-    const bool use_left = left_support == right_support ? std::midpoint(begin, end) < middle
-                                                        : left_support > right_support;
-    // The older decode cannot refute words whose extent reaches audio it
-    // never saw. Coarse segment timestamps can otherwise make the entire
-    // newer tail look like a single conflicting overlap.
-    const bool crosses_end = std::ranges::any_of(
-        right, [previous_end](const Word& word) { return word.end > previous_end; });
-    if (crosses_end && left_support >= right_support) {
-      result.unverified_extent = true;
-      result.unresolved = true;
-    }
-    _append(result.words, use_left && !crosses_end ? left : right);
-    old = old.subspan(i);
-    next = next.subspan(j);
+    replay = replay.subspan(static_cast<std::size_t>(found - replay.begin()) + 1);
   }
-  _append(result.words, old);
-  _append(result.words, next);
+  return true;
 }
 
-} // namespace
-
-Reconciliation reconcile(std::span<const Word> previous, std::span<const Word> current,
-                         std::uint64_t middle, std::uint64_t previous_end,
-                         std::span<const Word> replay)
+// Detect a deletion between matching words, including a lost repetition.
+// A different reading at the same position is fine.
+bool _omits(View source, View replay)
 {
-  Reconciliation result;
-  result.words.reserve(previous.size() + current.size());
-  const auto matches = _align(previous, current);
-  std::size_t i = 0;
-  std::size_t j = 0;
-  for (const auto& [left, right] : matches) {
-    _gap(result, previous.subspan(i, left - i), current.subspan(j, right - j), middle, previous_end,
-         replay);
-    const auto& a = previous[left];
-    const auto& b = current[right];
-    result.words.push_back(!b.timed || (a.timed && std::midpoint(a.begin, a.end) < middle) ? a : b);
-    i = left + 1;
-    j = right + 1;
+  if (source.size() > replay.size()) {
+    return true;
   }
-  _gap(result, previous.subspan(i), current.subspan(j), middle, previous_end, replay);
-  return result;
-}
-
-bool has_new_words(std::span<const Word> previous, std::span<const Word> current,
-                   std::uint64_t previous_end)
-{
-  const auto matches = _align(previous, current);
-  std::size_t cursor = 0;
-  for (std::size_t j = 0; j < current.size(); ++j) {
-    if (cursor < matches.size() && matches[cursor].second == j) {
-      ++cursor;
+  for (std::size_t i = 0; i + 2 < source.size(); ++i) {
+    const auto pair = source.subspan(i, 2);
+    if (!_unique(source, pair)) {
       continue;
     }
-    const auto& word = current[j];
-    if (vad::content_units(word.text) == 0 || word.end <= previous_end) {
+    const auto at = std::ranges::search(replay, pair, _same);
+    if (at.empty() || !_unique(replay, pair)) {
       continue;
     }
-    if (!word.timed || word.begin >= previous_end || word.end - previous_end >= TOLERANCE) {
+    const auto rest = replay.subspan(static_cast<std::size_t>(at.end() - replay.begin()));
+    const auto old = source.subspan(i + 2);
+    if (rest.size() >= 2 && !_same(old.front(), rest.front()) && _anchor(old, rest.first(2))) {
       return true;
     }
   }
   return false;
+}
+
+Join _bridge(Boundary boundary, View replay)
+{
+  const View left = boundary.left.words;
+  const View right = boundary.right.words;
+  const auto start = _anchor(left, replay);
+  if (!start) {
+    return {.disputed = true};
+  }
+  const auto tail = replay.subspan(start->replay);
+  std::optional<Anchor> finish;
+  for (std::size_t n = right.size(); n >= 2; --n) {
+    const auto phrase = right.subspan(n - 2, 2);
+    if (auto match = _anchor(phrase, tail); match && _unique(right, phrase)) {
+      finish = Anchor{n - 2, match->replay};
+      break;
+    }
+  }
+  if (!finish) {
+    return {.disputed = true};
+  }
+  const auto passage = tail.first(finish->replay + 2);
+  const auto replaced = left.subspan(start->original);
+  const auto skipped = right.first(finish->original + 2);
+  if (_omits(replaced, passage) || _omits(skipped, passage)) {
+    return {.disputed = true};
+  }
+  return {.trim_left = replaced.size(),
+          .skip_right = skipped.size(),
+          .bridge = Words(passage.begin(), passage.end())};
+}
+
+} // namespace
+
+bool repeats_tail(Boundary boundary)
+{
+  const View left = boundary.left.words;
+  auto right = View(boundary.right.words);
+  while (!right.empty() && vad::content_units(right.back().text) == 0) {
+    right = right.first(right.size() - 1);
+  }
+  return !right.empty() && right.size() <= left.size() &&
+         std::ranges::equal(left.last(right.size()), right, _same);
+}
+
+Join reconcile(Boundary boundary, View replay)
+{
+  const View left = boundary.left.words;
+  const View right = boundary.right.words;
+  if (left.empty() || right.empty()) {
+    return {};
+  }
+  if (left.back().end <= right.front().begin && !_same(left.back(), right.front())) {
+    // Keep both occurrences when the complete phrases are disjoint.
+    return {};
+  }
+  if (!replay.empty()) {
+    return _bridge(boundary, replay);
+  }
+  const Range overlap{boundary.right.begin, boundary.left.end};
+  const auto limit = std::min(left.size(), right.size());
+  for (auto n = limit; n >= 2; --n) {
+    const auto phrase = right.first(n);
+    if (left[left.size() - n].end + RATE < overlap.begin ||
+        phrase.back().begin > overlap.end + RATE)
+    {
+      continue;
+    }
+    // Two whole phrases at disjoint times may be deliberate repetitions.
+    if (left.back().end <= phrase.front().begin || phrase.back().end <= left[left.size() - n].begin)
+    {
+      continue;
+    }
+    const auto suffix = left.last(n);
+    if (!_distinct(phrase) || !_unique(left, suffix) || !_unique(right, phrase)) {
+      continue;
+    }
+    if (std::ranges::equal(suffix, phrase, _same)) {
+      return {.skip_right = n};
+    }
+    // One different word between otherwise matching cuts needs no replay.
+    const auto mismatch = std::ranges::mismatch(suffix, phrase, _same);
+    const auto index = static_cast<std::size_t>(mismatch.in1 - suffix.begin());
+    if (n >= 4 && suffix[index].begin <= phrase[index].end + RATE / 2 &&
+        phrase[index].begin <= suffix[index].end + RATE / 2 &&
+        std::ranges::equal(suffix.subspan(index + 1), phrase.subspan(index + 1), _same))
+    {
+      const auto repeated = [index](View words) {
+        return (index && _same(words[index], words[index - 1])) ||
+               (index + 1 < words.size() && _same(words[index], words[index + 1]));
+      };
+      if (repeated(phrase) || repeated(suffix)) {
+        return {.disputed = true};
+      }
+      return index < n / 2 ? Join{.skip_right = n} : Join{.trim_left = n};
+    }
+  }
+  return {.disputed = true};
+}
+
+bool insert_passage(Job& job, View passage)
+{
+  if (passage.empty()) {
+    return false;
+  }
+  const View current = job.words;
+  if (current.empty()) {
+    job.words.assign(passage.begin(), passage.end());
+    return true;
+  }
+  const auto start = _anchor(current, passage);
+  if (!start) {
+    for (std::size_t i = 1; i < current.size(); ++i) {
+      if (current[i - 1].end <= passage.front().begin && passage.back().end <= current[i].begin) {
+        job.words.insert(job.words.begin() + static_cast<std::ptrdiff_t>(i), passage.begin(),
+                         passage.end());
+        return true;
+      }
+    }
+    if (current.back().end <= passage.front().begin) {
+      job.words.insert(job.words.end(), passage.begin(), passage.end());
+      return true;
+    }
+    if (passage.back().end <= current.front().begin) {
+      job.words.insert(job.words.begin(), passage.begin(), passage.end());
+      return true;
+    }
+    return false;
+  }
+  const auto suffix = current.subspan(start->original);
+  const auto next = passage.subspan(start->replay);
+  auto last = *start;
+  for (std::size_t i = 1; i + 1 < suffix.size(); ++i) {
+    const auto match = _anchor(suffix.subspan(i, 2), next);
+    if (match && start->replay + match->replay > last.replay) {
+      last = {start->original + i, start->replay + match->replay};
+    }
+  }
+  const auto begin = start->original == 0 ? 0 : start->replay;
+  const auto end = last.original + 2 == current.size() ? passage.size() : last.replay + 2;
+  const auto replacement = passage.subspan(begin, end - begin);
+  if (!_preserves(current.subspan(start->original, last.original + 2 - start->original),
+                  replacement))
+  {
+    return false;
+  }
+  Words updated(current.begin(), current.begin() + static_cast<std::ptrdiff_t>(start->original));
+  updated.insert(updated.end(), replacement.begin(), replacement.end());
+  updated.insert(updated.end(), current.begin() + static_cast<std::ptrdiff_t>(last.original + 2),
+                 current.end());
+  job.words = std::move(updated);
+  return true;
 }
 
 } // namespace engine::transcription::rolling

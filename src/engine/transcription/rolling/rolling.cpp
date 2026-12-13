@@ -1,298 +1,173 @@
-#include "engine/transcription/rolling/rolling.hpp"
-
-#include "engine/transcription/rolling/reconcile.hpp"
+#include "engine/transcription/rolling/jobs.hpp"
+#include "engine/transcription/rolling/quality.hpp"
+#include "platform/report.hpp"
 
 #include <algorithm>
-#include <cstddef>
-#include <iterator>
-#include <numeric>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
 #include <utility>
 
 namespace engine::transcription::rolling {
-
 namespace {
 
-// untrusted history makes a window unresolved whatever it decoded to
-CoverageState _state(bool trusted, bool recognized)
+constexpr std::size_t BLOCK = 16 * 512;
+
+void _extend(std::vector<Range>& timeline, Range interval)
 {
-  if (!trusted) {
-    return CoverageState::unresolved;
+  if (!timeline.empty() && timeline.back().end + RATE / 5 >= interval.begin) {
+    timeline.back().end = std::max(timeline.back().end, interval.end);
+    return;
   }
-  return recognized ? CoverageState::recognized : CoverageState::likely_silence;
+  timeline.push_back(interval);
 }
 
-constexpr std::uint64_t CHECK_STEP = 2 * RATE;
-constexpr std::uint64_t PROBE = 3 * RATE;
-constexpr std::uint64_t SILENCE = RATE * 3 / 4;
-constexpr std::uint64_t GUARD = RATE * 3 / 4;
-constexpr std::uint64_t REPLAY_MARGIN = 2 * RATE;
-constexpr std::size_t MAX_CONTEXT_TOKENS = 224;
-constexpr std::size_t MAX_HISTORY_BYTES = 220;
+void _normalize(Hypothesis& decoded, Range audio)
+{
+  const auto length = audio.end - audio.begin;
+  if (!decoded.original.empty() && text_of(decoded.words) != decoded.original) {
+    std::clog << "TokenTextMismatch reconstructed=" << std::quoted(text_of(decoded.words))
+              << " using original segment text\n";
+    decoded.words = {
+        {0, length, decoded.original, {}, false}
+    };
+  }
+  std::uint64_t previous = 0;
+  for (auto& word : decoded.words) {
+    if (word.begin < previous || word.begin >= length || word.end < word.begin) {
+      word.timed = false;
+      word.begin = previous;
+      word.end = length;
+    }
+    previous = word.begin;
+    word.begin += audio.begin;
+    word.end = audio.begin + std::min(word.end, length);
+    if (!std::isfinite(word.confidence)) {
+      word.confidence = 0;
+    }
+  }
+}
 
 } // namespace
 
-Processor::Processor(Decode decode, Inspect inspect, std::vector<std::int32_t> base_prompt,
-                     Prepare prepare)
-    : _decode(std::move(decode))
-    , _inspect(std::move(inspect))
-    , _prepare(std::move(prepare))
-    , _base_prompt(std::move(base_prompt))
+Jobs::Jobs(Session session)
+    : _session(std::move(session))
 {
-  _audio.reserve(LIMIT);
+  _audio.reserve(TARGET);
 }
 
-std::vector<std::int32_t> Processor::_build_prompt() const
+void Jobs::_inspect(bool final)
 {
-  auto prompt = _base_prompt;
-  for (const auto& word : _history) {
-    prompt.insert(prompt.end(), word.tokens.begin(), word.tokens.end());
-  }
-  return prompt;
-}
-
-void Processor::_commit(const Word& word)
-{
-  _committed += word.text;
-  if (!_trust_history) {
+  const auto unread = audio_end() - _inspected;
+  const auto unit = _audio.size() == TARGET ? 512 : BLOCK;
+  const auto size = final ? unread : unread - unread % unit;
+  if (size == 0) {
     return;
   }
-  // preserve the short textual history of the original rolling path,
-  // while carrying its native token IDs rather than retokenizing.
-  _history.push_back({word.text.size(), word.tokens});
-  _history_bytes += word.text.size();
-  _history_tokens += word.tokens.size();
-  const auto budget = MAX_CONTEXT_TOKENS - std::min(MAX_CONTEXT_TOKENS, _base_prompt.size());
-  while (_history_bytes > MAX_HISTORY_BYTES || _history_tokens > budget) {
-    _history_bytes -= _history.front().bytes;
-    _history_tokens -= _history.front().tokens.size();
-    _history.pop_front();
+  const auto samples = std::span<const float>(_audio).subspan(_inspected - _base, size);
+  const auto observed = _session.inspect(samples);
+  if (observed.uncertain || observed.detector_failed) {
+    _extend(_unknown, {_inspected, _inspected + size});
+    std::clog << "VadUnavailable samples=" << _inspected << ".." << _inspected + size << '\n';
   }
-}
-
-std::string Processor::take_committed()
-{
-  return std::exchange(_committed, {});
-}
-
-std::vector<Coverage> Processor::take_coverage()
-{
-  return std::exchange(_coverage, {});
-}
-
-void Processor::_mark_unresolved(std::uint64_t begin, std::uint64_t end, bool missing)
-{
-  _missing_speech = _missing_speech || missing;
-  _trust_history = false;
-  _history.clear();
-  _history_bytes = 0;
-  _history_tokens = 0;
-  // Overlap can make neighbouring unresolved windows intersect.
-  if (!_unresolved.empty() && begin <= _unresolved.back().end) {
-    _unresolved.back().begin = std::min(begin, _unresolved.back().begin);
-    _unresolved.back().end = std::max(end, _unresolved.back().end);
+  for (const auto& interval : observed.intervals) {
+    _extend(_speech, {_inspected + interval.begin, _inspected + interval.end});
   }
-  else {
-    _unresolved.push_back({begin, end});
-  }
+  _inspected += size;
 }
 
-ryx::Result<void, std::error_code> Processor::_merge(std::vector<Word> words,
-                                                     std::uint64_t next_base, bool final)
+Speech Jobs::_activity(Range audio) const
 {
-  if (_sealed && !_pending.empty()) {
-    // only the previous shared region and its timestamp guard participate.
-    const auto split = std::find_if(words.begin(), words.end(), [&](const Word& word) {
-      return word.begin >= _previous_end + GUARD;
-    });
-    const auto count = static_cast<std::size_t>(split - words.begin());
-    const auto prefix = std::span<const Word>(words).first(count);
-    const auto middle = std::midpoint(_base, _previous_end);
-    auto merged = reconcile(_pending, prefix, middle, _previous_end);
-    if (merged.ambiguous) {
-      // One localized re-decode of the disputed seam, with real audio on
-      // both sides. Don't reprocess a completed window or the whole session.
-      std::vector<float> boundary = _left_context;
-      const auto right =
-          std::min<std::uint64_t>(_audio.size(), _previous_end - _base + REPLAY_MARGIN);
-      boundary.insert(boundary.end(), _audio.begin(),
-                      _audio.begin() + static_cast<std::ptrdiff_t>(right));
-      const auto speech = _inspect(boundary);
-      if (speech.end != 0 || speech.uncertain) {
-        auto replay =
-            _decode_words(boundary, _base - _left_context.size(), speech, DecodePurpose::seam);
-        if (!replay) {
-          return ryx::err(replay.error());
-        }
-        merged = reconcile(_pending, prefix, middle, _previous_end, *replay);
-      }
-      _ambiguous = _ambiguous || merged.unresolved;
-      _unverified_extent = _unverified_extent || merged.unverified_extent;
-      if (merged.unresolved || merged.unverified_extent) {
-        _mark_unresolved(_base, _previous_end, false);
-      }
+  Speech speech{.end = 0, .seconds = 0};
+  speech.uncertain = std::ranges::any_of(_unknown, [&](Range unknown) {
+    return unknown.begin < audio.end && unknown.end > audio.begin;
+  });
+  for (const auto& interval : _speech) {
+    if (interval.begin >= audio.end) {
+      break;
     }
-    merged.words.insert(merged.words.end(), std::make_move_iterator(split),
-                        std::make_move_iterator(words.end()));
-    words = std::move(merged.words);
-  }
-
-  _pending.clear();
-  const auto cutoff = next_base > GUARD ? next_base - GUARD : 0;
-  // Once an uncertain word is encountered, retain the whole ordered tail.
-  bool pending = false;
-  for (auto& word : words) {
-    pending = pending || (!final && word.end > cutoff);
-    if (pending) {
-      _pending.push_back(std::move(word));
-    }
-    else {
-      _commit(word);
-    }
-  }
-  return ryx::ok();
-}
-
-ryx::Result<std::vector<Word>, std::error_code> Processor::_recover_tail(std::vector<Word> words,
-                                                                         const Speech& speech)
-{
-  if (!_trust_history || speech.weak || !_sealed || words.empty() || speech.end <= _retained ||
-      has_new_words(_pending, words, _previous_end))
-  {
-    return ryx::ok(std::move(words));
-  }
-
-  // The whole window contains speech but the output appears to cover only
-  // previously decoded audio. Recheck the unseen PCM independently of the
-  // overlap. VAD padding at the seam is not evidence of missing speech.
-  const auto unseen = _inspect(std::span<const float>(_audio).subspan(_retained));
-  if (unseen.end == 0 && !unseen.uncertain) {
-    return ryx::ok(std::move(words));
-  }
-  auto retry = _decode_words(_audio, _base, speech, DecodePurpose::tail_retry);
-  if (!retry) {
-    return retry;
-  }
-  if (has_new_words(_pending, *retry, _previous_end)) {
-    // Recover new speech without throwing away distinct words from the
-    // first hypothesis.
-    auto merged = reconcile(words, *retry, _previous_end, _previous_end);
-    _ambiguous = _ambiguous || merged.unresolved;
-    _unverified_extent = _unverified_extent || merged.unverified_extent;
-    if (merged.unresolved || merged.unverified_extent) {
-      _mark_unresolved(_base, _base + _audio.size(), false);
-    }
-    return ryx::ok(std::move(merged.words));
-  }
-  _mark_unresolved(_previous_end, _base + _audio.size());
-  return ryx::ok(std::move(words));
-}
-
-ryx::Result<void, std::error_code> Processor::_seal(Speech speech, bool final)
-{
-  const auto window_end = _base + _audio.size();
-  const auto silence = _audio.size() - std::min<std::uint64_t>(speech.end, _audio.size());
-  // On a verified pause, share only its tail. Active speech retains the
-  // complete five seconds, including an unfinished word at the hard cut.
-  const auto overlap =
-      !speech.uncertain && silence >= SILENCE ? std::min(OVERLAP, silence / 2) : OVERLAP;
-  const auto next_base = final ? window_end : window_end - overlap;
-  _trust_history = true;
-  auto decoded =
-      speech.end != 0 || speech.uncertain
-          ? _decode_words(_audio, _base, speech).and_then([&](std::vector<Word> words) {
-              return _recover_tail(std::move(words), speech);
-            })
-          : ryx::Result<std::vector<Word>, std::error_code>(ryx::ok(std::vector<Word>{}));
-  if (!decoded) {
-    return ryx::err(decoded.error());
-  }
-  const bool recognized = !decoded->empty();
-  if (auto merged = _merge(*std::move(decoded), next_base, final); !merged) {
-    return merged;
-  }
-  _coverage.push_back(
-      {.begin = _base, .end = next_base, .state = _state(_trust_history, recognized)});
-  if (final) {
-    _base = window_end;
-    _audio.clear();
-    return ryx::ok();
-  }
-
-  // A wholly silent window separates speech runs. Do not feed stale
-  // conversation tokens into a new utterance after a long pause.
-  if (speech.end == 0 || !_trust_history) {
-    _history.clear();
-    _history_bytes = 0;
-    _history_tokens = 0;
-  }
-  const auto advance = next_base - _base;
-  const auto margin = std::min(advance, REPLAY_MARGIN);
-  _left_context.assign(_audio.begin() + static_cast<std::ptrdiff_t>(advance - margin),
-                       _audio.begin() + static_cast<std::ptrdiff_t>(advance));
-  _audio.erase(_audio.begin(), _audio.begin() + static_cast<std::ptrdiff_t>(advance));
-  _base = next_base;
-  _previous_end = window_end;
-  _retained = _audio.size();
-  _sealed = true;
-  _next_check = TARGET;
-  return ryx::ok();
-}
-
-ryx::Result<void, std::error_code> Processor::append(std::span<const float> samples)
-{
-  while (!samples.empty()) {
-    const auto count = std::min(samples.size(), _next_check - _audio.size());
-    _audio.insert(_audio.end(), samples.begin(),
-                  samples.begin() + static_cast<std::ptrdiff_t>(count));
-    samples = samples.subspan(count);
-    if (_audio.size() != _next_check) {
+    if (interval.end <= audio.begin) {
       continue;
     }
+    const auto begin = std::max(interval.begin, audio.begin) - audio.begin;
+    speech.end = std::min(interval.end, audio.end) - audio.begin;
+    speech.intervals.push_back({begin, speech.end});
+    speech.seconds += static_cast<double>(speech.end - begin) / RATE;
+  }
+  return speech;
+}
 
-    // Probe only the recent tail until a seal is likely. Full-window VAD runs
-    // once at a hard cut, or to verify a proposed silence boundary.
-    bool should_seal = _audio.size() == LIMIT;
-    if (!should_seal) {
-      const auto tail = std::span<const float>(_audio).last(PROBE);
-      const auto speech = _inspect(tail);
-      should_seal = tail.size() - std::min<std::uint64_t>(speech.end, tail.size()) >= SILENCE;
-    }
-    if (should_seal) {
-      const auto speech = _inspect(_audio);
-      const auto end = std::min<std::uint64_t>(speech.end, _audio.size());
-      should_seal = _audio.size() == LIMIT || _audio.size() - end >= SILENCE;
-      if (should_seal) {
-        if (auto sealed = _seal(speech, false); !sealed) {
-          return sealed;
+ryx::Result<Hypothesis, Fault> Jobs::_infer(DecodeInput input, std::size_t id)
+{
+  const auto range = input.audio;
+  std::clog << "decode job=" << id << " samples=" << range.begin << ".." << range.end
+            << " seconds=" << static_cast<double>(range.begin) / RATE << ".."
+            << static_cast<double>(range.end) / RATE << '\n'
+            << std::flush;
+  return _session.decode(input)
+      .transform([&](Hypothesis decoded) {
+        std::clog << "hypothesis job=" << id << " status=" << decoded.failure.value_or(0) << " raw="
+                  << std::quoted(decoded.original.empty() ? text_of(decoded.words)
+                                                          : decoded.original)
+                  << '\n'
+                  << std::flush;
+        _normalize(decoded, range);
+        std::clog << "words job=" << id;
+        for (const auto& word : decoded.words) {
+          std::clog << ' ' << word.begin << ".." << word.end << (word.timed ? ":" : "~")
+                    << word.confidence << ':' << std::quoted(word.text);
         }
+        std::clog << '\n' << std::flush;
+        return decoded;
+      })
+      .transform_error([&](std::error_code cause) {
+        return Fault{id, range.begin, range.end, cause, "decode"};
+      });
+}
+
+ryx::Result<void, Fault> Jobs::append(std::span<const float> samples)
+{
+  if (_finished) {
+    return ryx::err(Fault{count(), _base, _base + samples.size(),
+                          std::make_error_code(std::errc::invalid_argument), "append after stop"});
+  }
+  while (!samples.empty()) {
+    const auto taken = std::min(samples.size(), TARGET - _audio.size());
+    _audio.insert(_audio.end(), samples.begin(),
+                  samples.begin() + static_cast<std::ptrdiff_t>(taken));
+    samples = samples.subspan(taken);
+    _inspect(false);
+    if (_audio.size() == TARGET) {
+      if (auto sealed = _seal(); !sealed) {
+        return sealed;
       }
-    }
-    if (!should_seal) {
-      _next_check = std::min(LIMIT, _next_check + CHECK_STEP);
+      _audio.erase(_audio.begin(), _audio.end() - static_cast<std::ptrdiff_t>(OVERLAP));
+      _base += TARGET - OVERLAP;
     }
   }
   return ryx::ok();
 }
 
-ryx::Result<std::string, std::error_code> Processor::finish()
+ryx::Result<void, Fault> Jobs::seal_tail()
 {
-  // The retained overlap alone is already decoded. Do not infer it again.
-  if (_sealed && !_audio.empty() && _audio.size() == _retained) {
-    for (const auto& word : _pending) {
-      _commit(word);
+  if (_finished) {
+    return ryx::ok();
+  }
+  _inspect(true);
+  if (audio_end() > (_jobs.empty() ? 0 : _jobs.back().end)) {
+    if (auto tail = _seal(); !tail) {
+      return tail;
     }
-    const bool recognized = !_pending.empty();
-    _pending.clear();
-    _coverage.push_back({.begin = _base,
-                         .end = _base + _audio.size(),
-                         .state = _state(_trust_history, recognized)});
-    _base += _audio.size();
-    _audio.clear();
   }
-  else if (!_audio.empty()) {
-    return _seal(_inspect(_audio), true).transform([this] { return take_committed(); });
-  }
-  return ryx::ok(take_committed());
+  _finished = true;
+  return ryx::ok();
+}
+
+std::string describe(const Fault& fault)
+{
+  return std::string(fault.operation) + ", job " + std::to_string(fault.job) + ", samples " +
+         std::to_string(fault.begin) + " to " + std::to_string(fault.end) + ": " +
+         platform::describe(fault.cause);
 }
 
 } // namespace engine::transcription::rolling

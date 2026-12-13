@@ -3,10 +3,6 @@
 
 #include "engine/transcription/rolling/rolling.hpp"
 
-#include <filesystem>
-#include <optional>
-#include <string>
-
 namespace engine::transcription::rolling {
 
 struct Job
@@ -16,38 +12,80 @@ struct Job
   std::uint64_t end;
   unsigned attempt = 0;
   CoverageState state = CoverageState::unresolved;
-  std::vector<Word> words{};
+  Words words{};
   Speech speech{.end = 0, .seconds = 0.0};
 };
 
-// where in the recording a rolling step failed, and the cause underneath it
 struct Fault
 {
   std::uint64_t job;
   std::uint64_t begin;
   std::uint64_t end;
   std::error_code cause;
+  std::string_view operation = "capture";
 };
 
-// "job 3, samples 48000 to 96000: <cause>", for the failure report
 std::string describe(const Fault& fault);
 
-using ReadAudio =
-    std::function<ryx::Result<std::vector<float>, std::error_code>(std::uint64_t, std::uint64_t)>;
+struct Issue
+{
+  std::size_t job;
+  Range target;
+  std::string_view reason;
+  unsigned attempts = 0;
+  bool resolved = false;
+  std::vector<Words> candidates{};
+
+  [[nodiscard]] bool recoverable() const
+  {
+    return !resolved && reason != "vad_disagreement" && reason != "vad_unavailable";
+  }
+};
+
+struct Join
+{
+  std::size_t trim_left = 0;
+  std::size_t skip_right = 0;
+  Words bridge{};
+  bool disputed = false;
+};
+
+using ReadAudio = std::function<ryx::Result<std::vector<float>, std::error_code>(Range)>;
 using SaveJob = std::function<ryx::Result<void, std::error_code>(const Job&)>;
-using LoadJob = std::function<ryx::Result<Job, std::error_code>(std::uint64_t)>;
 using Emit = std::function<ryx::Result<void, std::error_code>(std::string_view)>;
 
+struct Session
+{
+  Decode decode;
+  Inspect inspect;
+  ReadAudio read;
+  SaveJob save;
+};
 
 class Jobs final
 {
+private:
+  Session _session;
+  std::vector<float> _audio;
+  std::vector<Range> _speech;
+  std::vector<Range> _unknown;
+  std::vector<Job> _jobs;
+  std::vector<Join> _joins;
+  std::deque<Issue> _issues;
+  std::deque<std::size_t> _retry;
+  std::uint64_t _base = 0;
+  std::uint64_t _inspected = 0;
+  bool _finished = false;
+
 public:
-  Jobs(Decode decode, Inspect inspect, Prepare prepare, ReadAudio read, SaveJob save, LoadJob load);
+  explicit Jobs(Session session);
   ryx::Result<void, Fault> append(std::span<const float> samples);
   ryx::Result<void, Fault> recover_one();
   ryx::Result<void, Fault> seal_tail();
-  // true when every job resolved
   ryx::Result<bool, Fault> assemble(const Emit& emit);
+  [[nodiscard]] std::string transcript() const;
+  [[nodiscard]] std::string unresolved() const;
+  [[nodiscard]] bool review_only() const;
   [[nodiscard]] bool pending() const
   {
     return !_retry.empty();
@@ -56,33 +94,26 @@ public:
   {
     return _base + _audio.size();
   }
-  [[nodiscard]] std::uint64_t count() const
+  [[nodiscard]] std::size_t count() const
   {
-    return _count;
+    return _jobs.size();
+  }
+  [[nodiscard]] std::uint64_t until_primary() const
+  {
+    return TARGET - _audio.size();
   }
 
 private:
-  Decode _decode;
-  Inspect _inspect;
-  Prepare _prepare;
-  ReadAudio _read;
-  SaveJob _save;
-  LoadJob _load;
-  std::vector<float> _audio;
-  std::vector<std::int32_t> _prompt;
-  std::vector<std::int32_t> _history;
-  std::deque<std::uint64_t> _retry;
-  std::uint64_t _base = 0;
-  std::uint64_t _count = 0;
-  std::uint64_t _last_end = 0;
-  std::uint64_t _next_check = TARGET;
-  bool _finished = false;
-  bool _prepared = false;
-  ryx::Result<void, Fault> _seal(const Speech& speech, bool final);
-  ryx::Result<std::vector<Word>, std::error_code>
-  _infer(std::span<const float> audio, const Speech& speech, DecodePurpose purpose);
-  ryx::Result<void, std::error_code> _attempt(Job& job, std::span<const float> audio,
-                                              const Speech& speech);
+  void _inspect(bool final);
+  Speech _activity(Range audio) const;
+  ryx::Result<void, Fault> _seal();
+  ryx::Result<Hypothesis, Fault> _infer(DecodeInput input, std::size_t id);
+  ryx::Result<void, Fault> _save(std::size_t id);
+  void _queue(Issue issue);
+  void _join(std::size_t id);
+  bool _repair(const Issue& issue, std::span<const Word> candidate);
+  void _settle(Issue& issue);
+  ryx::Result<void, Fault> _fallback();
 };
 
 } // namespace engine::transcription::rolling

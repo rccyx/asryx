@@ -1,29 +1,17 @@
-#ifndef ASRYX_ENGINE_TRANSCRIPTION_ROLLING_QUALITY_HPP
-#define ASRYX_ENGINE_TRANSCRIPTION_ROLLING_QUALITY_HPP
+#ifndef ASRYX_ROLLING_QUALITY_HPP
+#define ASRYX_ROLLING_QUALITY_HPP
+#include "engine/transcription/rolling/jobs.hpp"
 
-#include "engine/transcription/rolling/rolling.hpp"
+namespace engine::transcription::rolling {
 
-namespace engine::transcription::rolling::recovery {
+std::string word_key(const Word& word);
+std::optional<std::size_t> consensus(const Issue& issue);
+std::string text_of(std::span<const Word> words);
+std::vector<Issue> inspect_text(const Job& job, const Hypothesis& decoded);
+bool covers(std::span<const Word> words, Range target);
+bool low_confidence(std::span<const Word> words);
+bool looping(std::span<const Word> words);
+std::span<const Word> within(std::span<const Word> words, Range range);
 
-using Words = std::vector<Word>;
-
-struct Quality
-{
-  bool lexical = false;
-  bool density = false;
-  std::vector<vad::Interval> gaps;
-  [[nodiscard]] bool valid() const
-  {
-    return lexical && density && gaps.empty();
-  }
-};
-
-std::string _text(std::span<const Word> words);
-Quality _quality(std::span<const Word> words, const Speech& speech, std::size_t size);
-bool _valid(std::span<const Word> words, const Speech& speech, std::size_t size);
-Speech _clip_activity(const Speech& speech, std::uint64_t begin, std::uint64_t end);
-void _offset(Words& words, std::uint64_t base);
-
-} // namespace engine::transcription::rolling::recovery
-
+} // namespace engine::transcription::rolling
 #endif
