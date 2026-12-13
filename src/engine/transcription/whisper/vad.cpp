@@ -106,65 +106,42 @@ ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& mod
         if (!state->ctx) {
           return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
         }
+        whisper_vad_reset_state(state->ctx.get());
         return ryx::ok(VadContext(std::move(state)));
       });
 }
 
-std::optional<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples,
-                                              SpeechMode mode)
+std::optional<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples)
 {
-  // Digital silence contains no speech. Avoid a neural-network pass without
-  // applying an amplitude threshold that could discard quiet words.
-  if (std::ranges::all_of(samples, [](float sample) { return sample == 0.0F; })) {
-    return SpeechActivity{.end = 0, .seconds = 0.0};
-  }
-  auto params = whisper_vad_default_params();
-  if (mode != SpeechMode::standard) {
-    params.min_speech_duration_ms = 100;
-    params.min_silence_duration_ms = 300;
-  }
-  if (mode == SpeechMode::sensitive) {
-    params.threshold = 0.30F;
-    params.min_speech_duration_ms = 70;
-  }
-  const _vad_segments segments(whisper_vad_segments_from_samples(
-      ctx._state->ctx.get(), params, samples.data(), static_cast<int>(samples.size())));
-  if (!segments) {
+  // Silero v6.2 at 16 kHz emits one probability per 512-sample frame.
+  constexpr std::size_t FRAME = 512;
+  auto* vad = ctx._state->ctx.get();
+  if (!whisper_vad_detect_speech_no_reset(vad, samples.data(), static_cast<int>(samples.size()))) {
     return std::nullopt;
   }
-
-  const int count = whisper_vad_segments_n_segments(segments.get());
-  if (count == 0) {
-    return SpeechActivity{.end = 0, .seconds = 0.0};
+  const auto count = (samples.size() + FRAME - 1) / FRAME;
+  if (whisper_vad_n_probs(vad) != static_cast<int>(count)) {
+    return std::nullopt;
   }
-
-  SpeechActivity activity{.end = 0, .seconds = 0.0};
-  constexpr double SAMPLES_PER_CS = WHISPER_SAMPLE_RATE / 100.0;
-  const auto sample_at = [&](float cs) {
-    return static_cast<std::uint64_t>(std::clamp(static_cast<double>(cs) * SAMPLES_PER_CS, 0.0,
-                                                 static_cast<double>(samples.size())));
-  };
-  for (int i = 0; i < count; ++i) {
-    const auto t0 = whisper_vad_segments_get_segment_t0(segments.get(), i);
-    const auto t1 = whisper_vad_segments_get_segment_t1(segments.get(), i);
-    if (!std::isfinite(t0) || !std::isfinite(t1) || t1 < t0) {
+  const auto* probs = whisper_vad_probs(vad);
+  SpeechActivity activity{.end = 0, .seconds = 0};
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(probs[i])) {
       return std::nullopt;
     }
-    const auto begin = sample_at(t0);
-    const auto end = sample_at(t1);
-    if (end <= begin) {
+    if (probs[i] < 0.30F) {
       continue;
     }
-    if (!activity.intervals.empty() && begin <= activity.intervals.back().end) {
-      activity.intervals.back().end = std::max(end, activity.intervals.back().end);
+    const auto begin = i * FRAME;
+    const auto end = std::min(samples.size(), begin + FRAME);
+    if (!activity.intervals.empty() && activity.end == begin) {
+      activity.intervals.back().end = end;
     }
     else {
       activity.intervals.push_back({begin, end});
     }
-  }
-  for (const auto& interval : activity.intervals) {
-    activity.seconds += static_cast<double>(interval.end - interval.begin) / WHISPER_SAMPLE_RATE;
-    activity.end = static_cast<std::size_t>(interval.end);
+    activity.end = end;
+    activity.seconds += static_cast<double>(end - begin) / WHISPER_SAMPLE_RATE;
   }
   return activity;
 }

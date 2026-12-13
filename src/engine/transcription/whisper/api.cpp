@@ -94,11 +94,11 @@ whisper_full_params _transcription_params(const TranscribeInput& input, whisper_
       input.beam_search ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY);
 
   params.temperature = 0.0F;
-  params.temperature_inc = (input.fast_decode || input.deterministic) ? 0.0F : 0.2F;
+  params.temperature_inc = input.deterministic ? 0.0F : 0.2F;
   if (input.beam_search) {
     params.beam_search.beam_size = 5;
   }
-  params.greedy.best_of = input.fast_decode ? 1 : 5;
+  params.greedy.best_of = 5;
   params.no_context = true;
 
   params.n_threads = inference::resolve_threads();
@@ -118,20 +118,8 @@ whisper_full_params _transcription_params(const TranscribeInput& input, whisper_
   params.language = _language(ctx, input.request->language);
   params.detect_language = false;
 
-  const std::string& active_prompt =
-      input.prompt_override.empty() ? input.request->prompt : input.prompt_override;
-  if (input.no_prompt) {
-    params.initial_prompt = nullptr;
-    params.prompt_tokens = nullptr;
-    params.prompt_n_tokens = 0;
-  }
-  else if (input.prompt_tokens.empty()) {
-    params.initial_prompt = active_prompt.empty() ? nullptr : active_prompt.c_str();
-  }
-  else {
-    params.prompt_tokens = input.prompt_tokens.data();
-    params.prompt_n_tokens = static_cast<int>(input.prompt_tokens.size());
-  }
+  const auto& prompt = input.request->prompt;
+  params.initial_prompt = input.no_prompt || prompt.empty() ? nullptr : prompt.c_str();
 
   params.vad = input.use_vad;
   params.vad_model_path = input.request->vad_model_path.c_str();
@@ -182,19 +170,6 @@ int prompt_token_count(const Context& ctx, const std::string& prompt)
   whisper_context* const raw_ctx = ctx._state->ctx.get();
   const int count = whisper_tokenize(raw_ctx, prompt.c_str(), nullptr, 0);
   return count < 0 ? -count : count;
-}
-
-ryx::Result<std::vector<std::int32_t>, std::error_code> tokenize_prompt(const Context& ctx,
-                                                                        const std::string& prompt)
-{
-  const int count = prompt_token_count(ctx, prompt);
-  std::vector<std::int32_t> tokens(static_cast<std::size_t>(count));
-  if (count != 0 &&
-      whisper_tokenize(ctx._state->ctx.get(), prompt.c_str(), tokens.data(), count) != count)
-  {
-    return ryx::err(std::make_error_code(std::errc::value_too_large));
-  }
-  return ryx::ok(std::move(tokens));
 }
 
 ryx::Result<void, int> transcribe(const TranscribeInput& input)

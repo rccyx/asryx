@@ -19,17 +19,20 @@ ryx::Result<int, std::error_code> prompt_tokens(const std::string& model_path,
   });
 }
 
+whisper::TranscribeInput batch_input(whisper::Context& context, TranscriptionRequest& request)
+{
+  return {.ctx = &context,
+          .request = &request,
+          .samples = {},
+          .use_vad = true,
+          .permissive_no_speech = false};
+}
+
 Transcript decode_buffer(whisper::Context& context, TranscriptionRequest& request,
                          std::span<const float> samples, double speech_seconds)
 {
-  const auto primary_input = whisper::TranscribeInput{
-      .ctx = &context,
-      .request = &request,
-      .samples = samples,
-      .use_vad = true,
-      .permissive_no_speech = false,
-      .prompt_override = {},
-  };
+  auto primary_input = batch_input(context, request);
+  primary_input.samples = samples;
 
   // a failed decode is reported here
   if (auto decoded = whisper::transcribe(primary_input); !decoded) {

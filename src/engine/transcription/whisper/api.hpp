@@ -45,8 +45,6 @@ private:
 
   friend ryx::Result<Context, std::error_code> load_context(const std::string& model_path);
   friend int prompt_token_count(const Context& ctx, const std::string& prompt);
-  friend ryx::Result<std::vector<std::int32_t>, std::error_code>
-  tokenize_prompt(const Context&, const std::string&);
   friend ryx::Result<void, int> transcribe(const TranscribeInput& input);
   friend std::string read_output(const Context& ctx);
   friend std::vector<Word> read_words(const Context& ctx);
@@ -70,10 +68,7 @@ struct TranscribeInput
   std::span<const float> samples;
   bool use_vad;
   bool permissive_no_speech;
-  std::string prompt_override;
-  bool fast_decode = false;
   bool token_timestamps = false;
-  std::span<const std::int32_t> prompt_tokens{};
   Timings* timings = nullptr;
   bool no_prompt = false;
   bool beam_search = false;
@@ -88,20 +83,11 @@ struct SpeechInput
 
 ryx::Result<Context, std::error_code> load_context(const std::string& model_path);
 int prompt_token_count(const Context& ctx, const std::string& prompt);
-ryx::Result<std::vector<std::int32_t>, std::error_code> tokenize_prompt(const Context& ctx,
-                                                                        const std::string& prompt);
 // the failure is whisper_full's own status
 ryx::Result<void, int> transcribe(const TranscribeInput& input);
 std::string read_output(const Context& ctx);
 std::vector<Word> read_words(const Context& ctx);
 double detected_speech_seconds(const SpeechInput& input);
-enum class SpeechMode
-{
-  rolling,
-  standard,
-  sensitive,
-};
-
 struct SpeechActivity
 {
   std::size_t end;
@@ -122,16 +108,16 @@ public:
 private:
   explicit VadContext(std::unique_ptr<_vad_state> state);
   friend ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& model_path);
-  friend std::optional<SpeechActivity>
-  speech_activity(const VadContext& ctx, std::span<const float> samples, SpeechMode mode);
+  friend std::optional<SpeechActivity> speech_activity(const VadContext& ctx,
+                                                       std::span<const float> samples);
 
   std::unique_ptr<_vad_state> _state;
 };
 
 ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& model_path);
 // nullopt when the detector produced no usable answer for these samples
-std::optional<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples,
-                                              SpeechMode mode = SpeechMode::rolling);
+std::optional<SpeechActivity> speech_activity(const VadContext& ctx,
+                                              std::span<const float> samples);
 
 } // namespace engine::transcription::whisper
 

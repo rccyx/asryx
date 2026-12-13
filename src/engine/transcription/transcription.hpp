@@ -10,8 +10,10 @@ namespace engine::transcription {
 
 namespace whisper {
 class Context;
+struct TranscribeInput;
 } // namespace whisper
 
+whisper::TranscribeInput batch_input(whisper::Context& context, TranscriptionRequest& request);
 Transcript decode_buffer(whisper::Context& context, TranscriptionRequest& request,
                          std::span<const float> samples, double speech_seconds);
 ryx::Result<int, std::error_code> prompt_tokens(const std::string& model_path,
