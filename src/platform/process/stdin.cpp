@@ -1,9 +1,11 @@
+#include "platform/descriptor.hpp"
 #include "platform/process.hpp"
 #include "platform/process/exec.hpp"
 #include "platform/result.hpp"
 
 #include <array>
 #include <fcntl.h>
+#include <ryx/ryx.hpp>
 #include <unistd.h>
 
 namespace platform {
@@ -17,14 +19,23 @@ ryx::Result<void, std::error_code> _feed(int write_fd, const std::string& input)
   ignored.sa_handler = SIG_IGN;
   sigemptyset(&ignored.sa_mask);
   struct sigaction previous{};
-  auto fed = sys(sigaction(SIGPIPE, &ignored, &previous)).and_then([&](int) {
-    auto written = process_detail::write_all(write_fd, input);
-    sigaction(SIGPIPE, &previous, nullptr);
-    return written;
-  });
-  // the write failure is the primary one, the close failure only matters without it
-  auto closed = process_detail::close_fd(write_fd);
-  return fed.and_then([&closed] { return std::move(closed); });
+  using Result = ryx::Result<void, std::error_code>;
+  const auto restore = [&] {
+    return sys(sigaction(SIGPIPE, &previous, nullptr));
+  };
+  return ryx::run<"IgnoreSigpipeFailed">(
+             [&] { return sys(sigaction(SIGPIPE, &ignored, &previous)); })
+      .next<"StdinWriteFailed">([&](int) { return process_detail::write_all(write_fd, input); })
+      .next<"RestoreSigpipeFailed">(restore)
+      .match([](int) -> Result { return ryx::ok(); },
+             ryx::on<"IgnoreSigpipeFailed">(
+                 [](const auto& failure) -> Result { return ryx::err(failure.cause); }),
+             ryx::on<"StdinWriteFailed">([&](const auto& failure) -> Result {
+               (void)restore();
+               return ryx::err(failure.cause);
+             }),
+             ryx::on<"RestoreSigpipeFailed">(
+                 [](const auto& failure) -> Result { return ryx::err(failure.cause); }));
 }
 
 } // namespace
@@ -35,22 +46,22 @@ run_process_with_stdin(const std::vector<std::string>& argv, const std::string& 
   std::array<int, 2> pipe_fds{};
   return sys(pipe2(pipe_fds.data(), O_CLOEXEC)).and_then([&](int) {
     const auto [read_fd, write_fd] = pipe_fds;
-    auto pid = process_detail::launch(argv, [read_fd] {
-      (void)signal(SIGPIPE, SIG_DFL);
-      // dup2 drops close-on-exec from the copy, so the program keeps its stdin
-      dup2(read_fd, STDIN_FILENO);
-    });
-    close(read_fd);
-    if (!pid) {
-      close(write_fd);
-    }
-
-    return pid.and_then([&](pid_t child) {
-      // the child is always reaped, even when feeding it failed
-      auto fed = _feed(write_fd, input);
-      auto waited = wait_process(child);
-      return fed.and_then([&waited] { return std::move(waited); });
-    });
+    Descriptor reader(read_fd);
+    Descriptor writer(write_fd);
+    return process_detail::launch(argv,
+                                  [read_fd] {
+                                    (void)signal(SIGPIPE, SIG_DFL);
+                                    dup2(read_fd, STDIN_FILENO);
+                                  })
+        .and_then([&](pid_t child) {
+          // Close stdin before waiting, even if the child stopped reading early.
+          auto fed = reader.close_now().and_then([&] { return _feed(writer.get(), input); });
+          auto closed = writer.close_now();
+          auto waited = wait_process(child);
+          return std::move(fed).and_then([&] { return std::move(closed); }).and_then([&] {
+            return std::move(waited);
+          });
+        });
   });
 }
 
