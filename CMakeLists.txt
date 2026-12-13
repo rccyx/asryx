@@ -71,7 +71,7 @@ set(WHISPER_ALL_WARNINGS_3RD_PARTY OFF CACHE BOOL "" FORCE)
 
 # strip out ancillary binaries & networking features
 set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(WHISPER_BUILD_EXAMPLES ON CACHE BOOL "" FORCE) # quant 
+set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(WHISPER_CURL OFF CACHE BOOL "" FORCE)
 
@@ -128,9 +128,6 @@ target_link_libraries(asryx PRIVATE ryx::ryx whisper)
 if(OpenMP_FOUND)
   target_link_libraries(asryx PRIVATE OpenMP::OpenMP_CXX)
 endif()
-
-# use whispercpp quant
-add_dependencies(asryx whisper-quantize)
 
 # exceptions? what? we don't do that here + zero dynamic type overhead
 target_compile_options(asryx PRIVATE -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections)

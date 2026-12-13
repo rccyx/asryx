@@ -9,19 +9,6 @@
 
 namespace model::store {
 
-namespace {
-
-std::filesystem::path _build_whisper_model_quantizer()
-{
-#ifdef ASRYX_BUILD_DIR
-  return std::filesystem::path(ASRYX_BUILD_DIR) / "bin/whisper-quantize";
-#else
-  return {};
-#endif
-}
-
-} // namespace
-
 std::filesystem::path model_dir()
 {
   return platform::get_home_relative_path(std::string(constants::paths::models_dir_rel));
@@ -49,17 +36,7 @@ std::filesystem::path whisper_model_downloader()
 
 std::filesystem::path whisper_model_quantizer()
 {
-  std::filesystem::path installed = whisper_source_dir() / "build/bin/whisper-quantize";
-  if (file_exists_nonempty(installed)) {
-    return installed;
-  }
-
-  std::filesystem::path built = _build_whisper_model_quantizer();
-  if (!built.empty() && file_exists_nonempty(built)) {
-    return built;
-  }
-
-  return installed;
+  return whisper_source_dir() / "install/bin/whisper-quantize";
 }
 
 bool file_exists_nonempty(const std::filesystem::path& path)
