@@ -17,7 +17,7 @@ This is a [CLI](#cli) that's also a stateless toggle (you can [keybind](#keybind
 Runs local transcription against [GGML Whisper](https://github.com/ggml-org/whisper.cpp), linked in [process](/src/engine/transcription/whisper/api.cpp).
 
 > [!IMPORTANT]
-> Since `v3`, I implemented a [rolling transcription model](#architecture). You can speak for 11, 2, 57 minutes or 2 hours straight and have the entire transcript in a few seconds. Transcription runs while you speak (survives crashes too).
+> Since `v3`, I implemented a [rolling transcription model](#architecture). Transcription runs while you speak. Stop latency depends on how much audio and recovery work remains.
 
 Daemonless. There is no ASR server, permanent background daemon, hosted API, cloud, Python/PyTorch abstractions, pip, cargo, npm, Docker, GUIs, dashboards, subscriptions, telemetry, etc.
 
@@ -59,7 +59,7 @@ I built this around the assumption that what you're saying might be irreplaceabl
 
 Done rambling?
 
-Hit `Alt + W` again, it launches, stops recording, finishes the remaining audio using the local [Whisper](https://github.com/openai/whisper) model (you choose/download through the CLI) and [VAD](https://developers.openai.com/api/docs/guides/realtime-vad) model, copies the entire text, notifies you, or pipes to another command, removes the completed session, and kills itself again (back to 0 MB RAM).
+Hit `Alt + W` again, it launches, stops recording, finishes the remaining audio using the local [Whisper](https://github.com/openai/whisper) model (you choose/download through the CLI) and [VAD](https://developers.openai.com/api/docs/guides/realtime-vad) model, copies the entire text, notifies you, or pipes to another command, archives the session, and kills itself again (back to 0 MB RAM).
 
 Optional [advanced options](#advanced) also exists (GPU acceleration, quantization, build tuning). 
 
@@ -158,8 +158,12 @@ A session may contain:
 | `recording.wav` | Contains the original captured audio. |
 | `rec.err` | Captures errors written by the recorder. |
 | `stream.pid` | Identifies the worker and recorder. |
-| `stream.err` | Captures worker diagnostics and inference timings. |
-| `transcript.txt` | Contains the committed portion of the transcript. |
+| `stream.err` | Records model settings, VAD intervals, exact audio ranges, raw hypotheses, word timing, confidence, repairs and failures. |
+| `rec.stop` | Records the signal that stopped the recorder. |
+| `chunk-N.txt` | Stores the latest window with speech intervals and recognized words. |
+| `transcript.txt` | Contains the current transcript. Earlier passages can change during recovery. |
+| `coverage.tsv` | Lists processed sample ranges and the state of the window that advanced each range. |
+| `unresolved.tsv` | Lists outstanding issues by start sample, exclusive end sample, reason, window ID and attempts. |
 | `stream.stopping` | The controller is stopping capture. |
 | `stream.finish` | The recorder has stopped; the worker can make its final reads. |
 | `stream.done` | The worker finished writing the transcript. |
@@ -169,7 +173,9 @@ A session may contain:
 | `cancel` | Requests that active inference abort. |
 | `error.log` | Preserves the actual failure when something goes wrong. |
 
-Successful sessions and explicitly cancelled sessions are cleaned up. Failed or interrupted recordings are kept under a timestamped directory in the same parent so the evidence doesn't disappear with the cleanup.
+Asryx archives rolling sessions in timestamped directories, including successful sessions. Explicit cancellation discards the session. The audio and logs can contain everything you said, including text that never reached the clipboard.
+
+When a transcript looks wrong, check `unresolved.tsv` and find the matching `job=` in `stream.err`. Divide sample positions by 16,000 to get seconds. For example, samples 208000 through 336000 correspond to 13 through 21 seconds. Compare the raw hypothesis, the repair decision and `transcript.txt` with that part of `recording.wav`. A complete `coverage.tsv` only establishes which audio the worker processed.
 
 ## Recording and transcription
 
@@ -187,7 +193,7 @@ Its process identity goes into `rec.pid`, its errors go into `rec.err`, and the 
 
 The controller also starts the transcription worker, releases the lock, and exits. The worker loads two tiny local AI models once and keeps them in memory for the session:
 
-- **Silero VAD (Voice Activity Detection):** A lightweight model that listens for actual human speech versus dead air or background noise. It tells the worker when you're talking and finds natural pauses so sentences don't get sliced in half, and the STT model hallucinates less.
+- **Silero VAD (Voice Activity Detection):** A lightweight model that listens for actual human speech versus dead air or background noise. It tracks speech intervals while the worker reads the WAV.
 - **Whisper:** The speech-to-text model.
 
 The WAV is read and parsed directly (have a look at this tiny audio package [`src/engine/audio`](/src/engine/audio/)).
@@ -218,29 +224,15 @@ Whisper has a 30 second audio context. It's not really "streaming", but we can d
 
 If we simply cut a recording into 30-second chunks, transcribe each chunk and append the text, we'd risk cutting words in half and losing parts of sentences at the boundaries.
 
-The worker starts looking for a pause once a window reaches 20 seconds. It checks the last 3 seconds of audio every 2 seconds, verifies a candidate boundary against the full window, and seals it if there is at least 750 ms of trailing silence. If I keep talking, it seals the window at 30 seconds.
-
-At a hard cut it keeps the last 5 seconds of audio for the next window. If it finds a verified pause, it can reduce that overlap to part of the silence.
+The worker decodes 25 seconds at a time and advances by 20 seconds. Each pair of windows shares five seconds of audio. The last window includes any remaining samples, even if only one new sample arrived.
 
 ```text
-             25s  30s                50s  55s
-Window 1  |------|====|
-Window 2         |====|--------------|====|
-Window 3                             |====|---------- ...
-
-                 shared audio        shared audio
+Window 1    0 .. 25 s
+Window 2   20 .. 45 s
+Window 3   40 .. 65 s
 ```
 
-Each word carries its absolute position in the original recording and its Whisper token IDs. The committed prefix is written to disk. Words near the boundary remain pending until the next inference resolves the shared region.
-
-I've been testing this extensively, safe to say it's working fantastically.
-
-The reconciliation logic matches normalized words by sequence and time. If I say "yes, yes", for example, the second "yes" might be a real second word rather than a duplicate caused by the overlap. It needs both sequence and timing to distinguish the two.
-
-If the results disagree, the worker can run a localized re-decode with audio on either side of the disputed boundary. It keeps the original recording if there's missing speech or unverified coverage.
-
-The next primary inference also receives a short history of the committed transcript in the form of the original Whisper token IDs. That history stays within Whisper's 224-token prompt budget and is limited to 220 bytes of text. Unresolved words aren't included in the prompt. Read about prompting below.
-
+Each primary pass uses the configured prompt. The worker maps word positions back to the original WAV, checks the shared words in sequence and replays ambiguous cuts with surrounding context. A checkpoint of the current transcript is available while you speak. An earlier window can still be repaired after later ones have finished.
 
 ### Inference backend 
 
@@ -258,30 +250,27 @@ When you hit the keybind again, the controller finds the live recorder PID and s
 
 Once capture has stopped, the controller publishes `stream.finish`. The worker drains the remaining audio, reconciles the last overlap, and publishes the finished transcript. If the remaining window consists entirely of audio it already processed, it doesn't run inference again.
 
-After a successful transcription and delivery, `recording.wav` is deleted along with the rest of the disposable session.
+### Validation and recovery
 
+Silero processes new samples in order. Every nonzero window goes through Whisper, including windows where Silero detects no speech. The worker checks for missing passages, empty or punctuation-only results, sparse text, repeated patterns and windows that only repeat the previous overlap.
 
-### VAD safety net
+The same worker uses spare time between primary passes to read suspect intervals from the WAV. A small wording difference in an otherwise matching overlap can be settled immediately. For ambiguous cuts, the worker looks for a single replay that connects both sides without dropping words between matching phrases.
 
-The worker uses the local Silero VAD model (downloaded automatically upon installation along with the `base.en` model at `~/.local/share/asryx/models`).
+For suspected missing speech or hallucinations, the worker tries up to five local decodes. Each pass includes surrounding audio when available, within Whisper's 30-second limit.
 
-Rolling windows retain their original PCM, including silence, so the word timestamps can be reconciled against the original recording. 
+| Attempt | Surrounding audio per side | Decoding |
+| --- | --- | --- |
+| 1 | 2 seconds | Configured prompt, greedy decoding, relaxed silence threshold |
+| 2 | 4 seconds | Deterministic greedy decoding without a prompt |
+| 3 | 3 seconds | Beam search without a prompt |
+| 4 | 1 second | Beam search without a prompt, relaxed silence threshold |
+| 5 | 6 seconds | Deterministic greedy decoding without a prompt, relaxed silence threshold |
 
-VAD isn't infallible. Sometimes it can classify real speech as silence, and Whisper can return far less text than it should.
+Only readings that pass the speech checks enter the comparison. The worker compares normalized words in the target interval using word edit distance. It picks the reading closest to its two nearest neighbours once each differs by at most a third of the longer word sequence. The chosen passage keeps its original wording. The session log records the raw readings, rejection reasons and selection.
 
-For example, say you speak for 30 seconds about the political and economic state of the world and then all you get is: "Hey, Hey".
+Stopping drains the WAV and finishes pending attempts. If at least one second of suspected missing speech remains across intervals, or inference itself failed and is still unresolved, the worker runs Whisper on the full recording with the loaded model. Internal VAD filtering stays disabled. This fallback can take substantially longer and uses memory proportional to the recording length.
 
-It runs a check here.
-
-It compares the amount of meaningful content Whisper returned against how many seconds of speech Silero detected.
-
-The threshold is conservative. It assumes that even extremely slow speech should produce roughly 1 meaningful content unit for every 8 seconds of detected speech, with a minimum of 1.
-
-When it has detected at least a second of speech and the result is suspicious, it performs a second inference pass using the same loaded model and samples, with non-speech handling made more permissive. On rolling windows it also drops the accumulated conversation context from the prompt, keeping the user's configured prompt.
-
-It replaces the first result only when it is no longer suspicious or contains at least twice as much meaningful content. If the retry is empty or worse, the original output stays.
-
-There's another recovery check for a window that appears to only contain the already-transcribed overlap despite having new speech. If the result doesn't cover the new audio, it retries the window and retains the recording if that speech still can't be recovered.
+Unresolved intervals stay in `unresolved.tsv` and trigger a session warning. If the worker still suspects hallucinated text, it keeps the transcript for review without changing the clipboard. A successful copy uses the ordinary clipboard notification. A transcript with a warning never runs through `pipe_to`.
 
 ## Clipboard and piping
 
@@ -301,7 +290,7 @@ as the X11 fallback.
 
 The transcript is sent through the clipboard process's standard input.
 
-If clipboard delivery succeeds and no custom command is configured, the session is finished and cleaned.
+If clipboard delivery succeeds and no custom command is configured, the rolling session is archived.
 
 When `pipe_to` is configured, the transcript is then passed to the configured command through standard input:
 
@@ -313,26 +302,7 @@ If the custom command fails, the transcript has already been copied. The program
 
 ## Failure handling
 
-The source relies heavily on `std::expected`.
-
-Errors are first class citizens here. There's no "do these 55 steps and catch all" just to say "oops something happened."
-
-Quite a refresher from exceptions to say the least.
-
-Also, there's a bit of perf gains here, since errors are handled at compile-time as value types rather than runtime exceptions, keeping the execution path extremely tight (compiles with `-fno-exceptions` and `-fno-rtti`).
-
-The worker can encounter an error, the recorder can die, and your configured pipe command can fail. I want to know exactly what happened without losing the recording in the process.
-
-Here's a snippet of the result-able code:
-
-```cpp
-YX_TRY(request, _request_for(dir));
-YX_TRY(context, asr::whisper::load_context(request.model_path));
-YX_TRY(vad, asr::whisper::load_vad_context(request.vad_model_path));
-YX_TRY(initial_prompt, asr::whisper::tokenize_prompt(context, request.prompt));
-```
-
-Failure propagation in [`src/runtime/stream/worker.cpp`](/src/runtime/stream/worker.cpp).
+[The worker](/src/runtime/stream/worker.cpp) uses ryx to distinguish an operation failure from a decode that ran successfully but left speech unresolved. For example, `WhisperFullFailed` records Whisper’s status alongside the model and decoding mode. The preceding `decode` line gives the job and the exact WAV range.
 
 If the recorder disappears while you're speaking, the worker keeps the prefix it has already decoded. It doesn't assume that the recording has finished and discard the session. So hit the keybind to finish processing the audio that's actually available. If the recorder crashed without updating its WAV header, the worker can recover complete samples from its current byte offset.
 
@@ -352,9 +322,9 @@ If transcription fails, the program preserves the original recording and the par
 
 A new recording archives a session left behind by a previous boot and removes retained sessions older than 10 days. There's no timer or background service doing cleanup.
 
-The worker syncs the committed text and the corresponding audio before moving on. A recorder that wasn't capturing audio can't recover samples it never wrote, but an inference failure shouldn't cost me the recording I actually made.
+The worker syncs each window and its corresponding audio before moving on. A recorder that wasn't capturing audio can't recover samples it never wrote, but an inference failure shouldn't cost me the recording I actually made.
 
-During a recording you can inspect the text that has already been committed:
+During a recording you can inspect the current transcript:
 
 ```bash
 cat ~/.local/state/asryx/sessions/active/transcript.txt
@@ -384,17 +354,18 @@ flowchart LR
     I --> J["VAD + window selection"]
     J --> K["run inference"]
     K --> L["reconcile overlap"]
-    L --> M["append committed text"]
+    L --> M["update transcript"]
     M -->|"more audio"| I
 
     C -->|"yes"| F["stop recorder"] --> G["publish stream.finish"]
     G --> I
-    M -->|"finished"| P["publish transcript"]
-    P --> Q["copy clipboard"]
-    Q --> R{"pipe_to set?"}
+    M -->|"finished"| P["drain recovery and publish result"]
+    P -->|"deliverable"| Q["copy clipboard"]
+    P -->|"review only"| U
+    Q --> R{"complete and pipe_to set?"}
     R -->|"yes"| S["pipe + notify"]
     R -->|"no"| T["notify"]
-    S --> U["cleanup or retain"]
+    S --> U["archive session"]
     T --> U
     K -->|"failure"| V["retain session for recovery"]
 
@@ -494,7 +465,7 @@ Earlier, I spoke for 8 minutes using `medium.en` (Q4 quantized). It took 2 secon
 
 Both were on my mid range 3 year old i7 using CPU inference. 
 
-When transcription finishes, the transcript is copied, the model context is released, the temporary audio is removed (unless there was a failure or recovery warning), and the process exits.
+When transcription finishes, the transcript is copied, the model context is released, the rolling session is archived, and the process exits.
 
 The footprint returns to zero.
 
