@@ -39,6 +39,11 @@ _asryx_install_dep_recipe() {
     return 0
   fi
 
+  # Invalidate executable readiness before changing the pinned checkout.
+  if [[ "${DEP_READY_EXECUTABLE:-0}" == 1 ]]; then
+    rm -f -- "${DEP_READY_PATH}"
+  fi
+
   if declare -F dep_repo_url >/dev/null; then
     dep_repo="$(dep_repo_url)"
   fi
@@ -87,6 +92,9 @@ _asryx_dep_installed() {
 
   [[ -d "${dep_source_dir}/.git" ]] || return 1
   [[ -e "${dep_ready_path}" ]] || return 1
+  if [[ "${DEP_READY_EXECUTABLE:-0}" == 1 ]]; then
+    [[ -f "${dep_ready_path}" && -x "${dep_ready_path}" && -s "${dep_ready_path}" ]] || return 1
+  fi
 
   local installed_rev=""
   installed_rev="$(git -C "${dep_source_dir}" rev-parse HEAD)"
@@ -137,6 +145,6 @@ _asryx_build_dep_if_needed() {
 _asryx_reset_dep_recipe() {
   unset DEP_NAME DEP_REPO DEP_REV DEP_DIR_REL DEP_BUILD_DIR_REL DEP_INSTALL_DIR_REL
   unset DEP_READY_PATH_REL DEP_SOURCE_DIR DEP_BUILD_DIR DEP_INSTALL_DIR DEP_READY_PATH
-  unset DEP_SYNC_SUBMODULES
+  unset DEP_SYNC_SUBMODULES DEP_READY_EXECUTABLE
   unset -f dep_build dep_repo_url
 }
