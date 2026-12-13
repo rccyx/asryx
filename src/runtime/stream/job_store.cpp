@@ -1,5 +1,6 @@
 #include "runtime/stream/job_store.hpp"
 
+#include "platform/report.hpp"
 #include "platform/result.hpp"
 
 #include <array>
@@ -7,7 +8,9 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
+#include <ryx/ryx.hpp>
 #include <sstream>
 #include <unistd.h>
 #include <utility>
@@ -25,7 +28,7 @@ std::string _serialize(const rolling::Job& job)
   const auto& speech = job.speech;
   out << std::setprecision(std::numeric_limits<double>::max_digits10) << speech.end << ' '
       << speech.seconds << ' ' << speech.uncertain << ' ' << speech.detector_failed << ' '
-      << speech.weak << ' ' << speech.intervals.size() << '\n';
+      << speech.intervals.size() << '\n';
   for (const auto& interval : speech.intervals) {
     out << interval.begin << ' ' << interval.end << '\n';
   }
@@ -98,6 +101,34 @@ ryx::Result<void, std::error_code> _publish(const Path& tmp, const Path& path)
       [&](std::error_code& error) { std::filesystem::rename(tmp, path, error); });
 }
 
+ryx::Result<void, std::error_code> _checkpoint(const Path& path, std::string_view data)
+{
+  auto tmp = path;
+  tmp += ".tmp";
+  using Saved = ryx::Result<void, std::error_code>;
+  for (unsigned attempt = 1;; ++attempt) {
+    const auto failed = [attempt](const auto& failure) -> Saved {
+      std::clog << platform::render(failure) << " attempt=" << attempt << '\n' << std::flush;
+      return ryx::err(failure.cause);
+    };
+    auto saved =
+        ryx::run<"CheckpointWriteFailed">([&] { return _write(tmp, data); })
+            .next<"StagedVerificationFailed">([&] { return _verify(tmp, data); })
+            .next<"CheckpointRenameFailed">([&] { return _publish(tmp, path); })
+            .next<"DirectorySyncFailed">([&] { return _sync_dir(path.parent_path()); })
+            .next<"CheckpointVerificationFailed">([&] { return _verify(path, data); })
+            .ctx(path)
+            .match([]() -> Saved { return ryx::ok(); }, ryx::on<"CheckpointWriteFailed">(failed),
+                   ryx::on<"StagedVerificationFailed">(failed),
+                   ryx::on<"CheckpointRenameFailed">(failed),
+                   ryx::on<"DirectorySyncFailed">(failed),
+                   ryx::on<"CheckpointVerificationFailed">(failed));
+    if (saved || attempt == 3) {
+      return saved;
+    }
+  }
+}
+
 ryx::Result<rolling::Job, std::error_code> _malformed()
 {
   return ryx::err(std::make_error_code(std::errc::bad_message));
@@ -125,22 +156,12 @@ JobStore::JobStore(Path dir)
 ryx::Result<void, std::error_code> JobStore::save(const rolling::Job& job) const
 {
   const auto path = _dir / ("chunk-" + std::to_string(job.id) + ".txt");
-  auto tmp = path;
-  tmp += ".tmp";
-  const auto data = _serialize(job);
-  const auto save = [&] {
-    return _write(tmp, data)
-        .and_then([&] { return _verify(tmp, data); })
-        .and_then([&] { return _publish(tmp, path); })
-        .and_then([&] { return _sync_dir(_dir); })
-        .and_then([&] { return _verify(path, data); });
-  };
-  // a transient write or verify failure is worth two more tries before the job is lost
-  auto result = save();
-  for (unsigned attempt = 1; !result && attempt < 3; ++attempt) {
-    result = save();
-  }
-  return result;
+  return _checkpoint(path, _serialize(job));
+}
+
+ryx::Result<void, std::error_code> JobStore::transcript(std::string_view text) const
+{
+  return _checkpoint(_dir / "transcript.txt", text);
 }
 
 ryx::Result<rolling::Job, std::error_code> JobStore::load(std::uint64_t id) const
@@ -156,7 +177,7 @@ ryx::Result<rolling::Job, std::error_code> JobStore::load(std::uint64_t id) cons
             job.begin >= job.end || job.end - job.begin > rolling::LIMIT || job.attempt > 8 ||
             state < 0 || state > 2 ||
             !(in >> speech.end >> speech.seconds >> speech.uncertain >> speech.detector_failed >>
-              speech.weak >> count) ||
+              count) ||
             count > rolling::LIMIT || speech.end > job.end - job.begin)
         {
           return _malformed();
@@ -199,42 +220,25 @@ ryx::Result<void, rolling::Fault> JobStore::write_coverage(std::uint64_t count,
   const auto whole = [end](std::error_code cause) {
     return rolling::Fault{.job = 0, .begin = 0, .end = end, .cause = cause};
   };
-  TranscriptFile ledger(_dir / "coverage.tsv");
-  TranscriptFile unresolved(_dir / "unresolved.tsv");
-  if (auto opened = ledger.opened().and_then([&] { return unresolved.opened(); }); !opened) {
-    return ryx::err(whole(opened.error()));
-  }
+  std::ostringstream rows;
   std::uint64_t cursor = 0;
   for (std::uint64_t id = 0; id < count; ++id) {
-    auto written = load(id)
-                       .transform_error([id](std::error_code cause) {
-                         return rolling::Fault{.job = id, .begin = 0, .end = 0, .cause = cause};
-                       })
-                       .and_then([&](const rolling::Job& job) {
-                         const auto at = [&job](std::error_code cause) {
-                           return rolling::Fault{.job = job.id,
-                                                 .begin = job.begin,
-                                                 .end = job.end,
-                                                 .cause = cause};
-                         };
-                         auto row =
-                             ledger.append(std::to_string(cursor) + "\t" + std::to_string(job.end) +
-                                           "\t" + _state_name(job.state) + "\n");
-                         if (row && job.state == rolling::CoverageState::unresolved) {
-                           row = unresolved.append(std::to_string(job.begin) + "\t" +
-                                                   std::to_string(job.end) + "\n");
-                         }
-                         cursor = job.end;
-                         return row.transform_error(at);
-                       });
-    if (!written) {
-      return ryx::err(written.error());
+    const auto job = load(id);
+    if (!job) {
+      return ryx::err(rolling::Fault{id, cursor, end, job.error(), "read chunk for coverage"});
     }
+    if (job->begin > cursor || job->end <= cursor || job->end > end) {
+      return ryx::err(rolling::Fault{id, job->begin, job->end,
+                                     std::make_error_code(std::errc::bad_message),
+                                     "discontinuous coverage"});
+    }
+    rows << cursor << '\t' << job->end << '\t' << _state_name(job->state) << '\n';
+    cursor = job->end;
   }
   if (cursor != end) {
     return ryx::err(whole(std::make_error_code(std::errc::bad_message)));
   }
-  return ryx::ok();
+  return _checkpoint(_dir / "coverage.tsv", rows.str()).transform_error(whole);
 }
 
 } // namespace runtime::stream::worker

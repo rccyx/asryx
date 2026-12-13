@@ -73,6 +73,7 @@ class JobStore final
 public:
   explicit JobStore(std::filesystem::path dir);
   ryx::Result<void, std::error_code> save(const engine::transcription::rolling::Job& job) const;
+  ryx::Result<void, std::error_code> transcript(std::string_view text) const;
   // a record that doesn't parse back into a sane job fails with bad_message
   ryx::Result<engine::transcription::rolling::Job, std::error_code> load(std::uint64_t id) const;
   ryx::Result<void, engine::transcription::rolling::Fault> write_coverage(std::uint64_t count,
