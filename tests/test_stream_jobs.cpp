@@ -17,194 +17,116 @@ namespace r = engine::transcription::rolling;
 using Words = std::vector<r::Word>;
 constexpr auto RATE = r::RATE;
 
-struct Fixture
-{
-  std::vector<float> pcm;
-  std::map<std::uint64_t, r::Job> records;
-  std::vector<std::pair<unsigned, r::DecodePurpose>> calls;
-  unsigned prepares = 0;
-  bool silence = false;
-  bool fail_forever = false;
-  bool fail_recovery_read = false;
-  unsigned recover_at = 3;
-  std::map<unsigned, unsigned> attempts;
-};
+using namespace rolling_fakes;
 
-r::Jobs _jobs(Fixture& f)
+void failed_read_preserves_target()
 {
-  return r::Jobs(
-      [&f](std::span<const float> audio, std::span<const std::int32_t>, const r::Speech&,
-           r::DecodePurpose purpose) {
-        const auto first = static_cast<unsigned>(audio.front());
-        f.calls.emplace_back(first, purpose);
-        if (first == 26 && (++f.attempts[first] < f.recover_at || f.fail_forever)) {
-          return ryx::ok(rolling_fakes::heard(Words{
-              {0, audio.size(), ","}
-          }));
-        }
-        Words words;
-        for (std::uint64_t begin = 0; begin < audio.size();) {
-          const auto sample = audio[begin];
-          auto end = begin + 1;
-          while (end < audio.size() && audio[end] == sample) {
-            ++end;
-          }
-          words.push_back({begin, end, " w" + std::to_string(static_cast<unsigned>(sample))});
-          begin = end;
-        }
-        return ryx::ok(rolling_fakes::heard(std::move(words)));
-      },
-      [&f](std::span<const float> audio) {
-        if (f.silence) {
-          return r::Speech{.end = 0, .seconds = 0.0};
-        }
-        return r::Speech{.end = audio.size(),
-                         .seconds = static_cast<double>(audio.size()) / RATE,
-                         .intervals = {{0, audio.size()}}};
-      },
-      [&f] {
-        ++f.prepares;
-        return ryx::ok(std::vector<std::int32_t>{42});
-      },
-      [&f](std::uint64_t begin,
-           std::uint64_t end) -> ryx::Result<std::vector<float>, std::error_code> {
-        if (f.fail_recovery_read) {
-          return ryx::err(std::make_error_code(std::errc::io_error));
-        }
-        return ryx::ok(std::vector<float>(f.pcm.begin() + static_cast<std::ptrdiff_t>(begin),
-                                          f.pcm.begin() + static_cast<std::ptrdiff_t>(end)));
-      },
-      [&f](const r::Job& job) {
-        f.records[job.id] = job;
-        return ryx::ok();
-      },
-      [&f](std::uint64_t id) { return ryx::ok(f.records.at(id)); });
-}
-
-// each second of PCM holds its own index, so a decoded word says which second it came from
-void _fill(Fixture& f, unsigned seconds)
-{
-  f.pcm.resize(seconds * RATE);
-  for (std::uint64_t i = 0; i < f.pcm.size(); ++i) {
-    const std::uint64_t second = (i / RATE) + 1;
-    f.pcm[i] = static_cast<float>(second);
-  }
-}
-
-void _out_of_order()
-{
-  Fixture f;
-  _fill(f, 100);
-  auto jobs = _jobs(f);
-  for (std::uint64_t at = 0; at < f.pcm.size(); at += 5 * RATE) {
-    const auto previous = jobs.count();
-    ASSERT(jobs.append(std::span<const float>(f.pcm).subspan(at, 5 * RATE)));
-    if (jobs.count() != previous && jobs.count() > 2 && jobs.pending()) {
-      ASSERT(jobs.recover_one());
+  Recording recording(20 * RATE);
+  auto jobs = recording.jobs([](r::DecodeInput input) {
+    if (input.purpose == r::DecodePurpose::primary) {
+      return ryx::ok(heard({}));
     }
-  }
-  ASSERT(f.records.at(1).state == r::CoverageState::unresolved);
-  ASSERT(f.records.at(2).state == r::CoverageState::recognized);
-  ASSERT(jobs.seal_tail());
-  while (jobs.pending()) {
-    ASSERT(jobs.recover_one());
-  }
-  ASSERT(f.records.at(1).state == r::CoverageState::recognized);
-  std::string result;
-  const auto complete = jobs.assemble([&](std::string_view text) {
-    result += text;
-    return ryx::ok();
+    return ryx::ok(heard(seconds(input)));
   });
-  ASSERT(complete && *complete);
-  std::string expected;
-  for (unsigned i = 1; i <= 100; ++i) {
-    expected += " w" + std::to_string(i);
-  }
-  ASSERT(result == expected);
-  ASSERT(f.prepares == 1);
-}
-
-void _recovery_keeps_job_after_read_failure()
-{
-  Fixture f;
-  _fill(f, 80);
-  auto jobs = _jobs(f);
-  ASSERT(jobs.append(f.pcm));
+  ASSERT(jobs.append(recording.samples));
   ASSERT(jobs.seal_tail());
-  // audio after the seal has no job to land in, and assembling with work pending is refused
-  const auto late = jobs.append(f.pcm);
-  ASSERT(!late);
-  ASSERT(late.error().cause == std::errc::invalid_argument);
+  ASSERT(jobs.append(recording.samples).error().cause == std::errc::invalid_argument);
   const auto early = jobs.assemble(
       [](std::string_view) -> ryx::Result<void, std::error_code> { return ryx::ok(); });
-  ASSERT(!early);
-  ASSERT(early.error().cause == std::errc::operation_in_progress);
-  f.fail_recovery_read = true;
-  // the fault names the job and the samples it covers, with the read's own cause
-  const auto failed = jobs.recover_one();
-  ASSERT(!failed);
-  ASSERT(failed.error().job == 1);
-  ASSERT(failed.error().begin == f.records.at(1).begin);
-  ASSERT(failed.error().end == f.records.at(1).end);
-  ASSERT(failed.error().cause == std::errc::io_error);
+  ASSERT(!early && early.error().cause == std::errc::operation_in_progress);
+  recording.unreadable = true;
+  ASSERT(jobs.recover_one());
+  ASSERT(recording.reads.size() == 1);
+  ASSERT(recording.reads.front().begin == 0);
+  ASSERT(recording.reads.front().end == 20 * RATE);
+  ASSERT(jobs.unresolved().contains("empty"));
   ASSERT(jobs.pending());
-  // the read callback sees this through its reference capture, which cppcheck can't follow
-  // cppcheck-suppress redundantAssignment
-  f.fail_recovery_read = false;
-  while (jobs.pending()) {
-    ASSERT(jobs.recover_one());
-  }
-  ASSERT(f.records.at(1).state == r::CoverageState::recognized);
+  recording.unreadable = false;
+  ASSERT(finish(jobs));
+  ASSERT(jobs.transcript().ends_with(" w19"));
 }
 
-void _exhausted_job_preserves_other_chunks()
+void earlier_passage_can_be_repaired_after_later_windows()
 {
-  Fixture f;
-  _fill(f, 80);
-  f.fail_forever = true;
-  auto jobs = _jobs(f);
-  ASSERT(jobs.append(f.pcm));
-  ASSERT(jobs.seal_tail());
-  unsigned turns = 0;
-  while (jobs.pending()) {
-    ASSERT(++turns <= 7);
-    ASSERT(jobs.recover_one());
-  }
-  ASSERT(f.records.at(1).attempt == 8);
-  ASSERT(f.records.at(1).state == r::CoverageState::unresolved);
-  ASSERT(f.records.at(2).state == r::CoverageState::recognized);
-  std::string result;
-  const auto complete = jobs.assemble([&](std::string_view text) {
-    result += text;
-    return ryx::ok();
+  Recording recording(100 * RATE);
+  auto jobs = recording.jobs([](r::DecodeInput input) {
+    auto words = seconds(input);
+    if (input.purpose == r::DecodePurpose::primary && input.audio.begin == 20 * RATE) {
+      words.erase(words.begin() + 6, words.begin() + 14);
+    }
+    return ryx::ok(heard(std::move(words)));
   });
-  ASSERT(complete && !*complete);
-  ASSERT(result.find(" w1 ") != std::string::npos);
-  ASSERT(result.ends_with(" w80"));
-  ASSERT(result.find(',') == std::string::npos);
-  ASSERT(!f.records.at(1).words.empty());
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(jobs.pending());
+  ASSERT(recording.records.at(1).state == r::CoverageState::unresolved);
+  ASSERT(recording.records.at(2).state == r::CoverageState::recognized);
+  ASSERT(jobs.transcript().ends_with(" w84"));
+  ASSERT(jobs.recover_one());
+  ASSERT(recording.reads.size() == 1);
+  ASSERT(recording.reads.front().begin == 24 * RATE);
+  ASSERT(recording.reads.front().end == 36 * RATE);
+  ASSERT(finish(jobs));
+  std::string expected;
+  for (unsigned i = 0; i < 100; ++i) {
+    expected += " w" + std::to_string(i);
+  }
+  ASSERT(jobs.transcript() == expected);
 }
 
-void _silence()
+void persistent_read_failure_does_not_block_later_windows()
 {
-  for (const auto seconds : {0U, 1U, 45U}) {
-    Fixture f;
-    _fill(f, seconds);
-    f.silence = true;
-    auto jobs = _jobs(f);
-    ASSERT(jobs.append(f.pcm));
-    ASSERT(jobs.seal_tail());
-    ASSERT(!jobs.pending());
-    std::string result;
-    const auto complete = jobs.assemble([&](std::string_view text) {
-      result += text;
-      return ryx::ok();
-    });
-    ASSERT(complete && *complete);
-    ASSERT(result.empty());
-    ASSERT(f.prepares == 0);
-    ASSERT(f.calls.empty());
+  Recording recording(45 * RATE);
+  auto jobs = recording.jobs([](r::DecodeInput input) {
+    auto words = seconds(input);
+    if (input.audio.begin == 0) {
+      words.erase(words.begin() + 6, words.begin() + 14);
+    }
+    return ryx::ok(heard(std::move(words)));
+  });
+  const std::span<const float> samples(recording.samples);
+  ASSERT(jobs.append(samples.first(r::TARGET)));
+  recording.unreadable = true;
+  ASSERT(jobs.recover_one());
+  ASSERT(jobs.append(samples.subspan(r::TARGET)));
+  ASSERT(!finish(jobs));
+  ASSERT(recording.reads.size() == 6);
+  ASSERT(jobs.unresolved().contains("speech_gap\t0\t5"));
+  ASSERT(jobs.transcript().ends_with(" w44"));
+}
+
+void separate_failed_windows_recover_without_blocking_new_speech()
+{
+  Recording recording(105 * RATE);
+  unsigned primaries = 0;
+  auto jobs = recording.jobs([&](r::DecodeInput input) {
+    ASSERT(input.purpose != r::DecodePurpose::batch);
+    if (input.purpose == r::DecodePurpose::primary) {
+      ++primaries;
+      if (input.audio.begin == 0 || input.audio.begin == 40 * RATE) {
+        return ryx::ok(heard({
+            {0, r::TARGET, " Thank you for watching."}
+        }));
+      }
+    }
+    return ryx::ok(heard(seconds(input)));
+  });
+  const std::span<const float> pcm(recording.samples);
+  ASSERT(jobs.append(pcm.first(65 * RATE)));
+  ASSERT(jobs.recover_one());
+  ASSERT(jobs.append(pcm.subspan(65 * RATE)));
+  ASSERT(primaries == 5);
+  ASSERT(jobs.transcript().ends_with(" w104"));
+  while (jobs.pending()) {
+    ASSERT(jobs.recover_one());
   }
+  ASSERT(recording.reads.size() == 6);
+  std::string expected;
+  for (unsigned i = 0; i < 105; ++i) {
+    expected += " w" + std::to_string(i);
+  }
+  ASSERT(jobs.transcript() == expected);
+  ASSERT(finish(jobs));
+  ASSERT(jobs.transcript() == expected);
 }
 
 void _store()
@@ -222,6 +144,10 @@ void _store()
       .words = {{0, RATE, " a \"quoted\" word\n", {}, true, 0.9F}},
       .speech = {.end = RATE, .seconds = 1.0, .intervals = {{0, RATE}}}
   };
+  ASSERT(store.transcript(" previous"));
+  std::filesystem::create_directory(dir / "transcript.txt.tmp");
+  ASSERT(!store.transcript(" new"));
+  ASSERT(platform::read_file(dir / "transcript.txt").value() == " previous");
   ASSERT(store.save(job));
   const auto loaded = store.load(0);
   ASSERT(loaded);
@@ -235,7 +161,7 @@ void _store()
 
   // coverage that doesn't reach the recording's end is a broken ledger
   ASSERT(platform::safe_delete_file(dir / "coverage.tsv").has_value());
-  ASSERT(platform::safe_delete_file(dir / "unresolved.tsv").has_value());
+
   const auto short_coverage = store.write_coverage(1, 2 * RATE);
   ASSERT(!short_coverage);
   ASSERT(short_coverage.error().cause == std::errc::bad_message);
@@ -253,10 +179,10 @@ void _store()
 
 void run_test_stream_jobs()
 {
-  _out_of_order();
-  _recovery_keeps_job_after_read_failure();
-  _exhausted_job_preserves_other_chunks();
-  _silence();
+  failed_read_preserves_target();
+  earlier_passage_can_be_repaired_after_later_windows();
+  persistent_read_failure_does_not_block_later_windows();
+  separate_failed_windows_recover_without_blocking_new_speech();
   _store();
   std::cout << "test_stream_jobs passed\n";
 }

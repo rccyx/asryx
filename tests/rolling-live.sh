@@ -145,11 +145,7 @@ fi
 [[ -s "$ASRYX_TEST_CLIPBOARD" ]]
 [[ ! -e "$session/stream.pid" ]]
 [[ ! -e "$session" ]]
-if [[ "$mode" == recorder-exit || "$mode" == recorder-crash ]]; then
-  [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "partial transcription copied (recording retained)" ]]
-else
-  [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "transcription copied to clipboard." ]]
-fi
+[[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "transcription copied to clipboard." ]]
 shopt -s nullglob
 retained=("${session%/*}"/????-??-??_??-??-??*)
 [[ ${#retained[@]} -eq 1 ]]

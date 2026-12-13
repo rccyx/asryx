@@ -71,6 +71,7 @@ MOCK
 chmod +x "$root/bin/"*
 printf 'clipboard sentinel\n' > "$ASRYX_TEST_CLIPBOARD"
 count=0
+primaries=0
 for mode in empty silence hiss click silence; do
   count=$((count + 1))
   export ASRYX_TEST_MODE="$mode"
@@ -87,7 +88,12 @@ for mode in empty silence hiss click silence; do
   done
   # A silence regression must fail on latency as well as text correctness.
   started="$(date +%s%N)"
-  timeout "${ASRYX_TEST_QUIET_TIMEOUT:-3s}" "$binary"
+  limit=3s
+  if [[ "$mode" == hiss || "$mode" == click ]]; then
+    limit=30s
+    primaries=$((primaries + 1))
+  fi
+  timeout "${ASRYX_TEST_QUIET_TIMEOUT:-$limit}" "$binary"
   elapsed_ms=$(( ($(date +%s%N) - started) / 1000000 ))
   [[ "$("$binary" status)" == idle ]]
   if [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFY")" != "no output" ]]; then
@@ -96,9 +102,10 @@ for mode in empty silence hiss click silence; do
   fi
   test "$(cat "$ASRYX_TEST_CLIPBOARD")" = "clipboard sentinel"
   test "$(find "${session%/*}" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq "$count"
-  if grep -E 'rolling: (loading Whisper model|whisper |decoded |suspicious output)' \
-      "${session%/*}"/*/stream.err; then
-    printf 'silence unexpectedly invoked Whisper\n' >&2
+  # Every nonzero fixture gets a primary decode even if Silero misses it.
+  actual="$(awk '/^rolling: whisper / {n++} END {print n+0}' "${session%/*}"/*/stream.err)"
+  if [[ "$actual" != "$primaries" ]]; then
+    printf 'expected %d primary passes, got %d passes\n' "$primaries" "$actual" >&2
     exit 1
   fi
   printf 'silent rapid stop (%s): passed in %s ms\n' "$mode" "$elapsed_ms"

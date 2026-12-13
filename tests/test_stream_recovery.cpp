@@ -1,274 +1,234 @@
-#include "engine/transcription/rolling/reconcile.hpp"
-#include "engine/transcription/rolling/rolling.hpp"
-#include "engine/transcription/vad/speech.hpp"
 #include "tests/rolling_fakes.hpp"
 #include "tests/tests.hpp"
 
-#include <algorithm>
 #include <iostream>
-#include <libassert/assert.hpp>
-#include <system_error>
-#include <vector>
 
 namespace {
+using namespace rolling_fakes;
 
-namespace rolling = engine::transcription::rolling;
-using Words = std::vector<rolling::Word>;
-using Purpose = rolling::DecodePurpose;
-
-rolling::Speech _continuous(std::span<const float> audio)
+void punctuation_recovers_during_capture()
 {
-  return rolling::Speech{.end = audio.size(),
-                         .seconds = static_cast<double>(audio.size()) / rolling::RATE};
-}
-
-rolling::Speech _full_speech(std::span<const float> audio)
-{
-  return rolling::Speech{.end = audio.size(),
-                         .seconds = static_cast<double>(audio.size()) / rolling::RATE,
-                         .intervals = {{0, audio.size()}}};
-}
-
-Words _speech_words(std::span<const float> audio)
-{
-  Words words;
-  for (std::uint64_t t = 0; t < audio.size(); t += rolling::RATE) {
-    words.push_back({t, std::min<std::uint64_t>(t + rolling::RATE, audio.size()), " word", {2}});
+  Recording recording(r::TARGET);
+  auto jobs = recording.jobs([](r::DecodeInput input) {
+    if (input.purpose == r::DecodePurpose::primary) {
+      return ryx::ok(heard({
+          {0, r::TARGET, ","}
+      }));
+    }
+    return ryx::ok(heard(seconds(input)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(jobs.pending());
+  ASSERT(jobs.transcript().empty());
+  for (unsigned i = 0; i < 3; ++i) {
+    ASSERT(jobs.pending());
+    ASSERT(jobs.recover_one());
   }
-  return words;
+  ASSERT(!jobs.pending());
+  ASSERT(jobs.transcript().ends_with(" w24"));
+  ASSERT(finish(jobs));
 }
 
-void _comma_after_forty_five_seconds_recovers_during_recording()
+void five_retries_choose_one_complete_reading()
 {
-  int calls = 0;
-  rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
-          const rolling::Speech&, Purpose purpose) {
-        ++calls;
-        if (calls == 1) {
-          ASSERT(purpose == Purpose::primary);
-          return ryx::ok(rolling_fakes::heard(Words{
-              {0, audio.size(), ",", {99}}
-          }));
-        }
-        if (calls == 2) {
-          ASSERT(purpose == Purpose::independent);
-          ASSERT(prompt.empty());
-        }
-        else {
-          ASSERT(purpose == Purpose::primary);
-          ASSERT(std::ranges::find(prompt, 99) == prompt.end());
-        }
-        return ryx::ok(rolling_fakes::heard(_speech_words(audio)));
-      },
-      _full_speech, {1});
-  const auto sec = rolling::RATE;
-  ASSERT(processor.append(std::vector<float>(45 * sec, 0.2F)).has_value());
-  ASSERT(calls == 2);
-  auto transcript = processor.take_committed();
-  const auto prefix_coverage = processor.take_coverage();
-  ASSERT(prefix_coverage.size() == 1);
-  ASSERT(prefix_coverage.front().begin == 0);
-  ASSERT(prefix_coverage.front().end == 25 * sec);
-  ASSERT(prefix_coverage.front().state == rolling::CoverageState::recognized);
-  transcript += processor.finish().value();
-  ASSERT(calls == 3);
-  ASSERT(engine::transcription::vad::content_units(transcript) == 45);
-  ASSERT(!processor.missing_speech());
-  ASSERT(processor.unresolved().empty());
-  const auto tail_coverage = processor.take_coverage();
-  ASSERT(tail_coverage.size() == 1);
-  ASSERT(tail_coverage.front().begin == 25 * sec);
-  ASSERT(tail_coverage.front().end == 45 * sec);
+  Recording recording(20 * r::RATE);
+  unsigned retries = 0;
+  auto jobs = recording.jobs([&](r::DecodeInput input) {
+    ASSERT(input.purpose != r::DecodePurpose::batch);
+    if (input.purpose == r::DecodePurpose::primary) {
+      return ryx::ok(heard({
+          {0,            10 * r::RATE, " Thank"},
+          {10 * r::RATE, r::TARGET,    " you." }
+      }));
+    }
+    auto words = seconds(input);
+    ++retries;
+    if (retries == 1 || retries == 4) {
+      for (auto& word : words) {
+        word.text += retries == 1 ? "x" : "y";
+      }
+    }
+    if (retries == 2) {
+      words[4].text = " alternate";
+    }
+    if (retries == 3) {
+      words[5].text = " different";
+    }
+    if (retries == 5) {
+      words.front().text = " W0,";
+    }
+    return ryx::ok(heard(std::move(words)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(finish(jobs));
+  ASSERT(retries == 5);
+  ASSERT(jobs.transcript() ==
+         " W0, w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19");
 }
 
-void _persistent_punctuation_is_never_committed()
+void repeated_hallucination_stays_in_the_session()
 {
-  int calls = 0;
-  rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
-          const rolling::Speech&, Purpose purpose) {
-        ++calls;
-        if (purpose != Purpose::primary) {
-          ASSERT(prompt.empty());
-        }
-        return ryx::ok(rolling_fakes::heard(Words{
-            {0, audio.size(), "……。", {99}}
-        }));
-      },
-      _full_speech);
-  ASSERT(processor.append(std::vector<float>(45 * rolling::RATE, 0.2F)).has_value());
-  ASSERT(processor.take_committed().empty());
-  ASSERT(processor.finish().value().empty());
-  ASSERT(processor.missing_speech());
-  ASSERT(!processor.unresolved().empty());
-  ASSERT(calls <= 16);
+  Recording recording(20 * r::RATE);
+  auto jobs = recording.jobs([](r::DecodeInput) {
+    return ryx::ok(heard({
+        {0, 20 * r::RATE, " Thank you for watching."}
+    }));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(!finish(jobs));
+  ASSERT(jobs.review_only());
+  ASSERT(jobs.transcript() == " Thank you for watching.");
 }
 
-void _a_known_middle_gap_uses_only_local_inference()
+void ordinary_thank_you_needs_no_retry()
 {
-  int calls = 0;
-  const auto sec = rolling::RATE;
-  rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
-          const rolling::Speech&, Purpose purpose) {
-        ++calls;
-        if (purpose == Purpose::primary) {
-          auto words = _speech_words(audio);
-          std::erase_if(words, [&](const rolling::Word& word) {
-            return word.begin >= 8 * sec && word.begin < 13 * sec;
-          });
-          return ryx::ok(rolling_fakes::heard(std::move(words)));
-        }
-        ASSERT(purpose == Purpose::localized);
-        ASSERT(prompt.empty());
-        ASSERT(audio.size() < 12 * sec);
-        // The local retry starts at a fractional-second offset. Use the
-        // audio marker to reconstruct the original absolute word positions.
-        const auto start = static_cast<std::uint64_t>(audio.front());
-        Words words;
-        const auto first = (start + sec - 1) / sec * sec;
-        for (auto t = first; t + sec <= start + audio.size(); t += sec) {
-          words.push_back({t - start, t + sec - start, " word", {2}});
-        }
-        return ryx::ok(rolling_fakes::heard(std::move(words)));
-      },
-      _full_speech);
-  std::vector<float> audio(19 * sec);
-  for (std::size_t i = 0; i < audio.size(); ++i) {
-    audio[i] = static_cast<float>(i);
-  }
-  ASSERT(processor.append(audio).has_value());
-  ASSERT(engine::transcription::vad::content_units(processor.finish().value()) == 19);
-  ASSERT(calls == 2);
-  ASSERT(!processor.missing_speech());
+  Recording recording(r::RATE);
+  auto jobs = recording.jobs([](r::DecodeInput input) {
+    ASSERT(input.purpose == r::DecodePurpose::primary);
+    return ryx::ok(heard({
+        {0, r::RATE, " Thank you."}
+    }));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(finish(jobs));
+  ASSERT(jobs.transcript() == " Thank you.");
 }
 
-void _vad_negative_with_unreliable_text_is_not_success()
+void failed_attempts_keep_primary_and_later_text()
 {
-  int calls = 0;
-  rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
-          const rolling::Speech&, Purpose) {
-        ASSERT(prompt.empty());
-        return ryx::ok(rolling_fakes::heard(Words{
-            {0, audio.size(), ++calls == 1 ? " you" : " thanks"}
-        }));
-      },
-      [](std::span<const float>) {
-        return rolling::Speech{.end = 0, .seconds = 0, .uncertain = true};
-      },
-      {1});
-  ASSERT(processor.append(std::vector<float>(2 * rolling::RATE, 0.01F)).has_value());
-  ASSERT(processor.finish().value().empty());
-  ASSERT(calls == 2);
-  ASSERT(processor.missing_speech());
+  Recording recording(45 * r::RATE);
+  unsigned repairs = 0;
+  unsigned batches = 0;
+  auto jobs = recording.jobs([&](r::DecodeInput input) {
+    auto words = seconds(input);
+    if (input.purpose == r::DecodePurpose::batch) {
+      ++batches;
+      ASSERT(input.audio.end == recording.samples.size());
+      words.erase(words.begin() + 8, words.begin() + 15);
+    }
+    else if (input.purpose != r::DecodePurpose::primary) {
+      ++repairs;
+      return ryx::ok(heard({
+          {0, input.samples.size(), ","}
+      }));
+    }
+    else if (input.audio.begin == 0) {
+      words.erase(words.begin() + 8, words.begin() + 15);
+    }
+    return ryx::ok(heard(std::move(words)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  const auto previous = jobs.transcript();
+  ASSERT(!finish(jobs));
+  ASSERT(jobs.transcript() == previous);
+  ASSERT(previous.contains(" w7 w15"));
+  ASSERT(previous.ends_with(" w44"));
+  ASSERT(repairs == 5);
+  ASSERT(batches == 1);
+  ASSERT(jobs.unresolved().contains("128000\t240000\tspeech_gap"));
 }
 
-void _two_correlated_hallucinations_cannot_overwrite_clipboard_text()
+void batch_can_fill_a_missing_middle()
 {
-  int calls = 0;
-  rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
-          const rolling::Speech&, Purpose) {
-        ++calls;
-        ASSERT(prompt.empty());
-        return ryx::ok(rolling_fakes::heard(Words{
-            {0, audio.size(), " you"}
-        }));
-      },
-      [](std::span<const float>) {
-        return rolling::Speech{.end = 0, .seconds = 0, .uncertain = true};
+  Recording recording(45 * r::RATE);
+  auto jobs = recording.jobs([](r::DecodeInput input) {
+    auto words = seconds(input);
+    if (input.purpose != r::DecodePurpose::batch) {
+      std::erase_if(words, [&](const r::Word& word) {
+        const auto pos = word.begin + input.audio.begin;
+        return pos >= 8 * r::RATE && pos < 15 * r::RATE;
       });
-  ASSERT(processor.append(std::vector<float>(rolling::RATE / 2, 0.01F)).has_value());
-  ASSERT(processor.finish().value().empty());
-  ASSERT(calls == 2);
-  ASSERT(processor.missing_speech());
+    }
+    return ryx::ok(heard(std::move(words)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(finish(jobs));
+  ASSERT(jobs.transcript().contains(" w7 w8 w9 w10 w11 w12 w13 w14 w15"));
+  ASSERT(jobs.transcript().ends_with(" w44"));
 }
 
-void _short_genuine_word_is_accepted_without_retry()
+void unrelated_retries_do_not_form_consensus()
 {
-  int calls = 0;
-  rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t>, const rolling::Speech&,
-          Purpose) {
-        ++calls;
-        return ryx::ok(rolling_fakes::heard(Words{
-            {0, audio.size(), " yes"}
-        }));
-      },
-      _full_speech);
-  ASSERT(processor.append(std::vector<float>(rolling::RATE / 3, 0.1F)).has_value());
-  ASSERT(processor.finish().value() == " yes");
-  ASSERT(calls == 1);
-  ASSERT(!processor.missing_speech());
+  Recording recording(20 * r::RATE);
+  unsigned retry = 0;
+  auto jobs = recording.jobs([&](r::DecodeInput input) {
+    if (input.purpose == r::DecodePurpose::primary || input.purpose == r::DecodePurpose::batch) {
+      return ryx::ok(heard({}));
+    }
+    auto words = seconds(input);
+    ++retry;
+    for (auto& word : words) {
+      word.text += std::to_string(retry);
+    }
+    return ryx::ok(heard(std::move(words)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(!finish(jobs));
+  ASSERT(retry == 5);
+  ASSERT(jobs.unresolved().contains("empty"));
 }
 
-void _punctuation_and_overlap_extensions_are_not_evidence()
+void failed_inference_stays_unresolved()
+{
+  Recording recording(r::RATE);
+  auto jobs = recording.jobs(
+      [](r::DecodeInput) { return ryx::ok(r::Hypothesis{.words = {}, .failure = -7}); });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(!finish(jobs));
+  ASSERT(jobs.unresolved().contains("whisper_failed"));
+}
+
+void identical_low_confidence_retries_do_not_establish_success()
+{
+  Recording recording(5 * r::RATE);
+  auto jobs = recording.jobs([](r::DecodeInput input) {
+    auto words = seconds(input);
+    for (auto& word : words) {
+      word.confidence = 0.1F;
+    }
+    return ryx::ok(heard(std::move(words)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(!finish(jobs));
+  ASSERT(jobs.transcript() == " w0 w1 w2 w3 w4");
+  ASSERT(jobs.unresolved().contains("low_confidence"));
+}
+
+void cancel_stops_immediately()
+{
+  Recording recording(r::TARGET);
+  auto jobs = recording.jobs([](r::DecodeInput) -> Decoded {
+    return ryx::err(std::make_error_code(std::errc::operation_canceled));
+  });
+  const auto failed = jobs.append(recording.samples);
+  ASSERT(!failed);
+  ASSERT(failed.error().cause == std::errc::operation_canceled);
+  ASSERT(!jobs.pending());
+}
+
+void multilingual_punctuation_is_not_speech()
 {
   namespace vad = engine::transcription::vad;
   ASSERT(vad::content_units("……。،؛") == 0);
   ASSERT(vad::content_units("yes") == 1);
   ASSERT(vad::content_units("مرحبا") > 0);
   ASSERT(vad::looks_suspicious(",", 0.2));
-  ASSERT(vad::looks_suspicious("hello", 30));
   ASSERT(!vad::retry_is_better(",", "hello", 30));
-  const auto sec = rolling::RATE;
-  const Words previous{
-      {sec, 2 * sec, " anchor"}
-  };
-  const Words extending{
-      {sec,     (2 * sec) + 1, " anchor"},
-      {2 * sec, 3 * sec,       ","      }
-  };
-  ASSERT(!rolling::has_new_words(previous, extending, 2 * sec));
-}
-
-void _decode_failure_is_retried_and_marked_unresolved()
-{
-  int calls = 0;
-  rolling::Processor processor(
-      [&](std::span<const float>, std::span<const std::int32_t>, const rolling::Speech&,
-          Purpose) -> ryx::Result<rolling::Hypothesis, std::error_code> {
-        ++calls;
-        return ryx::ok(rolling::Hypothesis{.words = {}, .inference_failed = true});
-      },
-      _continuous);
-  ASSERT(processor.append(std::vector<float>(rolling::LIMIT)).has_value());
-  ASSERT(processor.finish().value().empty());
-  ASSERT(processor.missing_speech());
-  ASSERT(calls == 8);
-  ASSERT(processor.audio_end() == rolling::LIMIT);
-}
-
-void _cancellation_is_never_retried()
-{
-  int calls = 0;
-  rolling::Processor processor(
-      [&](std::span<const float>, std::span<const std::int32_t>, const rolling::Speech&,
-          Purpose) -> ryx::Result<rolling::Hypothesis, std::error_code> {
-        ++calls;
-        return ryx::err(std::make_error_code(std::errc::operation_canceled));
-      },
-      _continuous);
-  const auto result = processor.append(std::vector<float>(rolling::LIMIT));
-  ASSERT(!result.has_value());
-  ASSERT(result.error() == std::errc::operation_canceled);
-  ASSERT(calls == 1);
 }
 
 } // namespace
-
 void run_test_stream_recovery()
 {
-  _comma_after_forty_five_seconds_recovers_during_recording();
-  _persistent_punctuation_is_never_committed();
-  _a_known_middle_gap_uses_only_local_inference();
-  _vad_negative_with_unreliable_text_is_not_success();
-  _two_correlated_hallucinations_cannot_overwrite_clipboard_text();
-  _short_genuine_word_is_accepted_without_retry();
-  _punctuation_and_overlap_extensions_are_not_evidence();
-  _decode_failure_is_retried_and_marked_unresolved();
-  _cancellation_is_never_retried();
+  punctuation_recovers_during_capture();
+  five_retries_choose_one_complete_reading();
+  repeated_hallucination_stays_in_the_session();
+  ordinary_thank_you_needs_no_retry();
+  failed_attempts_keep_primary_and_later_text();
+  batch_can_fill_a_missing_middle();
+  unrelated_retries_do_not_form_consensus();
+  failed_inference_stays_unresolved();
+  identical_low_confidence_retries_do_not_establish_success();
+  cancel_stops_immediately();
+  multilingual_punctuation_is_not_speech();
   std::cout << "test_stream_recovery passed\n";
 }

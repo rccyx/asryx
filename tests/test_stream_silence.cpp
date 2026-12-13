@@ -1,100 +1,114 @@
-#include "engine/transcription/rolling/rolling.hpp"
 #include "tests/rolling_fakes.hpp"
 #include "tests/tests.hpp"
 
-#include <algorithm>
 #include <iostream>
-#include <libassert/assert.hpp>
-#include <vector>
 
 namespace {
+using namespace rolling_fakes;
 
-namespace rolling = engine::transcription::rolling;
-using Words = std::vector<rolling::Word>;
-
-void _silence_never_prepares_or_decodes()
+void digital_silence_never_invokes_whisper()
 {
-  for (const auto size :
-       {std::uint64_t{0}, rolling::RATE / 2, 2 * rolling::RATE, 45 * rolling::RATE})
-  {
-    int prepares = 0;
-    int decodes = 0;
-    rolling::Processor processor(
-        [&](std::span<const float>, std::span<const std::int32_t>, const rolling::Speech&,
-            rolling::DecodePurpose) {
-          ++decodes;
-          return ryx::ok(rolling_fakes::heard(Words{}));
-        },
-        [](std::span<const float>) { return rolling::Speech{.end = 0, .seconds = 0.0}; }, {},
-        [&] {
-          ++prepares;
-          return ryx::ok(std::vector<std::int32_t>{1});
-        });
-    ASSERT(processor.append(std::vector<float>(size, 0.003F)).has_value());
-    ASSERT(processor.finish().value().empty());
-    ASSERT(prepares == 0);
-    ASSERT(decodes == 0);
-    ASSERT(!processor.missing_speech());
-    ASSERT(processor.audio_end() == size);
-    std::uint64_t end = 0;
-    for (const auto& interval : processor.take_coverage()) {
-      ASSERT(interval.begin == end);
-      ASSERT(interval.state == rolling::CoverageState::likely_silence);
-      end = interval.end;
-    }
-    ASSERT(end == size);
-  }
+  Recording recording(80 * r::RATE);
+  std::ranges::fill(recording.samples, 0.0F);
+  unsigned calls = 0;
+  auto jobs = recording.jobs(
+      [&](r::DecodeInput) {
+        ++calls;
+        return ryx::ok(heard({}));
+      },
+      [](std::span<const float>) { return r::Speech{.end = 0, .seconds = 0}; });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(finish(jobs));
+  ASSERT(jobs.audio_end() == recording.samples.size());
+  ASSERT(calls == 0);
 }
 
-void _model_is_prepared_once_and_recovery_keeps_prompt_free()
+void quiet_speech_survives_vad_miss()
 {
-  int prepares = 0;
-  int decodes = 0;
-  rolling::Processor processor(
-      [&](std::span<const float> audio, std::span<const std::int32_t> prompt,
-          const rolling::Speech&, rolling::DecodePurpose purpose) {
-        ++decodes;
-        ASSERT(prepares == 1);
-        if (decodes == 1) {
-          ASSERT(purpose == rolling::DecodePurpose::primary);
-          ASSERT(std::ranges::equal(prompt, std::vector<std::int32_t>{1}));
-          return ryx::ok(rolling_fakes::heard(Words{
-              {0, audio.size(), ","}
+  Recording recording(r::RATE);
+  std::ranges::fill(recording.samples, 0.0001F);
+  auto jobs = recording.jobs(
+      [](r::DecodeInput) {
+        return ryx::ok(heard({
+            {0, r::RATE, " quiet speech"}
+        }));
+      },
+      [](std::span<const float>) { return r::Speech{.end = 0, .seconds = 0}; });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(!finish(jobs));
+  ASSERT(jobs.transcript() == " quiet speech");
+  ASSERT(jobs.unresolved().contains("vad_disagreement"));
+}
+
+void punctuation_without_speech_does_not_loop()
+{
+  Recording recording(20 * r::RATE);
+  unsigned calls = 0;
+  auto jobs = recording.jobs(
+      [&](r::DecodeInput input) {
+        ++calls;
+        return ryx::ok(heard({
+            {0, input.samples.size(), ","}
+        }));
+      },
+      [](std::span<const float>) { return r::Speech{.end = 0, .seconds = 0}; });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(finish(jobs));
+  ASSERT(calls == 1);
+  ASSERT(jobs.transcript().empty());
+}
+
+void silence_after_speech_does_not_block_delivery()
+{
+  Recording recording(45 * r::RATE);
+  std::ranges::fill(std::span<float>(recording.samples).subspan(10 * r::RATE), 0.0001F);
+  auto jobs = recording.jobs(
+      [](r::DecodeInput input) {
+        ASSERT(input.purpose == r::DecodePurpose::primary);
+        if (input.audio.begin) {
+          return ryx::ok(heard({
+              {0, input.samples.size(), ","}
           }));
         }
-        if (decodes == 2) {
-          ASSERT(purpose == rolling::DecodePurpose::independent);
-          ASSERT(prompt.empty());
-        }
-        Words words;
-        for (std::uint64_t begin = 0; begin < audio.size(); begin += rolling::RATE) {
-          words.push_back(
-              {begin, std::min<std::uint64_t>(begin + rolling::RATE, audio.size()), " word", {2}});
-        }
-        return ryx::ok(rolling_fakes::heard(std::move(words)));
+        auto words = seconds(input);
+        words.resize(10);
+        return ryx::ok(heard(std::move(words)));
       },
-      [](std::span<const float> audio) {
-        return rolling::Speech{.end = audio.size(),
-                               .seconds = static_cast<double>(audio.size()) / rolling::RATE,
-                               .intervals = {{0, audio.size()}}};
-      },
-      {},
-      [&] {
-        ++prepares;
-        return ryx::ok(std::vector<std::int32_t>{1});
+      [](std::span<const float> pcm) {
+        const auto quiet = std::ranges::find_if(pcm, [](float sample) { return sample <= 0.01F; });
+        if (quiet == pcm.begin()) {
+          return r::Speech{.end = 0, .seconds = 0};
+        }
+        return speech(pcm.first(static_cast<std::size_t>(quiet - pcm.begin())));
       });
-  ASSERT(processor.append(std::vector<float>(45 * rolling::RATE, 0.2F)).has_value());
-  ASSERT(processor.finish().has_value());
-  ASSERT(prepares == 1);
-  ASSERT(decodes == 3);
-  ASSERT(!processor.missing_speech());
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(finish(jobs));
+  ASSERT(!jobs.review_only());
+  ASSERT(jobs.transcript() == " w0 w1 w2 w3 w4 w5 w6 w7 w8 w9");
+}
+
+void detector_failure_keeps_every_decode_available()
+{
+  Recording recording(2 * r::RATE);
+  auto jobs = recording.jobs(
+      [](r::DecodeInput input) { return ryx::ok(heard(seconds(input))); },
+      [](std::span<const float>) {
+        return r::Speech{.end = 0, .seconds = 0, .uncertain = true, .detector_failed = true};
+      });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(!finish(jobs));
+  ASSERT(jobs.transcript() == " w0 w1");
+  ASSERT(jobs.unresolved().contains("vad_unavailable"));
 }
 
 } // namespace
 
 void run_test_stream_silence()
 {
-  _silence_never_prepares_or_decodes();
-  _model_is_prepared_once_and_recovery_keeps_prompt_free();
+  digital_silence_never_invokes_whisper();
+  quiet_speech_survives_vad_miss();
+  punctuation_without_speech_does_not_loop();
+  silence_after_speech_does_not_block_delivery();
+  detector_failure_keeps_every_decode_available();
   std::cout << "test_stream_silence passed\n";
 }
