@@ -16,6 +16,13 @@ To run this with GPU support, you need your GPU's compiler and system libraries 
 
 Prefer CUDA if you have NVIDIA, and Vulkan for the rest, AMD, and Intel (also NVIDIA).
 
+From the repository root, use the recipe or its short alias.
+
+| Backend | Install | Development install |
+| --- | --- | --- |
+| Vulkan | `just install-vulkan` or `just iv` | `just install-dev-vulkan` or `just idv` |
+| CUDA | `just install-cuda` or `just ic` | `just install-dev-cuda` or `just idc` |
+
 Pass either `--cuda` or `--vulkan` directly to the installer:
 
 ```bash
