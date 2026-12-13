@@ -9,6 +9,8 @@ alias bc := build-cuda
 alias t := test
 alias sc := shellcheck
 alias i := install
+alias iv := install-vulkan
+alias ic := install-cuda
 alias idv := install-dev
 alias u := uninstall
 alias s := sanitizers
@@ -37,6 +39,12 @@ package_shell_sources := "find package -type f \\( -name '*.sh' -o -name 'build'
 
 @install:
 	bash ./package/install
+
+@install-vulkan:
+	bash ./package/install --vulkan
+
+@install-cuda:
+	bash ./package/install --cuda
 
 # you can run with the --dev flag with either --cuda or --vulkan options also
 @install-dev:
