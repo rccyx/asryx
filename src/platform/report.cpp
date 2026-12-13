@@ -25,7 +25,10 @@ std::string describe(const ExitStatus& status)
 
 std::string describe(const FileFault& fault)
 {
-  return describe(fault.path) + ": " + describe(fault.cause);
+  auto detail = describe(fault.path) + ": " + describe(fault.cause);
+  if (!fault.operation.empty())
+    detail += " [" + std::string(fault.operation) + "]";
+  return detail;
 }
 
 std::string describe(const std::filesystem::path& path)

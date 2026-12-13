@@ -2,8 +2,9 @@
 #define ASRYX_PLATFORM_FS_HPP
 
 #include <filesystem>
-#include <ryx/result.hpp>
+#include <ryx/ryx.hpp>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace platform {
@@ -13,6 +14,7 @@ struct FileFault
 {
   std::filesystem::path path;
   std::error_code cause;
+  std::string_view operation{};
 };
 
 // for transform_error, so a failure keeps the path it happened on
