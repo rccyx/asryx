@@ -107,9 +107,9 @@ private:
   void _inspect(bool final);
   Speech _activity(Range audio) const;
   ryx::Result<void, Fault> _seal();
-  ryx::Result<Hypothesis, Fault> _infer(DecodeInput input, std::size_t id);
+  ryx::Result<Hypothesis, Fault> _infer(DecodeInput input, std::size_t id) const;
   ryx::Result<void, Fault> _save(std::size_t id);
-  void _queue(Issue issue);
+  void _queue(const Issue& issue);
   void _join(std::size_t id);
   bool _repair(const Issue& issue, std::span<const Word> candidate);
   void _settle(Issue& issue);

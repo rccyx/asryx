@@ -1,9 +1,9 @@
 #include "engine/transcription/rolling/jobs.hpp"
 #include "engine/transcription/rolling/quality.hpp"
-#include "platform/report.hpp"
 
 #include <algorithm>
 #include <iostream>
+#include <ryx/ryx.hpp>
 #include <sstream>
 
 namespace engine::transcription::rolling {
@@ -44,8 +44,11 @@ std::string Jobs::unresolved() const
 ryx::Result<bool, Fault> Jobs::assemble(const Emit& emit)
 {
   if (!_finished || pending()) {
-    return ryx::err(Fault{count(), _base, audio_end(),
-                          std::make_error_code(std::errc::operation_in_progress), "assemble"});
+    return ryx::err(Fault{.job = count(),
+                          .begin = _base,
+                          .end = audio_end(),
+                          .cause = std::make_error_code(std::errc::operation_in_progress),
+                          .operation = "assemble"});
   }
   // Isolated sub-second VAD hits still get all their local retries and a
   // warning. Avoid reprocessing hours of audio for a single short hit.
@@ -59,31 +62,40 @@ ryx::Result<bool, Fault> Jobs::assemble(const Emit& emit)
   }
   const bool fallback = failed || missing >= 1.0;
   std::clog << "unresolved speech_seconds=" << missing << " fallback=" << fallback << '\n';
-  if (fallback) {
-    auto batch = _fallback();
-    if (!batch) {
-      if (batch.error().cause == std::errc::operation_canceled ||
-          batch.error().operation == "save chunk")
-      {
-        return ryx::err(batch.error());
-      }
-      std::clog << "BatchFailed " << describe(batch.error()) << '\n';
-    }
-    while (pending()) {
-      if (auto repair = recover_one(); !repair) {
-        return ryx::err(repair.error());
-      }
-    }
-  }
-  const auto open = unresolved();
-  std::clog << "final samples=" << audio_end() << " jobs=" << count() << " fallback=" << fallback
-            << " complete=" << open.empty() << '\n'
-            << open << std::flush;
-  return emit(transcript())
-      .transform([&] { return open.empty(); })
-      .transform_error([&](std::error_code cause) {
-        return Fault{count(), 0, audio_end(), cause, "publish transcript"};
-      });
+  const auto publish = [&] {
+    const auto open = unresolved();
+    std::clog << "final samples=" << audio_end() << " jobs=" << count() << " fallback=" << fallback
+              << " complete=" << open.empty() << '\n'
+              << open << std::flush;
+    return emit(transcript())
+        .transform([&] { return open.empty(); })
+        .transform_error([&](std::error_code cause) {
+          return Fault{.job = count(),
+                       .begin = 0,
+                       .end = audio_end(),
+                       .cause = cause,
+                       .operation = "publish transcript"};
+        });
+  };
+  if (!fallback)
+    return publish();
+
+  return ryx::run<"BatchFailed">([&] { return _fallback(); })
+      .match([]() -> ryx::Result<void, Fault> { return ryx::ok(); },
+             ryx::on<"BatchFailed">([](const auto& failure) -> ryx::Result<void, Fault> {
+               const auto& fault = failure.cause;
+               if (fault.cause == std::errc::operation_canceled || fault.operation == "save chunk")
+                 return ryx::err(fault);
+               std::clog << failure.tag() << " " << describe(fault) << '\n';
+               return ryx::ok();
+             }))
+      .and_then([&] {
+        ryx::Result<void, Fault> repaired = ryx::ok();
+        while (repaired && pending())
+          repaired = recover_one();
+        return repaired;
+      })
+      .and_then(publish);
 }
 
 } // namespace engine::transcription::rolling

@@ -59,7 +59,7 @@ std::optional<Anchor> _anchor(View original, View replay)
       if (std::ranges::equal(a, b, _same) && _distinct(a) && _unique(original, a) &&
           _unique(replay, b))
       {
-        return Anchor{i, j};
+        return Anchor{.original = i, .replay = j};
       }
     }
   }
@@ -84,9 +84,9 @@ bool _preserves(View original, View replay)
 
 // Detect a deletion between matching words, including a lost repetition.
 // A different reading at the same position is fine.
-bool _omits(View source, View replay)
+bool _omits(View source, View passage)
 {
-  if (source.size() > replay.size()) {
+  if (source.size() > passage.size()) {
     return true;
   }
   for (std::size_t i = 0; i + 2 < source.size(); ++i) {
@@ -94,11 +94,11 @@ bool _omits(View source, View replay)
     if (!_unique(source, pair)) {
       continue;
     }
-    const auto at = std::ranges::search(replay, pair, _same);
-    if (at.empty() || !_unique(replay, pair)) {
+    const auto at = std::ranges::search(passage, pair, _same);
+    if (at.empty() || !_unique(passage, pair)) {
       continue;
     }
-    const auto rest = replay.subspan(static_cast<std::size_t>(at.end() - replay.begin()));
+    const auto rest = passage.subspan(static_cast<std::size_t>(at.end() - passage.begin()));
     const auto old = source.subspan(i + 2);
     if (rest.size() >= 2 && !_same(old.front(), rest.front()) && _anchor(old, rest.first(2))) {
       return true;
@@ -120,7 +120,7 @@ Join _bridge(Boundary boundary, View replay)
   for (std::size_t n = right.size(); n >= 2; --n) {
     const auto phrase = right.subspan(n - 2, 2);
     if (auto match = _anchor(phrase, tail); match && _unique(right, phrase)) {
-      finish = Anchor{n - 2, match->replay};
+      finish = Anchor{.original = n - 2, .replay = match->replay};
       break;
     }
   }
@@ -189,8 +189,8 @@ Join reconcile(Boundary boundary, View replay)
     // One different word between otherwise matching cuts needs no replay.
     const auto mismatch = std::ranges::mismatch(suffix, phrase, _same);
     const auto index = static_cast<std::size_t>(mismatch.in1 - suffix.begin());
-    if (n >= 4 && suffix[index].begin <= phrase[index].end + RATE / 2 &&
-        phrase[index].begin <= suffix[index].end + RATE / 2 &&
+    if (n >= 4 && suffix[index].begin <= phrase[index].end + (RATE / 2) &&
+        phrase[index].begin <= suffix[index].end + (RATE / 2) &&
         std::ranges::equal(suffix.subspan(index + 1), phrase.subspan(index + 1), _same))
     {
       const auto repeated = [index](View words) {
@@ -241,7 +241,7 @@ bool insert_passage(Job& job, View passage)
   for (std::size_t i = 1; i + 1 < suffix.size(); ++i) {
     const auto match = _anchor(suffix.subspan(i, 2), next);
     if (match && start->replay + match->replay > last.replay) {
-      last = {start->original + i, start->replay + match->replay};
+      last = {.original = start->original + i, .replay = start->replay + match->replay};
     }
   }
   const auto begin = start->original == 0 ? 0 : start->replay;

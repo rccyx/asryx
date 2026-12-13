@@ -1,7 +1,6 @@
 #include "engine/transcription/rolling/jobs.hpp"
 #include "engine/transcription/rolling/quality.hpp"
 #include "engine/transcription/rolling/reconcile.hpp"
-#include "platform/report.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,11 +19,11 @@ struct Attempt
 
 constexpr std::array<Attempt, 5> ATTEMPTS{
     {
-     {DecodePurpose::localized, 2 * RATE},
-     {DecodePurpose::independent, 4 * RATE},
-     {DecodePurpose::beam, 3 * RATE},
-     {DecodePurpose::beam_permissive, RATE},
-     {DecodePurpose::greedy_permissive, 6 * RATE},
+     {.purpose = DecodePurpose::localized, .margin = 2 * RATE},
+     {.purpose = DecodePurpose::independent, .margin = 4 * RATE},
+     {.purpose = DecodePurpose::beam, .margin = 3 * RATE},
+     {.purpose = DecodePurpose::beam_permissive, .margin = RATE},
+     {.purpose = DecodePurpose::greedy_permissive, .margin = 6 * RATE},
      }
 };
 
@@ -94,7 +93,7 @@ bool Jobs::_repair(const Issue& issue, std::span<const Word> candidate)
     if (!_joins[id].disputed) {
       return true;
     }
-    const auto joined = reconcile({_jobs[id - 1], job}, candidate);
+    const auto joined = reconcile({.left = _jobs[id - 1], .right = job}, candidate);
     if (joined.disputed ||
         joined.trim_left + _joins[id - 1].skip_right > _jobs[id - 1].words.size() ||
         (id + 1 < count() && joined.skip_right + _joins[id + 1].trim_left > job.words.size()))
@@ -126,7 +125,7 @@ bool Jobs::_repair(const Issue& issue, std::span<const Word> candidate)
   if (const auto reason = _check(issue, activity, proposal.words); !reason.empty()) {
     return reject(reason);
   }
-  if (issue.reason == "overlap_only" && repeats_tail({_jobs[id - 1], proposal})) {
+  if (issue.reason == "overlap_only" && repeats_tail({.left = _jobs[id - 1], .right = proposal})) {
     return reject("still only overlap");
   }
   if (issue.reason == "speech_gap" &&
@@ -162,7 +161,7 @@ ryx::Result<void, Fault> Jobs::recover_one()
   }
   const auto index = _retry.front();
   auto& issue = _issues[index];
-  const auto attempt = ATTEMPTS[issue.attempts];
+  const auto attempt = ATTEMPTS.at(issue.attempts);
   auto audio = _context(issue.target, attempt.margin);
   audio.end = std::min(audio.end, audio_end());
   const auto id = issue.job;
@@ -173,7 +172,11 @@ ryx::Result<void, Fault> Jobs::recover_one()
   auto samples = _session.read(audio);
   if (!samples || samples->size() != audio.end - audio.begin) {
     const auto cause = samples ? std::make_error_code(std::errc::bad_message) : samples.error();
-    const Fault fault{id, audio.begin, audio.end, cause, "read recovery WAV"};
+    const Fault fault{.job = id,
+                      .begin = audio.begin,
+                      .end = audio.end,
+                      .cause = cause,
+                      .operation = "read recovery WAV"};
     std::clog << "[RecoveryReadFailed] " << describe(fault)
               << " received=" << (samples ? samples->size() : 0) << '\n'
               << std::flush;
@@ -183,92 +186,98 @@ ryx::Result<void, Fault> Jobs::recover_one()
     }
     return ryx::ok();
   }
-  auto decoded = _infer({*samples, audio, attempt.purpose}, id);
-  if (!decoded) {
-    return ryx::err(decoded.error());
-  }
-  ++issue.attempts;
-  if (!decoded->failure) {
-    if (issue.reason == "boundary") {
-      if (_repair(issue, decoded->words)) {
-        _settle(issue);
-      }
-    }
-    else if (const auto reason = _check(issue, _activity(issue.target), decoded->words);
-             !reason.empty())
-    {
-      std::clog << "rejected job=" << id << " attempt=" << issue.attempts << " reason=" << reason
-                << '\n';
-    }
-    else {
-      issue.candidates.push_back(std::move(decoded->words));
-      std::clog << "candidate job=" << id << " attempt=" << issue.attempts
-                << " candidate=" << issue.candidates.size() << '\n';
-      const auto winner = consensus(issue);
-      if (winner) {
-        std::clog << "consensus job=" << id << " selected_candidate=" << *winner + 1 << '\n';
-        if (_repair(issue, issue.candidates[*winner])) {
-          _settle(issue);
+  return _infer({.samples = *samples, .audio = audio, .purpose = attempt.purpose}, id)
+      .and_then([&](Hypothesis decoded) -> ryx::Result<void, Fault> {
+        ++issue.attempts;
+        if (!decoded.failure) {
+          if (issue.reason == "boundary") {
+            if (_repair(issue, decoded.words)) {
+              _settle(issue);
+            }
+          }
+          else if (const auto reason = _check(issue, _activity(issue.target), decoded.words);
+                   !reason.empty())
+          {
+            std::clog << "rejected job=" << id << " attempt=" << issue.attempts
+                      << " reason=" << reason << '\n';
+          }
+          else {
+            issue.candidates.push_back(std::move(decoded.words));
+            std::clog << "candidate job=" << id << " attempt=" << issue.attempts
+                      << " candidate=" << issue.candidates.size() << '\n';
+            const auto winner = consensus(issue);
+            if (winner) {
+              std::clog << "consensus job=" << id << " selected_candidate=" << *winner + 1 << '\n';
+              if (_repair(issue, issue.candidates[*winner])) {
+                _settle(issue);
+              }
+            }
+            else if (issue.attempts == ATTEMPTS.size()) {
+              std::clog << "no consensus job=" << id << " candidates=" << issue.candidates.size()
+                        << '\n';
+            }
+          }
         }
-      }
-      else if (issue.attempts == ATTEMPTS.size()) {
-        std::clog << "no consensus job=" << id << " candidates=" << issue.candidates.size() << '\n';
-      }
-    }
-  }
-  _retry.pop_front();
-  if (!issue.resolved && issue.attempts < ATTEMPTS.size()) {
-    _retry.push_back(index);
-  }
-  std::clog << "recovery job=" << id << " reason=" << issue.reason << " resolved=" << issue.resolved
-            << " attempt=" << issue.attempts << '\n'
-            << std::flush;
-  _jobs[id].attempt = std::max(_jobs[id].attempt, 1 + issue.attempts);
-  return _save(id);
+        _retry.pop_front();
+        if (!issue.resolved && issue.attempts < ATTEMPTS.size()) {
+          _retry.push_back(index);
+        }
+        std::clog << "recovery job=" << id << " reason=" << issue.reason
+                  << " resolved=" << issue.resolved << " attempt=" << issue.attempts << '\n'
+                  << std::flush;
+        _jobs[id].attempt = std::max(_jobs[id].attempt, 1 + issue.attempts);
+        return _save(id);
+      });
 }
 
 ryx::Result<void, Fault> Jobs::_fallback()
 {
   const Range all{0, audio_end()};
   if (all.end > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
-    return ryx::err(Fault{count(), 0, all.end, std::make_error_code(std::errc::value_too_large),
-                          "whole WAV exceeds whisper_full input limit"});
+    return ryx::err(Fault{.job = count(),
+                          .begin = 0,
+                          .end = all.end,
+                          .cause = std::make_error_code(std::errc::value_too_large),
+                          .operation = "whole WAV exceeds whisper_full input limit"});
   }
   std::vector<float> samples;
   samples.reserve(all.end);
   for (std::uint64_t begin = 0; begin < all.end; begin += LIMIT) {
     const auto end = std::min(all.end, begin + LIMIT);
-    auto part = _session.read({begin, end});
+    auto part = _session.read({.begin = begin, .end = end});
     if (!part || part->size() != end - begin) {
       const auto cause = part ? std::make_error_code(std::errc::bad_message) : part.error();
-      return ryx::err(Fault{count(), begin, end, cause, "read batch WAV"});
+      return ryx::err(Fault{.job = count(),
+                            .begin = begin,
+                            .end = end,
+                            .cause = cause,
+                            .operation = "read batch WAV"});
     }
     samples.insert(samples.end(), part->begin(), part->end());
   }
-  auto batch = _infer({samples, all, DecodePurpose::batch}, count());
-  if (!batch) {
-    return ryx::err(batch.error());
-  }
-  if (batch->failure) {
-    return ryx::ok();
-  }
-  const auto outstanding = _issues.size();
-  for (std::size_t i = 0; i < outstanding; ++i) {
-    auto& issue = _issues[i];
-    if (!issue.recoverable()) {
-      continue;
-    }
-    const auto context = _context(issue.target, 4 * RATE);
-    if (_repair(issue, within(batch->words, context))) {
-      _settle(issue);
-    }
-    std::clog << "batch job=" << issue.job << " reason=" << issue.reason
-              << " resolved=" << issue.resolved << '\n';
-    if (auto saved = _save(issue.job); !saved) {
-      return saved;
-    }
-  }
-  return ryx::ok();
+  return _infer({.samples = samples, .audio = all, .purpose = DecodePurpose::batch}, count())
+      .and_then([&](Hypothesis batch) -> ryx::Result<void, Fault> {
+        if (batch.failure) {
+          return ryx::ok();
+        }
+        const auto outstanding = _issues.size();
+        for (std::size_t i = 0; i < outstanding; ++i) {
+          auto& issue = _issues[i];
+          if (!issue.recoverable()) {
+            continue;
+          }
+          const auto context = _context(issue.target, 4 * RATE);
+          if (_repair(issue, within(batch.words, context))) {
+            _settle(issue);
+          }
+          std::clog << "batch job=" << issue.job << " reason=" << issue.reason
+                    << " resolved=" << issue.resolved << '\n';
+          if (auto saved = _save(issue.job); !saved) {
+            return saved;
+          }
+        }
+        return ryx::ok();
+      });
 }
 
 } // namespace engine::transcription::rolling

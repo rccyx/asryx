@@ -11,11 +11,11 @@
 namespace engine::transcription::rolling {
 namespace {
 
-constexpr std::size_t BLOCK = 16 * 512;
+constexpr std::size_t BLOCK = 16UZ * 512UZ;
 
 void _extend(std::vector<Range>& timeline, Range interval)
 {
-  if (!timeline.empty() && timeline.back().end + RATE / 5 >= interval.begin) {
+  if (!timeline.empty() && timeline.back().end + (RATE / 5) >= interval.begin) {
     timeline.back().end = std::max(timeline.back().end, interval.end);
     return;
   }
@@ -60,7 +60,7 @@ void Jobs::_inspect(bool final)
 {
   const auto unread = audio_end() - _inspected;
   const auto unit = _audio.size() == TARGET ? 512 : BLOCK;
-  const auto size = final ? unread : unread - unread % unit;
+  const auto size = final ? unread : unread - (unread % unit);
   if (size == 0) {
     return;
   }
@@ -97,7 +97,7 @@ Speech Jobs::_activity(Range audio) const
   return speech;
 }
 
-ryx::Result<Hypothesis, Fault> Jobs::_infer(DecodeInput input, std::size_t id)
+ryx::Result<Hypothesis, Fault> Jobs::_infer(DecodeInput input, std::size_t id) const
 {
   const auto range = input.audio;
   std::clog << "decode job=" << id << " samples=" << range.begin << ".." << range.end
@@ -121,15 +121,22 @@ ryx::Result<Hypothesis, Fault> Jobs::_infer(DecodeInput input, std::size_t id)
         return decoded;
       })
       .transform_error([&](std::error_code cause) {
-        return Fault{id, range.begin, range.end, cause, "decode"};
+        return Fault{.job = id,
+                     .begin = range.begin,
+                     .end = range.end,
+                     .cause = cause,
+                     .operation = "decode"};
       });
 }
 
 ryx::Result<void, Fault> Jobs::append(std::span<const float> samples)
 {
   if (_finished) {
-    return ryx::err(Fault{count(), _base, _base + samples.size(),
-                          std::make_error_code(std::errc::invalid_argument), "append after stop"});
+    return ryx::err(Fault{.job = count(),
+                          .begin = _base,
+                          .end = _base + samples.size(),
+                          .cause = std::make_error_code(std::errc::invalid_argument),
+                          .operation = "append after stop"});
   }
   while (!samples.empty()) {
     const auto taken = std::min(samples.size(), TARGET - _audio.size());

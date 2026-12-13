@@ -9,7 +9,7 @@
 
 namespace engine::transcription::rolling {
 
-void Jobs::_queue(Issue issue)
+void Jobs::_queue(const Issue& issue)
 {
   std::clog << "suspect job=" << issue.job << " reason=" << issue.reason
             << " samples=" << issue.target.begin << ".." << issue.target.end << '\n';
@@ -46,7 +46,7 @@ void Jobs::_join(std::size_t id)
   }
   const auto& left = _jobs[id - 1];
   const auto& right = _jobs[id];
-  const Boundary boundary{left, right};
+  const Boundary boundary{.left = left, .right = right};
   // A failed window will be replaced as a unit. Join it once it has a reading.
   if (std::ranges::any_of(_issues,
                           [&](const Issue& issue) {
@@ -63,9 +63,9 @@ void Jobs::_join(std::size_t id)
   const auto unseen = _activity({left.end, right.end});
   if (repeats_tail(boundary) && unseen.seconds >= 0.25 && right.end - left.end >= RATE / 4) {
     _queue({
-        id,
-        {left.end, right.end},
-        "overlap_only"
+        .job = id,
+        .target = {.begin = left.end, .end = right.end},
+        .reason = "overlap_only"
     });
   }
   std::clog << "join job=" << id << " samples=" << shared.begin << ".." << shared.end
@@ -77,7 +77,7 @@ void Jobs::_join(std::size_t id)
     joined = {.disputed = true};
   }
   if (joined.disputed) {
-    _queue({id, shared, "boundary"});
+    _queue({.job = id, .target = shared, .reason = "boundary"});
   }
   _joins[id] = std::move(joined);
 }
@@ -87,11 +87,18 @@ ryx::Result<void, Fault> Jobs::_save(std::size_t id)
   auto& job = _jobs[id];
   const bool open = std::ranges::any_of(
       _issues, [id](const Issue& issue) { return issue.job == id && !issue.resolved; });
-  job.state = open                ? CoverageState::unresolved
-              : job.words.empty() ? CoverageState::likely_silence
-                                  : CoverageState::recognized;
+  if (open) {
+    job.state = CoverageState::unresolved;
+  }
+  else {
+    job.state = job.words.empty() ? CoverageState::likely_silence : CoverageState::recognized;
+  }
   return _session.save(job).transform_error([&](std::error_code cause) {
-    return Fault{job.id, job.begin, job.end, cause, "save chunk"};
+    return Fault{.job = job.id,
+                 .begin = job.begin,
+                 .end = job.end,
+                 .cause = cause,
+                 .operation = "save chunk"};
   });
 }
 
@@ -106,23 +113,26 @@ ryx::Result<void, Fault> Jobs::_seal()
     std::clog << range.begin + interval.begin << ".." << range.begin + interval.end << ' ';
   }
   std::clog << '\n' << std::flush;
-  if (!std::ranges::all_of(_audio, [](float sample) { return sample == 0.0F; })) {
-    auto primary = _infer({_audio, range, DecodePurpose::primary}, id);
-    if (!primary) {
-      return ryx::err(primary.error());
-    }
+  const auto save = [&] {
+    _jobs.push_back(std::move(job));
+    _joins.emplace_back();
+    _join(id);
+    return _save(id);
+  };
+  if (std::ranges::all_of(_audio, [](float sample) { return sample == 0.0F; }))
+    return save();
+
+  const DecodeInput input{.samples = _audio, .audio = range, .purpose = DecodePurpose::primary};
+  return _infer(input, id).and_then([&](Hypothesis primary) {
     job.attempt = 1;
-    for (const auto& issue : inspect_text(job, *primary)) {
+    for (const auto& issue : inspect_text(job, primary)) {
       _queue(issue);
     }
-    if (vad::content_units(text_of(primary->words)) != 0) {
-      job.words = std::move(primary->words);
+    if (vad::content_units(text_of(primary.words)) != 0) {
+      job.words = std::move(primary.words);
     }
-  }
-  _jobs.push_back(std::move(job));
-  _joins.emplace_back();
-  _join(id);
-  return _save(id);
+    return save();
+  });
 }
 
 } // namespace engine::transcription::rolling

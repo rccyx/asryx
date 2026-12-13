@@ -225,12 +225,18 @@ ryx::Result<void, rolling::Fault> JobStore::write_coverage(std::uint64_t count,
   for (std::uint64_t id = 0; id < count; ++id) {
     const auto job = load(id);
     if (!job) {
-      return ryx::err(rolling::Fault{id, cursor, end, job.error(), "read chunk for coverage"});
+      return ryx::err(rolling::Fault{.job = id,
+                                     .begin = cursor,
+                                     .end = end,
+                                     .cause = job.error(),
+                                     .operation = "read chunk for coverage"});
     }
     if (job->begin > cursor || job->end <= cursor || job->end > end) {
-      return ryx::err(rolling::Fault{id, job->begin, job->end,
-                                     std::make_error_code(std::errc::bad_message),
-                                     "discontinuous coverage"});
+      return ryx::err(rolling::Fault{.job = id,
+                                     .begin = job->begin,
+                                     .end = job->end,
+                                     .cause = std::make_error_code(std::errc::bad_message),
+                                     .operation = "discontinuous coverage"});
     }
     rows << cursor << '\t' << job->end << '\t' << _state_name(job->state) << '\n';
     cursor = job->end;
