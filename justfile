@@ -11,7 +11,9 @@ alias sc := shellcheck
 alias i := install
 alias iv := install-vulkan
 alias ic := install-cuda
-alias idv := install-dev
+alias id := install-dev
+alias idv := install-dev-vulkan
+alias idc := install-dev-cuda
 alias u := uninstall
 alias s := sanitizers
 alias c := clean
@@ -46,9 +48,14 @@ package_shell_sources := "find package -type f \\( -name '*.sh' -o -name 'build'
 @install-cuda:
 	bash ./package/install --cuda
 
-# you can run with the --dev flag with either --cuda or --vulkan options also
 @install-dev:
 	bash ./package/install --dev
+
+@install-dev-vulkan:
+	bash ./package/install --dev --vulkan
+
+@install-dev-cuda:
+	bash ./package/install --dev --cuda
 
 @uninstall:
 	bash ./package/uninstall
