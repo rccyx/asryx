@@ -3,8 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <ryx/result.hpp>
-#include <string>
+#include <ryx/ryx.hpp>
 #include <system_error>
 #include <vector>
 
@@ -24,7 +23,8 @@ struct WavSampleData
   size_t size = 0;
 };
 
-ryx::Result<WavSampleData, std::error_code> parse_pcm16_wav(const std::vector<std::uint8_t>& bytes);
+struct WavChunks;
+ryx::Result<WavChunks, std::error_code> validate_sample_data(const WavChunks& chunks);
 
 } // namespace engine::audio
 

@@ -3,8 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <ryx/result.hpp>
-#include <string>
+#include <ryx/ryx.hpp>
 #include <system_error>
 #include <vector>
 
@@ -25,10 +24,9 @@ struct ChunkId
 
 bool has_range(const ByteRange& range);
 bool chunk_is(const std::vector<std::uint8_t>& bytes, const ChunkId& chunk);
-ryx::Result<std::uint16_t, std::error_code> read_u16_le(const std::vector<std::uint8_t>& bytes,
-                                                        size_t offset);
-ryx::Result<std::uint32_t, std::error_code> read_u32_le(const std::vector<std::uint8_t>& bytes,
-                                                        size_t offset);
+// The caller validates the complete RIFF or chunk header before reading fields.
+std::uint16_t read_u16_le(const std::vector<std::uint8_t>& bytes, size_t offset);
+std::uint32_t read_u32_le(const std::vector<std::uint8_t>& bytes, size_t offset);
 ryx::Result<size_t, std::error_code> validate_riff_wave(const std::vector<std::uint8_t>& bytes);
 
 } // namespace engine::audio

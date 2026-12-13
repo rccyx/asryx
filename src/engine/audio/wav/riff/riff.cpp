@@ -1,6 +1,8 @@
 #include "engine/audio/wav/riff/riff.hpp"
 
 #include <cstring>
+#include <ryx/ryx.hpp>
+#include <system_error>
 
 namespace engine::audio {
 
@@ -15,29 +17,19 @@ bool chunk_is(const std::vector<std::uint8_t>& bytes, const ChunkId& chunk)
          std::memcmp(bytes.data() + chunk.offset, chunk.id, 4) == 0;
 }
 
-ryx::Result<std::uint16_t, std::error_code> read_u16_le(const std::vector<std::uint8_t>& bytes,
-                                                        size_t offset)
+std::uint16_t read_u16_le(const std::vector<std::uint8_t>& bytes, size_t offset)
 {
-  if (!has_range({.total_size = bytes.size(), .offset = offset, .length = 2})) {
-    return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
-  }
-
-  return ryx::ok(static_cast<std::uint16_t>(
+  return static_cast<std::uint16_t>(
       static_cast<std::uint16_t>(bytes[offset]) |
-      static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes[offset + 1]) << 8U)));
+      static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes[offset + 1]) << 8U));
 }
 
-ryx::Result<std::uint32_t, std::error_code> read_u32_le(const std::vector<std::uint8_t>& bytes,
-                                                        size_t offset)
+std::uint32_t read_u32_le(const std::vector<std::uint8_t>& bytes, size_t offset)
 {
-  if (!has_range({.total_size = bytes.size(), .offset = offset, .length = 4})) {
-    return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
-  }
-
-  return ryx::ok(static_cast<std::uint32_t>(bytes[offset]) |
-                 (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
-                 (static_cast<std::uint32_t>(bytes[offset + 2]) << 16U) |
-                 (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U));
+  return static_cast<std::uint32_t>(bytes[offset]) |
+         (static_cast<std::uint32_t>(bytes[offset + 1]) << 8U) |
+         (static_cast<std::uint32_t>(bytes[offset + 2]) << 16U) |
+         (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U);
 }
 
 ryx::Result<size_t, std::error_code> validate_riff_wave(const std::vector<std::uint8_t>& bytes)
@@ -49,11 +41,8 @@ ryx::Result<size_t, std::error_code> validate_riff_wave(const std::vector<std::u
   }
 
   const auto declared_size = read_u32_le(bytes, 4);
-  if (!declared_size) {
-    return ryx::err(declared_size.error());
-  }
 
-  const std::uint64_t declared_file_size = static_cast<std::uint64_t>(*declared_size) + 8U;
+  const std::uint64_t declared_file_size = static_cast<std::uint64_t>(declared_size) + 8U;
   if (declared_file_size != bytes.size()) {
     return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
   }

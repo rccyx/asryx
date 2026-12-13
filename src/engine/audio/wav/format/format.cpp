@@ -5,6 +5,8 @@
 
 #include <array>
 #include <cstring>
+#include <ryx/ryx.hpp>
+#include <system_error>
 
 namespace engine::audio {
 
@@ -30,13 +32,9 @@ ryx::Result<std::uint16_t, std::error_code> _read_wav_extensible_format(const Wa
 
   const auto extra_size = read_u16_le(bytes, read.offset + 16);
   const auto valid_bits = read_u16_le(bytes, read.offset + 18);
-  if (!extra_size)
-    return ryx::err(extra_size.error());
-  if (!valid_bits)
-    return ryx::err(valid_bits.error());
 
-  if (*extra_size < WAV_EXTENSIBLE_EXTRA_SIZE ||
-      WAV_FORMAT_EX_SIZE + static_cast<size_t>(*extra_size) > read.chunk_size)
+  if (extra_size < WAV_EXTENSIBLE_EXTRA_SIZE ||
+      WAV_FORMAT_EX_SIZE + static_cast<size_t>(extra_size) > read.chunk_size)
   {
     return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
   }
@@ -47,7 +45,7 @@ ryx::Result<std::uint16_t, std::error_code> _read_wav_extensible_format(const Wa
     return ryx::err(std::make_error_code(std::errc::not_supported));
   }
 
-  return ryx::ok(*valid_bits);
+  return ryx::ok(valid_bits);
 }
 
 } // namespace
@@ -69,39 +67,21 @@ ryx::Result<WavFormat, std::error_code> read_wav_format(const WavFormatRead& rea
   const auto block_align = read_u16_le(bytes, read.offset + 12);
   const auto bits_per_sample = read_u16_le(bytes, read.offset + 14);
 
-  if (!audio_format)
-    return ryx::err(audio_format.error());
-  if (!channels)
-    return ryx::err(channels.error());
-  if (!sample_rate)
-    return ryx::err(sample_rate.error());
-  if (!byte_rate)
-    return ryx::err(byte_rate.error());
-  if (!block_align)
-    return ryx::err(block_align.error());
-  if (!bits_per_sample)
-    return ryx::err(bits_per_sample.error());
-
-  std::uint16_t valid_bits_per_sample = *bits_per_sample;
-  if (*audio_format == WAV_EXTENSIBLE) {
-    const auto valid_bits = _read_wav_extensible_format(read);
-    if (!valid_bits) {
-      return ryx::err(valid_bits.error());
-    }
-
-    valid_bits_per_sample = *valid_bits;
+  const auto format = [&](std::uint16_t valid_bits) {
+    return WavFormat{.audio_format = audio_format,
+                     .channels = channels,
+                     .sample_rate = sample_rate,
+                     .byte_rate = byte_rate,
+                     .block_align = block_align,
+                     .bits_per_sample = bits_per_sample,
+                     .valid_bits_per_sample = valid_bits};
+  };
+  if (audio_format == WAV_EXTENSIBLE) {
+    return _read_wav_extensible_format(read).transform(format);
   }
-  else if (*audio_format != WAV_PCM) {
+  if (audio_format != WAV_PCM)
     return ryx::err(std::make_error_code(std::errc::not_supported));
-  }
-
-  return ryx::ok(WavFormat{.audio_format = *audio_format,
-                           .channels = *channels,
-                           .sample_rate = *sample_rate,
-                           .byte_rate = *byte_rate,
-                           .block_align = *block_align,
-                           .bits_per_sample = *bits_per_sample,
-                           .valid_bits_per_sample = valid_bits_per_sample});
+  return ryx::ok(format(bits_per_sample));
 }
 
 ryx::Result<void, std::error_code> validate_wav_format(const WavFormat& format)

@@ -63,20 +63,39 @@ Transcript decode_buffer(whisper::Context& context, TranscriptionRequest& reques
 
 ryx::Result<Transcript, platform::FileFault> run(const TranscriptionRequest& request)
 {
+  using Outcome = ryx::Result<Transcript, platform::FileFault>;
+  const auto failed = [](const auto& failure) -> Outcome {
+    const auto& [path] = failure.ctx;
+    return ryx::err(
+        platform::FileFault{.path = path, .cause = failure.cause, .operation = failure.tag()});
+  };
   return audio::read_pcm16_wav(request.wav_path)
-      .transform_error(platform::at(request.wav_path))
-      .and_then([&request](const std::vector<float>& samples) {
-        return whisper::load_context(request.model_path)
-            .transform_error(platform::at(request.model_path))
-            .transform([&](whisper::Context context) {
-              auto input = request;
-              const double speech_seconds = whisper::detected_speech_seconds({
-                  .vad_model_path = input.vad_model_path,
-                  .samples = std::span<const float>(samples),
-              });
-              return decode_buffer(context, input, samples, speech_seconds);
-            });
-      });
+      .next([&request](const std::vector<float>& samples) {
+        return ryx::run<"ModelLoadFailed">([&request, &samples] {
+                 return whisper::load_context(request.model_path)
+                     .transform([&](whisper::Context context) {
+                       auto input = request;
+                       const double speech_seconds = whisper::detected_speech_seconds({
+                           .vad_model_path = input.vad_model_path,
+                           .samples = std::span<const float>(samples),
+                       });
+                       return decode_buffer(context, input, samples, speech_seconds);
+                     });
+               })
+            .ctx(request.model_path);
+      })
+      .match([](Transcript& transcript) -> Outcome { return ryx::ok(std::move(transcript)); },
+             ryx::on<"WavOpenFailed">(failed), ryx::on<"WavStatFailed">(failed),
+             ryx::on<"WavSizeInvalid">(failed), ryx::on<"WavReadFailed">(failed),
+             ryx::on<"WavCloseFailed">(failed), ryx::on<"RiffInvalid">(failed),
+             ryx::on<"ChunksInvalid">(failed), ryx::on<"SampleDataInvalid">(failed),
+             ryx::on<"FormatInvalid">(failed), ryx::on<"PcmDecodeFailed">(failed),
+             ryx::on<"ModelLoadFailed">([](const auto& failure) -> Outcome {
+               const auto& [wav, model] = failure.ctx;
+               return ryx::err(platform::FileFault{.path = model,
+                                                   .cause = failure.cause,
+                                                   .operation = failure.tag()});
+             }));
 }
 
 } // namespace engine::transcription

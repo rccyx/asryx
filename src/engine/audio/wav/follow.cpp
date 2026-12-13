@@ -26,7 +26,7 @@ ryx::Result<std::int64_t, std::error_code> _data_offset(const std::vector<std::u
 
   bool format_ok = false;
   for (std::size_t pos = 12; pos + 8 <= head.size();) {
-    const auto bytes = *read_u32_le(head, pos + 4);
+    const auto bytes = read_u32_le(head, pos + 4);
     if (chunk_is(head, {.offset = pos, .id = "fmt "})) {
       const auto format = read_wav_format({.bytes = &head, .offset = pos + 8, .chunk_size = bytes});
       format_ok = format && validate_wav_format(*format).has_value();
@@ -86,12 +86,12 @@ ryx::Result<WavFollower, std::error_code> WavFollower::open(const std::filesyste
     return ryx::err(cause);
   }
   head.resize(static_cast<std::size_t>(count));
-  const auto offset = _data_offset(head);
-  if (!offset) {
-    ::close(fd);
-    return ryx::err(offset.error());
-  }
-  return ryx::ok(WavFollower(fd, *offset));
+  return _data_offset(head)
+      .transform([fd](std::int64_t offset) { return WavFollower(fd, offset); })
+      .transform_error([fd](std::error_code cause) {
+        ::close(fd);
+        return cause;
+      });
 }
 
 ryx::Result<std::vector<float>, std::error_code> WavFollower::read(bool finalized)
@@ -112,8 +112,8 @@ ryx::Result<std::vector<float>, std::error_code> WavFollower::read(bool finalize
     {
       return ryx::err(std::make_error_code(std::errc::io_error));
     }
-    const auto riff_size = *read_u32_le(sizes, 0);
-    const auto data_size = *read_u32_le(sizes, 4);
+    const auto riff_size = read_u32_le(sizes, 0);
+    const auto data_size = read_u32_le(sizes, 4);
     const auto end = _data_start + data_size;
     if (static_cast<std::int64_t>(riff_size) + 8 != stat.st_size || data_size % 2 != 0 ||
         end > stat.st_size || end < _offset)
@@ -130,8 +130,8 @@ ryx::Result<std::vector<float>, std::error_code> WavFollower::read(bool finalize
     if (::pread(_fd, sizes.data(), 4, 4) == 4 &&
         ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) == 4)
     {
-      const auto riff_size = *read_u32_le(sizes, 0);
-      const auto data_size = *read_u32_le(sizes, 4);
+      const auto riff_size = read_u32_le(sizes, 0);
+      const auto data_size = read_u32_le(sizes, 4);
       const auto declared_end = _data_start + data_size;
       if (static_cast<std::int64_t>(riff_size) + 8 == stat.st_size && data_size % 2 == 0 &&
           declared_end <= stat.st_size)
@@ -235,8 +235,8 @@ ryx::Result<void, std::error_code> WavFollower::recover_tail()
   if (::pread(_fd, sizes.data(), 4, 4) == 4 &&
       ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) == 4)
   {
-    const auto riff_size = *read_u32_le(sizes, 0);
-    const auto data_size = *read_u32_le(sizes, 4);
+    const auto riff_size = read_u32_le(sizes, 0);
+    const auto data_size = read_u32_le(sizes, 4);
     const auto end = _data_start + data_size;
     if (static_cast<std::int64_t>(riff_size) + 8 == stat.st_size && data_size % 2 == 0 &&
         end <= stat.st_size)

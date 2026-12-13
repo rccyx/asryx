@@ -9,7 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <libassert/assert.hpp>
-#include <ryx/result.hpp>
+#include <ryx/ryx.hpp>
 
 namespace audio_test {
 
@@ -228,15 +228,14 @@ void write_bytes(std::ostream& out, std::span<const std::uint8_t> bytes)
   }
 }
 
-ryx::Result<std::vector<float>, std::error_code>
-read_samples(const std::vector<std::uint8_t>& bytes)
+Samples read_samples(const std::vector<std::uint8_t>& bytes)
 {
   const auto path = _wav_path();
   {
     std::ofstream out(path, std::ios::binary);
     write_bytes(out, bytes);
   }
-  const auto samples = engine::audio::read_pcm16_wav(path.string());
+  Samples samples = engine::audio::read_pcm16_wav(path.string());
   ASSERT(platform::safe_delete_file(path).has_value());
   return samples;
 }
