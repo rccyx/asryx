@@ -75,63 +75,77 @@ std::string_view _check(const Issue& issue, const Speech& activity, std::span<co
   return {};
 }
 
+bool _reject(std::size_t id, std::string_view reason)
+{
+  std::clog << "retain previous job=" << id << " reason=" << reason << '\n';
+  return false;
+}
+
+bool _replace(Job& proposal, std::span<const Word> local, const Issue& issue)
+{
+  const bool gap = issue.reason == "speech_gap" || issue.reason == "overlap_only";
+  if (gap) {
+    if (!insert_passage(proposal, local)) {
+      return _reject(issue.job, "cannot place new words without losing existing text");
+    }
+  }
+  else {
+    // a hallucinated window must not require its replacement to repeat the hallucination
+    proposal.words.assign(local.begin(), local.end());
+  }
+  for (auto& word : proposal.words) {
+    word.begin = std::clamp(word.begin, proposal.begin, proposal.end);
+    word.end = std::clamp(word.end, word.begin, proposal.end);
+  }
+  return true;
+}
+
 } // namespace
+
+bool Jobs::_repair_boundary(std::size_t id, std::span<const Word> candidate)
+{
+  const auto& job = _jobs[id];
+  if (!_joins[id].disputed) {
+    return true;
+  }
+  const auto joined = reconcile({.left = _jobs[id - 1], .right = job}, candidate);
+  if (joined.disputed ||
+      joined.trim_left + _joins[id - 1].skip_right > _jobs[id - 1].words.size() ||
+      (id + 1 < count() && joined.skip_right + _joins[id + 1].trim_left > job.words.size()))
+  {
+    return _reject(id, joined.disputed ? "ambiguous alignment" : "adjacent join conflict");
+  }
+  std::clog << "join repaired job=" << id << " trim_left=" << joined.trim_left
+            << " skip_right=" << joined.skip_right << " bridge=" << text_of(joined.bridge) << '\n';
+  _joins[id] = joined;
+  return true;
+}
 
 bool Jobs::_repair(const Issue& issue, std::span<const Word> candidate)
 {
   const auto id = issue.job;
   auto& job = _jobs[id];
-  const auto reject = [id](std::string_view reason) {
-    std::clog << "retain previous job=" << id << " reason=" << reason << '\n';
-    return false;
-  };
   const auto activity = _activity(issue.target);
   if (const auto reason = _check(issue, activity, candidate); !reason.empty()) {
-    return reject(reason);
+    return _reject(id, reason);
   }
   if (issue.reason == "boundary") {
-    if (!_joins[id].disputed) {
-      return true;
-    }
-    const auto joined = reconcile({.left = _jobs[id - 1], .right = job}, candidate);
-    if (joined.disputed ||
-        joined.trim_left + _joins[id - 1].skip_right > _jobs[id - 1].words.size() ||
-        (id + 1 < count() && joined.skip_right + _joins[id + 1].trim_left > job.words.size()))
-    {
-      return reject(joined.disputed ? "ambiguous alignment" : "adjacent join conflict");
-    }
-    std::clog << "join repaired job=" << id << " trim_left=" << joined.trim_left
-              << " skip_right=" << joined.skip_right << " bridge=" << text_of(joined.bridge)
-              << '\n';
-    _joins[id] = joined;
-    return true;
+    return _repair_boundary(id, candidate);
   }
   Job proposal = job;
   const auto local = within(candidate, {job.begin, job.end});
-  const bool gap = issue.reason == "speech_gap" || issue.reason == "overlap_only";
-  if (gap) {
-    if (!insert_passage(proposal, local)) {
-      return reject("cannot place new words without losing existing text");
-    }
-  }
-  else {
-    // A hallucinated window must not require its replacement to repeat the hallucination.
-    proposal.words.assign(local.begin(), local.end());
-  }
-  for (auto& word : proposal.words) {
-    word.begin = std::clamp(word.begin, job.begin, job.end);
-    word.end = std::clamp(word.end, word.begin, job.end);
-  }
+  if (!_replace(proposal, local, issue))
+    return false;
   if (const auto reason = _check(issue, activity, proposal.words); !reason.empty()) {
-    return reject(reason);
+    return _reject(id, reason);
   }
   if (issue.reason == "overlap_only" && repeats_tail({.left = _jobs[id - 1], .right = proposal})) {
-    return reject("still only overlap");
+    return _reject(id, "still only overlap");
   }
   if (issue.reason == "speech_gap" &&
       vad::content_units(text_of(proposal.words)) <= vad::content_units(text_of(job.words)))
   {
-    return reject("no new words for gap");
+    return _reject(id, "no new words for gap");
   }
   job.words = std::move(proposal.words);
   std::clog << "updated job=" << id << " text=" << text_of(job.words) << '\n';
@@ -151,6 +165,42 @@ void Jobs::_settle(Issue& issue)
   }
   if (id + 1 < count() && issue.target.end > _jobs[id + 1].begin) {
     _join(id + 1);
+  }
+}
+
+void Jobs::_reschedule(std::size_t index)
+{
+  _retry.pop_front();
+  const auto& issue = _issues[index];
+  if (!issue.resolved && issue.attempts < ATTEMPTS.size())
+    _retry.push_back(index);
+}
+
+void Jobs::_consider(Issue& issue, Words words)
+{
+  if (issue.reason == "boundary") {
+    if (_repair(issue, words))
+      _settle(issue);
+    return;
+  }
+  const auto id = issue.job;
+  if (const auto reason = _check(issue, _activity(issue.target), words); !reason.empty()) {
+    std::clog << "rejected job=" << id << " attempt=" << issue.attempts << " reason=" << reason
+              << '\n';
+    return;
+  }
+  issue.candidates.push_back(std::move(words));
+  std::clog << "candidate job=" << id << " attempt=" << issue.attempts
+            << " candidate=" << issue.candidates.size() << '\n';
+  const auto winner = consensus(issue);
+  if (winner) {
+    std::clog << "consensus job=" << id << " selected_candidate=" << *winner + 1 << '\n';
+    if (_repair(issue, issue.candidates[*winner])) {
+      _settle(issue);
+    }
+  }
+  else if (issue.attempts == ATTEMPTS.size()) {
+    std::clog << "no consensus job=" << id << " candidates=" << issue.candidates.size() << '\n';
   }
 }
 
@@ -180,54 +230,46 @@ ryx::Result<void, Fault> Jobs::recover_one()
     std::clog << "[RecoveryReadFailed] " << describe(fault)
               << " received=" << (samples ? samples->size() : 0) << '\n'
               << std::flush;
-    _retry.pop_front();
-    if (++_issues[index].attempts < ATTEMPTS.size()) {
-      _retry.push_back(index);
-    }
+    ++issue.attempts;
+    _reschedule(index);
     return ryx::ok();
   }
   return _infer({.samples = *samples, .audio = audio, .purpose = attempt.purpose}, id)
       .and_then([&](Hypothesis decoded) -> ryx::Result<void, Fault> {
         ++issue.attempts;
-        if (!decoded.failure) {
-          if (issue.reason == "boundary") {
-            if (_repair(issue, decoded.words)) {
-              _settle(issue);
-            }
-          }
-          else if (const auto reason = _check(issue, _activity(issue.target), decoded.words);
-                   !reason.empty())
-          {
-            std::clog << "rejected job=" << id << " attempt=" << issue.attempts
-                      << " reason=" << reason << '\n';
-          }
-          else {
-            issue.candidates.push_back(std::move(decoded.words));
-            std::clog << "candidate job=" << id << " attempt=" << issue.attempts
-                      << " candidate=" << issue.candidates.size() << '\n';
-            const auto winner = consensus(issue);
-            if (winner) {
-              std::clog << "consensus job=" << id << " selected_candidate=" << *winner + 1 << '\n';
-              if (_repair(issue, issue.candidates[*winner])) {
-                _settle(issue);
-              }
-            }
-            else if (issue.attempts == ATTEMPTS.size()) {
-              std::clog << "no consensus job=" << id << " candidates=" << issue.candidates.size()
-                        << '\n';
-            }
-          }
-        }
-        _retry.pop_front();
-        if (!issue.resolved && issue.attempts < ATTEMPTS.size()) {
-          _retry.push_back(index);
-        }
+        if (!decoded.failure)
+          _consider(issue, std::move(decoded.words));
+        _reschedule(index);
         std::clog << "recovery job=" << id << " reason=" << issue.reason
                   << " resolved=" << issue.resolved << " attempt=" << issue.attempts << '\n'
                   << std::flush;
         _jobs[id].attempt = std::max(_jobs[id].attempt, 1 + issue.attempts);
         return _save(id);
       });
+}
+
+ryx::Result<void, Fault> Jobs::_apply_batch(const Hypothesis& batch)
+{
+  if (batch.failure) {
+    return ryx::ok();
+  }
+  const auto outstanding = _issues.size();
+  for (std::size_t i = 0; i < outstanding; ++i) {
+    auto& issue = _issues[i];
+    if (!issue.recoverable()) {
+      continue;
+    }
+    const auto context = _context(issue.target, 4 * RATE);
+    if (_repair(issue, within(batch.words, context))) {
+      _settle(issue);
+    }
+    std::clog << "batch job=" << issue.job << " reason=" << issue.reason
+              << " resolved=" << issue.resolved << '\n';
+    if (auto saved = _save(issue.job); !saved) {
+      return saved;
+    }
+  }
+  return ryx::ok();
 }
 
 ryx::Result<void, Fault> Jobs::_fallback()
@@ -256,28 +298,7 @@ ryx::Result<void, Fault> Jobs::_fallback()
     samples.insert(samples.end(), part->begin(), part->end());
   }
   return _infer({.samples = samples, .audio = all, .purpose = DecodePurpose::batch}, count())
-      .and_then([&](Hypothesis batch) -> ryx::Result<void, Fault> {
-        if (batch.failure) {
-          return ryx::ok();
-        }
-        const auto outstanding = _issues.size();
-        for (std::size_t i = 0; i < outstanding; ++i) {
-          auto& issue = _issues[i];
-          if (!issue.recoverable()) {
-            continue;
-          }
-          const auto context = _context(issue.target, 4 * RATE);
-          if (_repair(issue, within(batch.words, context))) {
-            _settle(issue);
-          }
-          std::clog << "batch job=" << issue.job << " reason=" << issue.reason
-                    << " resolved=" << issue.resolved << '\n';
-          if (auto saved = _save(issue.job); !saved) {
-            return saved;
-          }
-        }
-        return ryx::ok();
-      });
+      .and_then([this](const Hypothesis& batch) { return _apply_batch(batch); });
 }
 
 } // namespace engine::transcription::rolling

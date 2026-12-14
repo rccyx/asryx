@@ -65,23 +65,20 @@ ryx::Result<WavChunk, std::error_code> _read_wav_chunk(const WavChunkRead& read)
   return ryx::ok(chunk);
 }
 
-} // namespace
-
-ryx::Result<WavChunks, std::error_code> read_wav_chunks(const std::vector<std::uint8_t>& bytes,
-                                                        size_t riff_end)
+struct ChunkScan
 {
-  if (riff_end > bytes.size())
-    return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
   bool found_fmt = false;
   bool found_sample_data = false;
 
   WavChunks chunks{
       .format = {},
-      .sample_data = {.bytes = &bytes},
+      .sample_data = {},
   };
   size_t offset = 12;
 
-  const auto consume = [&](const WavChunk& chunk) -> ryx::Result<void, std::error_code> {
+  ryx::Result<void, std::error_code> consume(const WavChunk& chunk,
+                                             const std::vector<std::uint8_t>& bytes)
+  {
     if (chunk_is(bytes, {.offset = offset, .id = "fmt "})) {
       if (found_fmt) {
         return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
@@ -101,22 +98,31 @@ ryx::Result<WavChunks, std::error_code> read_wav_chunks(const std::vector<std::u
 
     offset = chunk.next_offset;
     return ryx::ok();
-  };
+  }
+};
 
+} // namespace
+
+ryx::Result<WavChunks, std::error_code> read_wav_chunks(const std::vector<std::uint8_t>& bytes,
+                                                        size_t riff_end)
+{
+  if (riff_end > bytes.size())
+    return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
+  ChunkScan scan;
   ryx::Result<void, std::error_code> progress = ryx::ok();
-  while (offset < riff_end && progress) {
-    if (!has_range({.total_size = riff_end, .offset = offset, .length = 8})) {
+  while (scan.offset < riff_end && progress) {
+    if (!has_range({.total_size = riff_end, .offset = scan.offset, .length = 8})) {
       return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
     }
-    progress = _read_wav_chunk({.bytes = &bytes, .offset = offset, .riff_end = riff_end})
-                   .and_then(consume);
+    progress = _read_wav_chunk({.bytes = &bytes, .offset = scan.offset, .riff_end = riff_end})
+                   .and_then([&](const WavChunk& chunk) { return scan.consume(chunk, bytes); });
   }
   return std::move(progress).and_then([&]() -> ryx::Result<WavChunks, std::error_code> {
-    if (!found_fmt || !found_sample_data) {
+    if (!scan.found_fmt || !scan.found_sample_data) {
       return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
     }
 
-    return ryx::ok(chunks);
+    return ryx::ok(scan.chunks);
   });
 }
 

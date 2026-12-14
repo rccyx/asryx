@@ -24,7 +24,7 @@ inline r::Speech speech(std::span<const float> audio)
           .intervals = {{0, audio.size()}}};
 }
 
-inline r::Words seconds(r::DecodeInput input)
+inline r::Words seconds(const r::DecodeInput& input)
 {
   r::Words words;
   for (std::uint64_t begin = 0; begin < input.samples.size(); begin += r::RATE) {

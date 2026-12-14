@@ -57,6 +57,12 @@ public:
       }
       text.remove_prefix(static_cast<std::size_t>(bytes));
     }
+    return _sync();
+  }
+
+private:
+  ryx::Result<void, std::error_code> _sync() const
+  {
     int status = 0;
     do {
       status = ::fdatasync(_fd);

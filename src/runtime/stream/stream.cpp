@@ -5,7 +5,6 @@
 #include "engine/transcription/vad/speech.hpp"
 #include "platform/process.hpp"
 #include "platform/report.hpp"
-#include "platform/result.hpp"
 #include "runtime/session/session.hpp"
 #include "runtime/session/storage.hpp"
 #include "runtime/stream/worker.hpp"
@@ -85,6 +84,58 @@ std::string _warning(const Path& dir)
   return warning;
 }
 
+ryx::Result<void, std::error_code> _save_pids(const Path& dir, pid_t child, pid_t recorder)
+{
+  return platform::process_identity(child).and_then([&](const std::string& worker) {
+    return platform::process_identity(recorder).and_then([&](const std::string& capture) {
+      return platform::write_file(dir / "stream.pid", worker + "\n" + capture + "\n");
+    });
+  });
+}
+
+using Settled = ryx::Result<std::optional<transcription::Delivery>, platform::FileFault>;
+Settled _delivery(const Path& dir, const std::string& output, const std::string& warning)
+{
+  if (!output.empty() && engine::transcription::vad::content_units(output) == 0) {
+    engine::notify("no reliable transcription (recording retained)");
+    return _log(dir, "warning: punctuation-only transcript rejected\n").and_then([&dir] {
+      return _keep(dir);
+    });
+  }
+  if (output.empty() || _first_line(dir / "stream.done") == "review") {
+    engine::notify(warning.empty() ? "no output"
+                                   : "no reliable transcription (recording retained)");
+    return _keep(dir);
+  }
+  return ryx::ok(
+      std::optional<transcription::Delivery>(transcription::Delivery{.dir = dir,
+                                                                     .output = output,
+                                                                     .retain = true,
+                                                                     .partial = !warning.empty(),
+                                                                     .config = {},
+                                                                     .clipboard = {},
+                                                                     .copied = {},
+                                                                     .pipe_failed = false}));
+}
+
+auto _report_failure(const Path& dir, platform::Exit code)
+{
+  return [&dir, code](const auto& failure) {
+    // a cancel tears the worker's inputs down on purpose, so nothing failed
+    if (session::cancel_requested(dir)) {
+      return platform::Exit::ok;
+    }
+    const auto report = platform::render(failure);
+    std::cerr << report << '\n';
+    const auto published = platform::replace_file(dir / "stream.failed", report + "\n");
+    if (!published) {
+      std::cerr << "also couldn't publish the failure for the controller: "
+                << platform::describe(published.error()) << '\n';
+    }
+    return code;
+  };
+}
+
 } // namespace
 
 std::string describe(const WorkerReport& report)
@@ -115,11 +166,7 @@ ryx::Result<void, std::error_code> start(const Path& dir, pid_t recorder)
   return platform::spawn_process_background({"/proc/self/exe", "transcription-worker"},
                                             (dir / "stream.err").string())
       .and_then([&](pid_t child) {
-        auto saved = platform::process_identity(child).and_then([&](const std::string& worker) {
-          return platform::process_identity(recorder).and_then([&](const std::string& capture) {
-            return platform::write_file(dir / "stream.pid", worker + "\n" + capture + "\n");
-          });
-        });
+        auto saved = _save_pids(dir, child, recorder);
         // a worker nobody can find again would decode forever, so it goes now.
         // the failure that got us here is the one worth reporting
         if (!saved && platform::stop_process(child, SIGKILL)) {
@@ -208,7 +255,6 @@ ryx::Result<void, WorkerReport> worker_succeeded(const Path& dir)
 
 ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> settle(const Path& dir)
 {
-  using Settled = ryx::Result<std::optional<transcription::Delivery>, platform::FileFault>;
   if (session::cancel_requested(dir)) {
     return session::clean_payload(dir)
         .transform([] { return std::optional<transcription::Delivery>{}; })
@@ -224,28 +270,7 @@ ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> settle(
             warning.empty()
                 ? ryx::Result<void, platform::FileFault>(ryx::ok())
                 : _log(dir, "warning: " + warning + "\n" + session::recorder_error_text(dir));
-        return std::move(logged).and_then([&]() -> Settled {
-          if (!output.empty() && engine::transcription::vad::content_units(output) == 0) {
-            engine::notify("no reliable transcription (recording retained)");
-            return _log(dir, "warning: punctuation-only transcript rejected\n").and_then([&dir] {
-              return _keep(dir);
-            });
-          }
-          if (output.empty() || _first_line(dir / "stream.done") == "review") {
-            engine::notify(warning.empty() ? "no output"
-                                           : "no reliable transcription (recording retained)");
-            return _keep(dir);
-          }
-          return ryx::ok(std::optional<transcription::Delivery>(
-              transcription::Delivery{.dir = dir,
-                                      .output = output,
-                                      .retain = true,
-                                      .partial = !warning.empty(),
-                                      .config = {},
-                                      .clipboard = {},
-                                      .copied = {},
-                                      .pipe_failed = false}));
-        });
+        return std::move(logged).and_then([&] { return _delivery(dir, output, warning); });
       });
 }
 
@@ -256,25 +281,7 @@ platform::Exit run_worker()
   // the controller reads stream.failed and reports it as its own failure, so the
   // worker's report goes there and into stream.err
   const auto fail = [&dir](Exit code) {
-    return [&dir, code](const auto& failure) {
-      // a cancel tears the worker's inputs down on purpose, so nothing failed
-      if (session::cancel_requested(dir)) {
-        return Exit::ok;
-      }
-      const auto report = platform::render(failure);
-      std::cerr << report << '\n';
-      const auto staged = dir / "stream.failed.tmp";
-      const auto published = platform::write_file(staged, report + "\n").and_then([&] {
-        return platform::checked([&](std::error_code& error) {
-          std::filesystem::rename(staged, dir / "stream.failed", error);
-        });
-      });
-      if (!published) {
-        std::cerr << "also couldn't publish the failure for the controller: "
-                  << platform::describe(published.error()) << '\n';
-      }
-      return code;
-    };
+    return _report_failure(dir, code);
   };
   return worker::compute(dir).match(
       [] { return Exit::ok; }, ryx::on<"ConfigUnreadable">(fail(Exit::config)),

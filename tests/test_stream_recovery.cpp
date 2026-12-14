@@ -29,6 +29,24 @@ void punctuation_recovers_during_capture()
   ASSERT(finish(jobs));
 }
 
+void _vary_reading(r::Words& words, unsigned retries)
+{
+  if (retries == 1 || retries == 4) {
+    for (auto& word : words) {
+      word.text += retries == 1 ? "x" : "y";
+    }
+  }
+  if (retries == 2) {
+    words[4].text = " alternate";
+  }
+  if (retries == 3) {
+    words[5].text = " different";
+  }
+  if (retries == 5) {
+    words.front().text = " W0,";
+  }
+}
+
 void five_retries_choose_one_complete_reading()
 {
   Recording recording(20 * r::RATE);
@@ -42,21 +60,7 @@ void five_retries_choose_one_complete_reading()
       }));
     }
     auto words = seconds(input);
-    ++retries;
-    if (retries == 1 || retries == 4) {
-      for (auto& word : words) {
-        word.text += retries == 1 ? "x" : "y";
-      }
-    }
-    if (retries == 2) {
-      words[4].text = " alternate";
-    }
-    if (retries == 3) {
-      words[5].text = " different";
-    }
-    if (retries == 5) {
-      words.front().text = " W0,";
-    }
+    _vary_reading(words, ++retries);
     return ryx::ok(heard(std::move(words)));
   });
   ASSERT(jobs.append(recording.samples));

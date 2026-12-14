@@ -7,6 +7,34 @@
 #include <iostream>
 #include <string>
 
+namespace {
+void _install_fakes(const std::filesystem::path& bin_path)
+{
+  {
+    std::ofstream recorder(bin_path / "pw-record");
+    recorder << "#!/bin/sh\n"
+                "for arg do wav=\"$arg\"; done\n"
+                ": > \"$wav\"\n"
+                "trap 'exit 0' INT TERM\n"
+                "while :; do sleep 1; done\n";
+  }
+  {
+    std::ofstream clipboard(bin_path / "wl-copy");
+    clipboard << "#!/bin/sh\ncat >/dev/null\n";
+  }
+  {
+    std::ofstream notify(bin_path / "notify-send");
+    notify << "#!/bin/sh\nexit 0\n";
+  }
+  std::filesystem::permissions(bin_path / "pw-record", std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  std::filesystem::permissions(bin_path / "wl-copy", std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+  std::filesystem::permissions(bin_path / "notify-send", std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::add);
+}
+} // namespace
+
 int main(int argc, char* argv[])
 {
   if (argc == 2) {
@@ -18,42 +46,17 @@ int main(int argc, char* argv[])
     std::filesystem::path runtime_path = std::filesystem::absolute("./.asryx-test-runtime");
     std::filesystem::path bin_path = std::filesystem::absolute("./.asryx-test-bin");
 
-    if (std::filesystem::exists(home_path)) {
+    const auto clean = [&] {
       std::filesystem::remove_all(home_path);
-    }
-    if (std::filesystem::exists(runtime_path)) {
       std::filesystem::remove_all(runtime_path);
-    }
-    if (std::filesystem::exists(bin_path)) {
       std::filesystem::remove_all(bin_path);
-    }
-
+    };
+    clean();
     std::filesystem::create_directories(home_path);
     std::filesystem::create_directories(runtime_path);
     std::filesystem::create_directories(bin_path);
 
-    {
-      std::ofstream recorder(bin_path / "pw-record");
-      recorder << "#!/bin/sh\n"
-                  "for arg do wav=\"$arg\"; done\n"
-                  ": > \"$wav\"\n"
-                  "trap 'exit 0' INT TERM\n"
-                  "while :; do sleep 1; done\n";
-    }
-    {
-      std::ofstream clipboard(bin_path / "wl-copy");
-      clipboard << "#!/bin/sh\ncat >/dev/null\n";
-    }
-    {
-      std::ofstream notify(bin_path / "notify-send");
-      notify << "#!/bin/sh\nexit 0\n";
-    }
-    std::filesystem::permissions(bin_path / "pw-record", std::filesystem::perms::owner_exec,
-                                 std::filesystem::perm_options::add);
-    std::filesystem::permissions(bin_path / "wl-copy", std::filesystem::perms::owner_exec,
-                                 std::filesystem::perm_options::add);
-    std::filesystem::permissions(bin_path / "notify-send", std::filesystem::perms::owner_exec,
-                                 std::filesystem::perm_options::add);
+    _install_fakes(bin_path);
     setenv("HOME", home_path.c_str(), 1);
     setenv("XDG_RUNTIME_DIR", runtime_path.c_str(), 1);
     const char* path_env = std::getenv("PATH");
@@ -79,15 +82,7 @@ int main(int argc, char* argv[])
 
     std::cout << "All unit tests passed successfully!\n";
 
-    if (std::filesystem::exists(home_path)) {
-      std::filesystem::remove_all(home_path);
-    }
-    if (std::filesystem::exists(runtime_path)) {
-      std::filesystem::remove_all(runtime_path);
-    }
-    if (std::filesystem::exists(bin_path)) {
-      std::filesystem::remove_all(bin_path);
-    }
+    clean();
     return 0;
   }
   catch (const std::exception& e) {

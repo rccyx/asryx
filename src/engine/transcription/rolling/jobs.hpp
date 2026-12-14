@@ -3,13 +3,16 @@
 
 #include "engine/transcription/rolling/rolling.hpp"
 
+#include <deque>
+#include <string_view>
+
 namespace engine::transcription::rolling {
 
 struct Job
 {
-  std::uint64_t id;
-  std::uint64_t begin;
-  std::uint64_t end;
+  std::uint64_t id = 0;
+  std::uint64_t begin = 0;
+  std::uint64_t end = 0;
   unsigned attempt = 0;
   CoverageState state = CoverageState::unresolved;
   Words words{};
@@ -111,8 +114,13 @@ private:
   ryx::Result<void, Fault> _save(std::size_t id);
   void _queue(const Issue& issue);
   void _join(std::size_t id);
+  bool _repair_boundary(std::size_t id, std::span<const Word> candidate);
+  void _reschedule(std::size_t index);
+  void _consider(Issue& issue, Words words);
+  ryx::Result<void, Fault> _apply_batch(const Hypothesis& batch);
   bool _repair(const Issue& issue, std::span<const Word> candidate);
   void _settle(Issue& issue);
+  bool _needs_fallback() const;
   ryx::Result<void, Fault> _fallback();
 };
 

@@ -1,4 +1,3 @@
-#include "engine/audio/audio.hpp"
 #include "engine/transcription/transcription.hpp"
 #include "tests/audio/wav_fixture.hpp"
 #include "tests/tests.hpp"

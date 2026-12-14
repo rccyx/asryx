@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# shellcheck source=package/common.sh
+source "$(dirname -- "$0")/common.sh" || exit 1
+
+[[ $# == 0 || ( $# == 1 && $1 == --dev ) ]] || die "usage: ./package/setup [--dev]"
+require git cmake install
+if [[ ${1:-} == --dev ]]; then
+  require ninja clang clang++ clang-format clang-tidy cppcheck python3 shellcheck
+  export CC=clang CXX=clang++
+fi
+
+export GIT_TERMINAL_PROMPT=0
+deps="$share/deps"
+mkdir -p "$deps"
+
+# a checkout alone doesn't mean the previous build finished.
+installed() {
+  [[ -d $1/.git && -s $3 && $(git -C "$1" rev-parse HEAD) == "$2" ]]
+}
+
+checkout() {
+  local dir=$1 repo=$2 rev=$3
+  if [[ -d $dir/.git ]]; then
+    git -C "$dir" remote set-url origin "$repo"
+  else
+    [[ ! -e $dir ]] || die "$dir exists but is not a git checkout"
+    git clone --no-checkout "$repo" "$dir"
+  fi
+  git -C "$dir" fetch --depth 1 origin "$rev"
+  git -C "$dir" checkout --force --detach "$rev"
+}
+
+install_whisper() {
+  local dir="$deps/whisper.cpp" rev=fc674574ca27cac59a15e5b22a09b9d9ad62aafe
+  local out="$dir/build/asryx-release" quantizer="$dir/install/bin/whisper-quantize"
+  if [[ -x $quantizer && -f $quantizer ]] && installed "$dir" "$rev" "$quantizer"; then
+    return
+  fi
+
+  if [[ -d $dir/.git ]]; then rm -f -- "$quantizer"; fi
+  checkout "$dir" https://github.com/ggml-org/whisper.cpp.git "$rev"
+  git -C "$dir" submodule sync --recursive
+  git -C "$dir" submodule update --init --recursive
+
+  # the quantizer runs on CPU regardless of the application's backend.
+  cmake --fresh -S "$dir" -B "$out" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DGGML_{CUDA,VULKAN,METAL,RPC,BLAS}=OFF -DWHISPER_BUILD_EXAMPLES=ON \
+    -DWHISPER_{COREML,BUILD_TESTS,BUILD_SERVER,CURL,SDL2,FFMPEG}=OFF
+  cmake --build "$out" --target whisper-quantize
+  [[ -x $out/bin/whisper-quantize && -s $out/bin/whisper-quantize ]] || die "missing quantizer"
+  install -Dm755 "$out/bin/whisper-quantize" "$quantizer.tmp"
+  mv -f "$quantizer.tmp" "$quantizer"
+}
+
+install_ryx() {
+  local dir="$deps/ryx" rev=b1f0ad1f98bf2d5b917856f0e593ff898bf346c3
+  local out="$dir/build/asryx-release" ready="$dir/install/lib/cmake/ryx/ryxConfig.cmake"
+  installed "$dir" "$rev" "$ready" && return
+
+  # prefer SSH when credentials are available, otherwise use HTTPS.
+  local repo=git@github.com:rccyx/ryx.git ssh_command
+  ssh_command=${GIT_SSH_COMMAND:-$(git config --get core.sshCommand || true)}
+  ssh_command=${ssh_command:-"${GIT_SSH:-ssh} -o BatchMode=yes -o ConnectTimeout=5"}
+  if ! GIT_SSH_COMMAND="$ssh_command" timeout 8s git ls-remote "$repo" HEAD &>/dev/null; then
+    repo=https://github.com/rccyx/ryx.git
+  fi
+  if [[ -d $dir/.git ]]; then rm -f -- "$ready"; fi
+  checkout "$dir" "$repo" "$rev"
+  cmake -S "$dir" -B "$out" -DCMAKE_INSTALL_PREFIX="$dir/install" \
+    -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_TESTING=OFF
+  cmake --install "$out"
+}
+
+install_libassert() {
+  local dir="$deps/libassert" rev=bd33ba116f209bf71761c58dccc2f3bf277e0824
+  local out="$dir/build/asryx-release"
+  installed "$dir" "$rev" "$dir/install/lib/cmake/libassert/libassert-config.cmake" && return
+
+  checkout "$dir" https://github.com/jeremy-rifkin/libassert.git "$rev"
+  rm -rf -- "$out" "$dir/install"
+  cmake -S "$dir" -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$dir/install" \
+    -DLIBASSERT_BUILD_TESTING=OFF -DLIBASSERT_USE_EXTERNAL_CPPTRACE=OFF
+  cmake --build "$out"
+  cmake --install "$out"
+}
+
+install_whisper
+install_ryx
+if [[ ${1:-} == --dev ]]; then
+  install_libassert
+  # lint uses both databases. Editors use the one covering tests as well.
+  cmake --preset release
+  cmake --preset test
+  ln -sfn build/test/compile_commands.json compile_commands.json
+fi

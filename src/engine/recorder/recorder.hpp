@@ -3,7 +3,7 @@
 
 #include <ryx/result.hpp>
 #include <string>
-#include <sys/types.h>
+#include <sys/types.h> // IWYU pragma: keep  // pid_t
 #include <system_error>
 
 namespace engine::recorder {

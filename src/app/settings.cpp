@@ -1,5 +1,8 @@
 #include "app/settings.hpp"
 
+#include "engine/engine.hpp"
+#include "model/model.hpp"
+
 #include <utility>
 
 namespace app {

@@ -38,6 +38,18 @@ ryx::Result<void, std::error_code> _feed(int write_fd, const std::string& input)
                  [](const auto& failure) -> Result { return ryx::err(failure.cause); }));
 }
 
+ryx::Result<ExitStatus, std::error_code> _feed_child(pid_t child, Descriptor& reader,
+                                                     Descriptor& writer, const std::string& input)
+{
+  // close stdin before waiting, even if the child stopped reading early
+  auto fed = reader.close_now().and_then([&] { return _feed(writer.get(), input); });
+  auto closed = writer.close_now();
+  auto waited = wait_process(child);
+  return std::move(fed).and_then([&] { return std::move(closed); }).and_then([&] {
+    return std::move(waited);
+  });
+}
+
 } // namespace
 
 ryx::Result<ExitStatus, std::error_code>
@@ -53,15 +65,7 @@ run_process_with_stdin(const std::vector<std::string>& argv, const std::string& 
                                     (void)signal(SIGPIPE, SIG_DFL);
                                     dup2(read_fd, STDIN_FILENO);
                                   })
-        .and_then([&](pid_t child) {
-          // Close stdin before waiting, even if the child stopped reading early.
-          auto fed = reader.close_now().and_then([&] { return _feed(writer.get(), input); });
-          auto closed = writer.close_now();
-          auto waited = wait_process(child);
-          return std::move(fed).and_then([&] { return std::move(closed); }).and_then([&] {
-            return std::move(waited);
-          });
-        });
+        .and_then([&](pid_t child) { return _feed_child(child, reader, writer, input); });
   });
 }
 

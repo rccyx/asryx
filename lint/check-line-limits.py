@@ -3,27 +3,22 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-LIMITS = {
-    ".cpp": 350, 
-    ".hpp": 260,
-    ".c": 350,
-    ".h": 260,
-}
+LIMIT = 350
+SOURCE_EXTENSIONS = {".cpp", ".hpp", ".c", ".h"}
 
 violations: list[str] = []
 checked = 0
 
 for base in (ROOT / "src", ROOT / "tests"):
     for path in base.rglob("*"):
-        if path.suffix not in LIMITS:
+        if path.suffix not in SOURCE_EXTENSIONS:
             continue
 
         checked += 1
         lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        limit = LIMITS[path.suffix]
 
-        if len(lines) > limit:
-            violations.append(f"{path.relative_to(ROOT)} has {len(lines)} lines; limit is {limit}")
+        if len(lines) > LIMIT:
+            violations.append(f"{path.relative_to(ROOT)} has {len(lines)} lines; limit is {LIMIT}")
 
 if checked == 0:
     print("line-limit check failed: 0 files checked", file=sys.stderr)

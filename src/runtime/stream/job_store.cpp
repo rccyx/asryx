@@ -134,6 +134,65 @@ ryx::Result<rolling::Job, std::error_code> _malformed()
   return ryx::err(std::make_error_code(std::errc::bad_message));
 }
 
+bool _read_intervals(std::istream& in, rolling::Job& job, std::size_t count)
+{
+  for (std::size_t i = 0; i < count; ++i) {
+    engine::transcription::vad::Interval interval{};
+    if (!(in >> interval.begin >> interval.end) || interval.begin >= interval.end ||
+        interval.end > job.end - job.begin)
+    {
+      return false;
+    }
+    job.speech.intervals.push_back(interval);
+  }
+  return true;
+}
+
+bool _read_words(std::istream& in, rolling::Job& job)
+{
+  std::size_t count = 0;
+  if (!(in >> count) || count > 10000) {
+    return false;
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    rolling::Word word{};
+    if (!(in >> word.begin >> word.end >> word.timed >> word.confidence >>
+          std::quoted(word.text)) ||
+        word.begin < job.begin || word.end > job.end || word.begin > word.end)
+    {
+      return false;
+    }
+    job.words.push_back(std::move(word));
+  }
+  return true;
+}
+
+ryx::Result<rolling::Job, std::error_code> _parse_job(const std::string& text, std::uint64_t id)
+{
+  std::istringstream in(text);
+  rolling::Job job{};
+  int state = 0;
+  std::size_t count = 0;
+  auto& speech = job.speech;
+  if (!(in >> job.id >> job.begin >> job.end >> job.attempt >> state) || job.id != id ||
+      job.begin >= job.end || job.end - job.begin > rolling::LIMIT || job.attempt > 8 ||
+      state < 0 || state > 2 ||
+      !(in >> speech.end >> speech.seconds >> speech.uncertain >> speech.detector_failed >>
+        count) ||
+      count > rolling::LIMIT || speech.end > job.end - job.begin)
+  {
+    return _malformed();
+  }
+  job.state = static_cast<rolling::CoverageState>(state);
+  if (!_read_intervals(in, job, count) || !_read_words(in, job))
+    return _malformed();
+  in >> std::ws;
+  if (!in.eof()) {
+    return _malformed();
+  }
+  return ryx::ok(std::move(job));
+}
+
 const char* _state_name(rolling::CoverageState state)
 {
   switch (state) {
@@ -167,50 +226,7 @@ ryx::Result<void, std::error_code> JobStore::transcript(std::string_view text) c
 ryx::Result<rolling::Job, std::error_code> JobStore::load(std::uint64_t id) const
 {
   return _read(_dir / ("chunk-" + std::to_string(id) + ".txt"))
-      .and_then([id](const std::string& text) -> ryx::Result<rolling::Job, std::error_code> {
-        std::istringstream in(text);
-        rolling::Job job{};
-        int state = 0;
-        std::size_t count = 0;
-        auto& speech = job.speech;
-        if (!(in >> job.id >> job.begin >> job.end >> job.attempt >> state) || job.id != id ||
-            job.begin >= job.end || job.end - job.begin > rolling::LIMIT || job.attempt > 8 ||
-            state < 0 || state > 2 ||
-            !(in >> speech.end >> speech.seconds >> speech.uncertain >> speech.detector_failed >>
-              count) ||
-            count > rolling::LIMIT || speech.end > job.end - job.begin)
-        {
-          return _malformed();
-        }
-        job.state = static_cast<rolling::CoverageState>(state);
-        for (std::size_t i = 0; i < count; ++i) {
-          engine::transcription::vad::Interval interval{};
-          if (!(in >> interval.begin >> interval.end) || interval.begin >= interval.end ||
-              interval.end > job.end - job.begin)
-          {
-            return _malformed();
-          }
-          speech.intervals.push_back(interval);
-        }
-        if (!(in >> count) || count > 10000) {
-          return _malformed();
-        }
-        for (std::size_t i = 0; i < count; ++i) {
-          rolling::Word word{};
-          if (!(in >> word.begin >> word.end >> word.timed >> word.confidence >>
-                std::quoted(word.text)) ||
-              word.begin < job.begin || word.end > job.end || word.begin > word.end)
-          {
-            return _malformed();
-          }
-          job.words.push_back(std::move(word));
-        }
-        in >> std::ws;
-        if (!in.eof()) {
-          return _malformed();
-        }
-        return ryx::ok(std::move(job));
-      });
+      .and_then([id](const std::string& text) { return _parse_job(text, id); });
 }
 
 ryx::Result<void, rolling::Fault> JobStore::write_coverage(std::uint64_t count,

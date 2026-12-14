@@ -9,30 +9,46 @@
 
 namespace engine::transcription::rolling {
 
+namespace {
+bool _merge(Issue& open, const Issue& issue)
+{
+  if (open.resolved || open.job != issue.job) {
+    return false;
+  }
+  if (issue.reason == "overlap_only" && open.reason == "speech_gap" &&
+      open.target.begin <= issue.target.begin && open.target.end >= issue.target.end)
+  {
+    open.reason = "overlap_only";
+    return true;
+  }
+  if (open.reason != issue.reason) {
+    return false;
+  }
+  if (open.target.begin <= issue.target.end && issue.target.begin <= open.target.end) {
+    open.target.begin = std::min(open.target.begin, issue.target.begin);
+    open.target.end = std::max(open.target.end, issue.target.end);
+    return true;
+  }
+  return false;
+}
+
+bool _needs_replacement(const Issue& issue, std::size_t id)
+{
+  return !issue.resolved && (issue.job == id || issue.job == id - 1) &&
+         (issue.reason == "sparse" || issue.reason == "repetition" ||
+          issue.reason == "low_confidence" || issue.reason == "whisper_failed");
+}
+} // namespace
+
 void Jobs::_queue(const Issue& issue)
 {
   std::clog << "suspect job=" << issue.job << " reason=" << issue.reason
             << " samples=" << issue.target.begin << ".." << issue.target.end << '\n';
   for (auto& open : _issues) {
-    if (open.resolved || open.job != issue.job) {
-      continue;
-    }
-    if (issue.reason == "overlap_only" && open.reason == "speech_gap" &&
-        open.target.begin <= issue.target.begin && open.target.end >= issue.target.end)
-    {
-      open.reason = "overlap_only";
+    if (_merge(open, issue))
       return;
-    }
-    if (open.reason != issue.reason) {
-      continue;
-    }
-    if (open.target.begin <= issue.target.end && issue.target.begin <= open.target.end) {
-      open.target.begin = std::min(open.target.begin, issue.target.begin);
-      open.target.end = std::max(open.target.end, issue.target.end);
-      return;
-    }
   }
-  // Re-running Whisper cannot restore missing detector evidence.
+  // re-running Whisper can't restore missing detector evidence.
   if (issue.recoverable()) {
     _retry.push_back(_issues.size());
   }
@@ -47,17 +63,9 @@ void Jobs::_join(std::size_t id)
   const auto& left = _jobs[id - 1];
   const auto& right = _jobs[id];
   const Boundary boundary{.left = left, .right = right};
-  // A failed window will be replaced as a unit. Join it once it has a reading.
   if (std::ranges::any_of(_issues,
-                          [&](const Issue& issue) {
-                            return !issue.resolved && (issue.job == id || issue.job == id - 1) &&
-                                   (issue.reason == "sparse" || issue.reason == "repetition" ||
-                                    issue.reason == "low_confidence" ||
-                                    issue.reason == "whisper_failed");
-                          }))
-  {
+                          [id](const Issue& issue) { return _needs_replacement(issue, id); }))
     return;
-  }
   auto joined = reconcile(boundary);
   const Range shared{right.begin, left.end};
   const auto unseen = _activity({left.end, right.end});

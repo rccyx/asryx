@@ -27,7 +27,7 @@ option(BUILD_TESTS "Build tests" OFF)
 
 find_package(ryx CONFIG QUIET HINTS "$ENV{HOME}/.local/share/asryx/deps/ryx/install")
 if(NOT ryx_FOUND)
-  message(FATAL_ERROR "missing RYX package. run ./package/install first.")
+  message(FATAL_ERROR "missing RYX package. run ./package/setup first.")
 endif()
 
 set(
@@ -47,7 +47,7 @@ set(WHISPER_SOURCE_DIR "$ENV{HOME}/.local/share/asryx/deps/whisper.cpp")
 if(NOT EXISTS "${WHISPER_SOURCE_DIR}/CMakeLists.txt")
   message(
     FATAL_ERROR
-      "missing whisper.cpp checkout: ${WHISPER_SOURCE_DIR}. run ./package/install first."
+      "missing whisper.cpp checkout: ${WHISPER_SOURCE_DIR}. run ./package/setup first."
   )
 endif()
 
@@ -80,7 +80,7 @@ set(WHISPER_CURL OFF CACHE BOOL "" FORCE)
 set(WHISPER_SDL2 OFF CACHE BOOL "" FORCE)
 set(WHISPER_FFMPEG OFF CACHE BOOL "" FORCE)
 
-# linux only => disable apple backends
+# Linux only => disable apple backends
 set(GGML_METAL OFF CACHE BOOL "" FORCE)
 # don't waste cycles probing for metal/coreml framework headers.
 set(WHISPER_COREML OFF CACHE BOOL "" FORCE)
@@ -113,11 +113,17 @@ endif()
 
 message(STATUS "Backend: ${BACKEND}")
 
-# embed whisper.cpp directly into the build tree
+# embed Whisper.cpp directly into the build tree
 add_subdirectory("${WHISPER_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/whisper.cpp" EXCLUDE_FROM_ALL)
 
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/*.cpp")
 file(GLOB_RECURSE HEADERS CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/*.hpp")
+
+# Apply the linker choice to project targets after configuring dependencies.
+find_program(MOLD_PATH mold)
+if(MOLD_PATH AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  add_link_options(-fuse-ld=mold)
+endif()
 
 add_executable(asryx ${SOURCES} ${HEADERS})
 target_include_directories(asryx PRIVATE "${PROJECT_SOURCE_DIR}/src")
@@ -130,6 +136,7 @@ if(OpenMP_FOUND)
 endif()
 
 # exceptions? what? we don't do that here + zero dynamic type overhead
+# checkout ryx btw @ github.com/rccyx/ryx
 target_compile_options(asryx PRIVATE -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections)
 target_link_options(asryx PRIVATE -Wl,--gc-sections)
 
@@ -138,13 +145,6 @@ target_compile_options(asryx PRIVATE -march=native)
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   set_property(TARGET asryx PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-
-  # mold linker, use if present for faster LTO link step
-  find_program(MOLD_PATH mold)
-  if(MOLD_PATH)
-    message(STATUS "mold found ===> enabling ultra-fast LTO linking")
-    target_link_options(asryx PRIVATE "-fuse-ld=mold")
-  endif()
 
   # strip symbols and debug tables from the final executable
   add_custom_command(TARGET asryx POST_BUILD
@@ -160,12 +160,3 @@ if(BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
 endif()
-
-# LSP
-add_custom_target(
-  copy_compile_commands ALL
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different
-  "${CMAKE_BINARY_DIR}/compile_commands.json"
-  "${CMAKE_SOURCE_DIR}/compile_commands.json"
-  DEPENDS asryx
-)

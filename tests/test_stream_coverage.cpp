@@ -2,7 +2,6 @@
 #include "tests/tests.hpp"
 
 #include <iostream>
-#include <limits>
 
 namespace {
 using namespace rolling_fakes;
@@ -72,7 +71,7 @@ void suspicious_repetition_stays_repairable()
 
 void vad_consumes_each_sample_once_independent_of_window_overlap()
 {
-  Recording recording(470 * r::RATE + 107);
+  Recording recording((470 * r::RATE) + 107);
   std::size_t observed = 0;
   auto jobs = recording.jobs([](r::DecodeInput input) { return ryx::ok(heard(seconds(input))); },
                              [&](std::span<const float> audio) {

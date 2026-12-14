@@ -5,7 +5,6 @@
 #include "platform/process.hpp"
 
 #include <filesystem>
-#include <sstream>
 #include <string>
 #include <system_error>
 #include <tuple>

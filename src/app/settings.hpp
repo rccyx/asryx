@@ -2,8 +2,6 @@
 #define ASRYX_APP_SETTINGS_HPP
 
 #include "config/config.hpp"
-#include "engine/engine.hpp"
-#include "model/model.hpp"
 
 #include <filesystem>
 #include <ryx/ryx.hpp>
@@ -39,7 +37,7 @@ std::string describe(const PromptLength& length);
 ryx::Result<PromptPlan, PromptLength> prompt_fits(PromptPlan& plan);
 ryx::Result<void, std::error_code> save_prompt(PromptPlan& plan);
 
-inline auto set_pipe_to(std::string command)
+inline auto set_pipe_to(const std::string& command)
 {
   return ryx::run<"PipeEmpty">([command] { return non_empty("--pipe-to", command); })
       .msg<"--pipe-to needs a command, use --no-pipe to clear it">()
@@ -52,7 +50,7 @@ inline auto set_pipe_to(std::string command)
       .msg<"couldn't save the config">();
 }
 
-inline auto set_prompt(std::string prompt)
+inline auto set_prompt(const std::string& prompt)
 {
   return ryx::run<"PromptEmpty">([prompt] { return non_empty("--prompt", prompt); })
       .msg<"--prompt needs text, use --no-prompt to clear it">()

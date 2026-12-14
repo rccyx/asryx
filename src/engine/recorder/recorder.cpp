@@ -14,29 +14,36 @@ namespace engine::recorder {
 
 namespace {
 
+enum class Poll
+{
+  running,
+  interrupted,
+  exited,
+  failed
+};
+
+Poll _poll(pid_t pid)
+{
+  const auto result = waitpid(pid, nullptr, WNOHANG);
+  if (result == pid)
+    return Poll::exited;
+  if (result == 0)
+    return Poll::running;
+  if (errno == EINTR)
+    return Poll::interrupted;
+  if (errno != ECHILD)
+    return Poll::failed;
+  return platform::is_process_running(pid) ? Poll::running : Poll::exited;
+}
+
 bool _wait_until_exited(pid_t pid)
 {
   for (int attempt = 0; attempt < 100; ++attempt) {
-    int status = 0;
-    const pid_t result = waitpid(pid, &status, WNOHANG);
-    if (result == pid) {
-      return true;
-    }
-
-    if (result == -1) {
-      const int error = errno;
-      if (error == EINTR) {
-        continue;
-      }
-      if (error != ECHILD) {
-        return false;
-      }
-      // ECHILD means the recorder isn't our child, so only /proc can tell if it's gone
-      if (!platform::is_process_running(pid)) {
-        return true;
-      }
-    }
-
+    const auto state = _poll(pid);
+    if (state == Poll::interrupted)
+      continue;
+    if (state != Poll::running)
+      return state == Poll::exited;
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
 
@@ -71,8 +78,11 @@ ryx::Result<int, std::error_code> stop(pid_t pid)
   // escalate one signal at a time, so a recorder gets the chance to finalize its WAV
   for (const int signal : {SIGINT, SIGTERM, SIGKILL}) {
     auto exited = _signal_and_wait(pid, signal);
+    const auto sent = [signal](bool) {
+      return signal;
+    };
     if (!exited || *exited) {
-      return exited.transform([signal](bool) { return signal; });
+      return exited.transform(sent);
     }
   }
 

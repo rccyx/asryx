@@ -22,6 +22,10 @@ private:
   std::optional<std::int64_t> _data_end;
   std::vector<std::uint8_t> _bytes;
 
+  ryx::Result<std::int64_t, std::error_code> _declared_end(std::int64_t size) const;
+  ryx::Result<std::int64_t, std::error_code> _read_end(bool finalized);
+  ryx::Result<std::vector<float>, std::error_code> _read_samples(std::int64_t end, bool finalized);
+
 public:
   explicit WavFollower(int fd, std::int64_t offset);
   WavFollower(WavFollower&& other) noexcept;
@@ -31,13 +35,13 @@ public:
   ~WavFollower();
   ryx::Result<std::vector<float>, std::error_code> read(bool finalized = false);
   // a range outside what was already read is a caller bug
-  ryx::Result<std::vector<float>, std::error_code> read_range(std::uint64_t begin,
-                                                              std::uint64_t end) const;
+  [[nodiscard]] ryx::Result<std::vector<float>, std::error_code>
+  read_range(std::uint64_t begin, std::uint64_t end) const;
   [[nodiscard]] std::uint64_t samples_read() const;
   [[nodiscard]] bool complete() const;
   // fails with bad_message when the PCM already read runs past the header's data extent
   ryx::Result<void, std::error_code> recover_tail();
-  ryx::Result<void, std::error_code> sync() const;
+  [[nodiscard]] ryx::Result<void, std::error_code> sync() const;
 };
 
 } // namespace engine::audio

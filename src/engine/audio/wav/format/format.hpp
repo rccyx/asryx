@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <ryx/result.hpp>
-#include <string>
 #include <system_error>
 #include <vector>
 

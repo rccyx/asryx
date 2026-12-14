@@ -86,6 +86,20 @@ ryx::Result<Path, std::error_code> retain(const Path& dir)
   }
 }
 
+namespace {
+bool _expired(const std::filesystem::directory_entry& entry, std::filesystem::file_time_type cutoff)
+{
+  std::error_code skipped;
+  if (!_archive_name(entry.path().filename().string()) ||
+      !std::filesystem::is_directory(entry.symlink_status(skipped)))
+  {
+    return false;
+  }
+  const auto age = entry.last_write_time(skipped);
+  return !skipped && age <= cutoff;
+}
+} // namespace
+
 ryx::Result<void, std::error_code> expire(const Path& dir)
 {
   const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::days(10);
@@ -93,16 +107,8 @@ ryx::Result<void, std::error_code> expire(const Path& dir)
   std::filesystem::directory_iterator entries(dir.parent_path(), error);
   for (; !error && entries != std::filesystem::directory_iterator{}; entries.increment(error)) {
     const auto& entry = *entries;
-    std::error_code skipped;
-    if (!_archive_name(entry.path().filename().string()) ||
-        !std::filesystem::is_directory(entry.symlink_status(skipped)))
-    {
+    if (!_expired(entry, cutoff))
       continue;
-    }
-    const auto age = entry.last_write_time(skipped);
-    if (skipped || age > cutoff) {
-      continue;
-    }
     if (auto deleted = platform::safe_delete_directory(entry.path()); !deleted) {
       return deleted;
     }

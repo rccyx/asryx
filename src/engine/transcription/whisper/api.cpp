@@ -213,6 +213,73 @@ std::string read_output(const Context& ctx)
   return output;
 }
 
+namespace {
+void _append_token(std::vector<Word>& seg_words, const whisper_token_data& data,
+                   const char* raw_text, std::int64_t seg_t0, std::int64_t seg_t1)
+{
+  const bool timed =
+      data.t0 >= seg_t0 && data.t1 >= data.t0 && (data.t1 > data.t0 || data.t0 > seg_t0);
+  const auto t0 = timed ? std::clamp<std::int64_t>(data.t0, seg_t0, seg_t1) : seg_t0;
+  const auto t1 = timed ? std::clamp<std::int64_t>(data.t1, t0, seg_t1) : seg_t1;
+  std::string piece(raw_text);
+  const bool starts_word = seg_words.empty() || static_cast<unsigned char>(piece.front()) <= 0x20U;
+  if (starts_word) {
+    seg_words.push_back({t0, t1, std::move(piece), {data.id}, timed, data.p});
+  }
+  else {
+    auto& word = seg_words.back();
+    word.t0_cs = std::min(word.t0_cs, t0);
+    word.t1_cs = std::max(word.t1_cs, t1);
+    word.text += piece;
+    word.confidence += (data.p - word.confidence) / static_cast<float>(word.tokens.size() + 1);
+    word.tokens.push_back(data.id);
+    word.timed = word.timed && timed;
+  }
+}
+
+void _tokens(whisper_context* raw, int s, whisper_token eot, std::int64_t seg_t0,
+             std::int64_t seg_t1, std::vector<Word>& seg_words)
+{
+  const int n_tokens = whisper_full_n_tokens(raw, s);
+  for (int t = 0; t < n_tokens; ++t) {
+    const whisper_token_data data = whisper_full_get_token_data(raw, s, t);
+    if (data.id >= eot) {
+      continue;
+    }
+
+    const char* const raw_text = whisper_full_get_token_text(raw, s, t);
+    if (raw_text == nullptr || raw_text[0] == '\0') {
+      continue;
+    }
+
+    _append_token(seg_words, data, raw_text, seg_t0, seg_t1);
+  }
+}
+
+std::vector<Word> _segment_words(whisper_context* raw, int s, whisper_token eot)
+{
+  const std::int64_t seg_t0 = std::max<std::int64_t>(0, whisper_full_get_segment_t0(raw, s));
+  const std::int64_t seg_t1 = std::max<std::int64_t>(seg_t0, whisper_full_get_segment_t1(raw, s));
+
+  std::vector<Word> seg_words;
+
+  _tokens(raw, s, eot, seg_t0, seg_t1, seg_words);
+  // Whisper can collapse a suffix of token times onto the segment end,
+  // especially on a short final window
+  const auto collapsed =
+      std::ranges::count_if(seg_words, [](const Word& word) { return word.t0_cs == word.t1_cs; });
+  if (collapsed > 1) {
+    for (auto& word : seg_words) {
+      word.t0_cs = seg_t0;
+      word.t1_cs = seg_t1;
+      word.timed = false;
+    }
+  }
+
+  return seg_words;
+}
+} // namespace
+
 std::vector<Word> read_words(const Context& ctx)
 {
   auto* const raw = ctx._state->ctx.get();
@@ -221,56 +288,7 @@ std::vector<Word> read_words(const Context& ctx)
   std::vector<Word> words;
 
   for (int s = 0; s < n_segments; ++s) {
-    const std::int64_t seg_t0 = std::max<std::int64_t>(0, whisper_full_get_segment_t0(raw, s));
-    const std::int64_t seg_t1 = std::max<std::int64_t>(seg_t0, whisper_full_get_segment_t1(raw, s));
-    const int n_tokens = whisper_full_n_tokens(raw, s);
-
-    std::vector<Word> seg_words;
-
-    for (int t = 0; t < n_tokens; ++t) {
-      const whisper_token_data data = whisper_full_get_token_data(raw, s, t);
-      if (data.id >= eot) {
-        continue;
-      }
-
-      const char* const raw_text = whisper_full_get_token_text(raw, s, t);
-      if (raw_text == nullptr || raw_text[0] == '\0') {
-        continue;
-      }
-
-      const bool timed =
-          data.t0 >= seg_t0 && data.t1 >= data.t0 && (data.t1 > data.t0 || data.t0 > seg_t0);
-      const auto t0 = timed ? std::clamp<std::int64_t>(data.t0, seg_t0, seg_t1) : seg_t0;
-      const auto t1 = timed ? std::clamp<std::int64_t>(data.t1, t0, seg_t1) : seg_t1;
-      std::string piece(raw_text);
-      const bool starts_word =
-          seg_words.empty() || static_cast<unsigned char>(piece.front()) <= 0x20U;
-      if (starts_word) {
-        seg_words.push_back({t0, t1, std::move(piece), {data.id}, timed, data.p});
-      }
-      else {
-        auto& word = seg_words.back();
-        word.t0_cs = std::min(word.t0_cs, t0);
-        word.t1_cs = std::max(word.t1_cs, t1);
-        word.text += piece;
-        word.confidence += (data.p - word.confidence) / static_cast<float>(word.tokens.size() + 1);
-        word.tokens.push_back(data.id);
-        word.timed = word.timed && timed;
-      }
-    }
-
-    // Whisper can collapse a suffix of token times onto the segment end,
-    // especially on a short final window
-    const auto collapsed =
-        std::ranges::count_if(seg_words, [](const Word& word) { return word.t0_cs == word.t1_cs; });
-    if (collapsed > 1) {
-      for (auto& word : seg_words) {
-        word.t0_cs = seg_t0;
-        word.t1_cs = seg_t1;
-        word.timed = false;
-      }
-    }
-
+    auto seg_words = _segment_words(raw, s, eot);
     std::move(seg_words.begin(), seg_words.end(), std::back_inserter(words));
   }
 

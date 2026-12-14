@@ -1,6 +1,7 @@
 #include "runtime/transcription/transcription.hpp"
 
 #include "constants/constants.hpp"
+#include "model/model.hpp"
 #include "runtime/session/session.hpp"
 #include "runtime/session/storage.hpp"
 

@@ -4,13 +4,11 @@
 #include "engine/transcription/vad/speech.hpp"
 
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <optional>
 #include <ryx/result.hpp>
 #include <span>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -23,8 +21,8 @@ inline constexpr std::uint64_t OVERLAP = 5 * RATE;
 
 struct Word
 {
-  std::uint64_t begin;
-  std::uint64_t end;
+  std::uint64_t begin = 0;
+  std::uint64_t end = 0;
   std::string text;
   std::vector<std::int32_t> tokens{};
   bool timed = true;

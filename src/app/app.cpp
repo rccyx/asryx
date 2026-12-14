@@ -190,29 +190,34 @@ Exit _model(const Args& args)
   return _usage();
 }
 
+Exit _single_command(const std::string& command)
+{
+  if (command == "cancel") {
+    return runtime::cancel();
+  }
+  if (command == "status") {
+    return _status();
+  }
+  if (command == "--no-pipe") {
+    return _no_pipe();
+  }
+  if (command == "--no-prompt") {
+    return _no_prompt();
+  }
+  if (command == "transcription-worker") {
+    return runtime::run_worker();
+  }
+  return _usage();
+}
+
 Exit _dispatch(const Args& args)
 {
   if (args.empty()) {
     return runtime::toggle();
   }
   const auto& command = args[0];
-  if (args.size() == 1) {
-    if (command == "cancel") {
-      return runtime::cancel();
-    }
-    if (command == "status") {
-      return _status();
-    }
-    if (command == "--no-pipe") {
-      return _no_pipe();
-    }
-    if (command == "--no-prompt") {
-      return _no_prompt();
-    }
-    if (command == "transcription-worker") {
-      return runtime::run_worker();
-    }
-  }
+  if (args.size() == 1)
+    return _single_command(command);
   if (args.size() == 2 && command == "--pipe-to") {
     return _pipe_to(args[1]);
   }

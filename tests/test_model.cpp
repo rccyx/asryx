@@ -209,7 +209,10 @@ void _test_model_quantization()
   ASSERT(tag_from(model::use_model(std::string(constants::config::default_model))).empty());
   ASSERT(tag_from(model::quantize_model("base", "q5_1")).empty());
   ASSERT(tag_from(model::use_model(std::string(constants::config::default_model))).empty());
+}
 
+void _test_quantized_uninstall()
+{
   const auto removed = outcome_of(model::uninstall_model("base-q5_0"));
   ASSERT(removed.has_value() && *removed);
   ASSERT(!std::filesystem::exists(_model_path("base-q5_0")));
@@ -239,6 +242,7 @@ void run_test_model()
   const auto path = _test_missing_default_model();
   _test_language_selection();
   _test_model_quantization();
+  _test_quantized_uninstall();
   _test_active_model_uninstall(path);
 
   std::cout << "test_model passed\n";

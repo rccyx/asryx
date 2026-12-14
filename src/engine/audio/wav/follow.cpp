@@ -16,6 +16,13 @@ namespace engine::audio {
 
 namespace {
 
+ryx::Result<std::int64_t, std::error_code> _payload(std::size_t offset, bool valid)
+{
+  if (!valid)
+    return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
+  return ryx::ok(static_cast<std::int64_t>(offset));
+}
+
 ryx::Result<std::int64_t, std::error_code> _data_offset(const std::vector<std::uint8_t>& head)
 {
   if (head.size() < 44 || !chunk_is(head, {.offset = 0, .id = "RIFF"}) ||
@@ -25,24 +32,27 @@ ryx::Result<std::int64_t, std::error_code> _data_offset(const std::vector<std::u
   }
 
   bool format_ok = false;
-  for (std::size_t pos = 12; pos + 8 <= head.size();) {
+  for (std::size_t pos = 12; pos <= head.size() - 8;) {
     const auto bytes = read_u32_le(head, pos + 4);
     if (chunk_is(head, {.offset = pos, .id = "fmt "})) {
       const auto format = read_wav_format({.bytes = &head, .offset = pos + 8, .chunk_size = bytes});
-      format_ok = format && validate_wav_format(*format).has_value();
+      format_ok = format.and_then(validate_wav_format).has_value();
     }
     if (chunk_is(head, {.offset = pos, .id = "data"})) {
-      return format_ok ? ryx::ok(static_cast<std::int64_t>(pos + 8))
-                       : ryx::Result<std::int64_t, std::error_code>(
-                             ryx::err(std::make_error_code(std::errc::illegal_byte_sequence)));
+      return _payload(pos + 8, format_ok);
     }
-    const auto next = pos + 8 + static_cast<std::size_t>(bytes) + (bytes & 1U);
-    if (next <= pos || next > head.size()) {
+    const auto padded = static_cast<std::uint64_t>(bytes) + (bytes & 1U);
+    if (padded > head.size() - pos - 8) {
       break;
     }
-    pos = next;
+    pos += 8 + static_cast<std::size_t>(padded);
   }
   return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
+}
+
+std::error_code _read_error(ssize_t count)
+{
+  return {count < 0 ? errno : EIO, std::generic_category()};
 }
 
 } // namespace
@@ -94,55 +104,51 @@ ryx::Result<WavFollower, std::error_code> WavFollower::open(const std::filesyste
       });
 }
 
-ryx::Result<std::vector<float>, std::error_code> WavFollower::read(bool finalized)
+ryx::Result<std::int64_t, std::error_code> WavFollower::_declared_end(std::int64_t size) const
+{
+  std::vector<std::uint8_t> sizes(8);
+  if (::pread(_fd, sizes.data(), 4, 4) != 4 ||
+      ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) != 4)
+    return ryx::err(std::make_error_code(std::errc::io_error));
+
+  const auto riff_size = read_u32_le(sizes, 0);
+  const auto data_size = read_u32_le(sizes, 4);
+  const auto end = _data_start + data_size;
+  if (static_cast<std::int64_t>(riff_size) + 8 != size || data_size % 2 != 0 || end > size)
+    return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
+  return ryx::ok(end);
+}
+
+ryx::Result<std::int64_t, std::error_code> WavFollower::_read_end(bool finalized)
 {
   struct stat stat{};
-  if (::fstat(_fd, &stat) != 0) {
+  if (::fstat(_fd, &stat) != 0)
     return ryx::err(std::error_code(errno, std::generic_category()));
-  }
-  if (stat.st_size < _offset) {
+  if (stat.st_size < _offset)
     return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
-  }
-  if (finalized && !_data_end) {
-    // in this branch, the writer has closed. Its exact data extent is now authoritative,
-    // whereas the live RIFF/data sizes may have been placeholders.
-    std::vector<std::uint8_t> sizes(8);
-    if (::pread(_fd, sizes.data(), 4, 4) != 4 ||
-        ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) != 4)
-    {
-      return ryx::err(std::make_error_code(std::errc::io_error));
-    }
-    const auto riff_size = read_u32_le(sizes, 0);
-    const auto data_size = read_u32_le(sizes, 4);
-    const auto end = _data_start + data_size;
-    if (static_cast<std::int64_t>(riff_size) + 8 != stat.st_size || data_size % 2 != 0 ||
-        end > stat.st_size || end < _offset)
-    {
-      return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
-    }
-    _data_end = end;
-  }
-  auto end = _data_end.value_or(stat.st_size);
-  if (!finalized && !_data_end) {
-    // A closed writer may already have published a valid RIFF extent while
-    // the controller has not yet published stream.finish. Don't read metadata.
-    std::vector<std::uint8_t> sizes(8);
-    if (::pread(_fd, sizes.data(), 4, 4) == 4 &&
-        ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) == 4)
-    {
-      const auto riff_size = read_u32_le(sizes, 0);
-      const auto data_size = read_u32_le(sizes, 4);
-      const auto declared_end = _data_start + data_size;
-      if (static_cast<std::int64_t>(riff_size) + 8 == stat.st_size && data_size % 2 == 0 &&
-          declared_end <= stat.st_size)
-      {
-        if (declared_end < _offset) {
-          return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
-        }
-        end = declared_end;
-      }
-    }
-  }
+  if (_data_end)
+    return ryx::ok(*_data_end);
+
+  // Live writers can leave placeholder sizes until they close the file.
+  auto declared = _declared_end(stat.st_size);
+  if (!finalized && !declared)
+    return ryx::ok(stat.st_size);
+  if (declared && *declared < _offset)
+    return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
+  if (finalized && declared)
+    _data_end = *declared;
+  return declared;
+}
+
+ryx::Result<std::vector<float>, std::error_code> WavFollower::read(bool finalized)
+{
+  return _read_end(finalized).and_then(
+      [this, finalized](std::int64_t end) { return _read_samples(end, finalized); });
+}
+
+ryx::Result<std::vector<float>, std::error_code> WavFollower::_read_samples(std::int64_t end,
+                                                                            bool finalized)
+{
   const auto available = static_cast<std::size_t>(end - _offset);
   const auto count = std::min<std::size_t>(65536, available) & ~std::size_t{1};
   if (count == 0) {
@@ -190,7 +196,7 @@ ryx::Result<std::vector<float>, std::error_code> WavFollower::read_range(std::ui
       continue;
     }
     if (count <= 0) {
-      return ryx::err(std::error_code{count < 0 ? errno : EIO, std::generic_category()});
+      return ryx::err(_read_error(count));
     }
     offset += static_cast<std::size_t>(count);
   }
@@ -231,29 +237,12 @@ ryx::Result<void, std::error_code> WavFollower::recover_tail()
     return ryx::err(std::make_error_code(std::errc::bad_message));
   }
 
-  std::vector<std::uint8_t> sizes(8);
-  if (::pread(_fd, sizes.data(), 4, 4) == 4 &&
-      ::pread(_fd, sizes.data() + 4, 4, _data_start - 4) == 4)
-  {
-    const auto riff_size = read_u32_le(sizes, 0);
-    const auto data_size = read_u32_le(sizes, 4);
-    const auto end = _data_start + data_size;
-    if (static_cast<std::int64_t>(riff_size) + 8 == stat.st_size && data_size % 2 == 0 &&
-        end <= stat.st_size)
-    {
-      // don't consume metadata from a correctly bounded data chunk
-      if (_offset > end) {
-        return ryx::err(std::make_error_code(std::errc::bad_message));
-      }
-      _data_end = end;
-      return ryx::ok();
-    }
-  }
-
-  //  the known recording format is mono PCM16. A crashed writer may leave
-  // stale length fields or a single incomplete sample at the end.
+  // A crashed writer can leave stale lengths or half a PCM16 sample.
   const auto remaining = stat.st_size - _offset;
-  _data_end = stat.st_size - (remaining % 2);
+  const auto end = _declared_end(stat.st_size).value_or(stat.st_size - (remaining % 2));
+  if (_offset > end)
+    return ryx::err(std::make_error_code(std::errc::bad_message));
+  _data_end = end;
   return ryx::ok();
 }
 

@@ -79,7 +79,7 @@ void replay_must_not_omit_a_word_between_anchors()
   auto jobs = recording.jobs([](r::DecodeInput input) {
     auto words = seconds(input);
     if (input.audio.begin == 0 && input.purpose == r::DecodePurpose::primary) {
-      words.insert(words.begin() + 22, {22 * r::RATE, 22 * r::RATE + 1000, " not"});
+      words.insert(words.begin() + 22, {22 * r::RATE, (22 * r::RATE) + 1000, " not"});
     }
     return ryx::ok(heard(std::move(words)));
   });
@@ -144,7 +144,7 @@ void replay_keeps_negation_between_matching_phrases()
     if (input.audio.begin != 0) {
       const auto at = (22 * r::RATE - input.audio.begin) / r::RATE;
       words.insert(words.begin() + static_cast<std::ptrdiff_t>(at),
-                   {at * r::RATE, at * r::RATE + 1000, " not"});
+                   {at * r::RATE, (at * r::RATE) + 1000, " not"});
     }
     return ryx::ok(heard(std::move(words)));
   });

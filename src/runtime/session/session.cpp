@@ -137,11 +137,26 @@ std::filesystem::path recorder_pid_path(const std::filesystem::path& runtime_dir
   return runtime_dir / std::string(constants::runtime::recorder_pid_file);
 }
 
+namespace {
+ryx::Result<bool, std::error_code> _try_lock(int fd)
+{
+  if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+    _session_lock().hold(fd);
+    return ryx::ok(true);
+  }
+  const int error = errno;
+  close(fd);
+  if (error == EWOULDBLOCK) {
+    return ryx::ok(false);
+  }
+  return ryx::err(std::error_code(error, std::system_category()));
+}
+} // namespace
+
 ryx::Result<bool, std::error_code> acquire_lock(const std::filesystem::path& runtime_dir)
 {
   // the state root is private to the user, so its parents may be shared but it isn't
   const auto root = runtime_dir.parent_path().parent_path();
-  auto& lock = _session_lock();
   return platform::create_directories(root.parent_path())
       .and_then([&root]() -> ryx::Result<void, std::error_code> {
         if (::mkdir(root.c_str(), 0700) != 0 && errno != EEXIST) {
@@ -151,23 +166,12 @@ ryx::Result<bool, std::error_code> acquire_lock(const std::filesystem::path& run
       })
       .and_then([&runtime_dir] { return platform::create_directories(runtime_dir.parent_path()); })
       .and_then([&]() -> ryx::Result<bool, std::error_code> {
-        if (lock.held()) {
+        if (_session_lock().held()) {
           return ryx::ok(false);
         }
         const auto path = _lock_dir_path(runtime_dir);
         return platform::sys(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600))
-            .and_then([&lock](int fd) -> ryx::Result<bool, std::error_code> {
-              if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-                lock.hold(fd);
-                return ryx::ok(true);
-              }
-              const int error = errno;
-              close(fd);
-              if (error == EWOULDBLOCK) {
-                return ryx::ok(false);
-              }
-              return ryx::err(std::error_code(error, std::system_category()));
-            });
+            .and_then(_try_lock);
       });
 }
 

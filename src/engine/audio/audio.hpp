@@ -24,20 +24,22 @@ inline auto parse_pcm16_wav(const std::vector<std::uint8_t>& bytes)
       .next<"PcmDecodeFailed">(decode_pcm16);
 }
 
+inline auto read_wav_file(platform::Descriptor& file)
+{
+  return ryx::run<"WavStatFailed">([&file] { return wav_size(file.get()); })
+      .next<"WavSizeInvalid">(validate_wav_size)
+      .next<"WavReadFailed">([&file](std::size_t size) { return read_wav_bytes(file.get(), size); })
+      .next<"WavCloseFailed">([&file](std::vector<std::uint8_t>& bytes) {
+        return file.close_now().transform([&bytes] { return std::move(bytes); });
+      });
+}
+
 inline auto read_pcm16_wav(std::string path)
 {
   return ryx::run<"WavOpenFailed">([path] {
            return open_wav(path).transform([](int fd) { return platform::Descriptor(fd); });
          })
-      .next([](platform::Descriptor& file) {
-        return ryx::run<"WavStatFailed">([&file] { return wav_size(file.get()); })
-            .next<"WavSizeInvalid">(validate_wav_size)
-            .next<"WavReadFailed">(
-                [&file](std::size_t size) { return read_wav_bytes(file.get(), size); })
-            .next<"WavCloseFailed">([&file](std::vector<std::uint8_t>& bytes) {
-              return file.close_now().transform([&bytes] { return std::move(bytes); });
-            });
-      })
+      .next(read_wav_file)
       .next(parse_pcm16_wav)
       .ctx(std::move(path));
 }

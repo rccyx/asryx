@@ -144,13 +144,13 @@ ryx::Result<void, Fault> Jobs::append(std::span<const float> samples)
                   samples.begin() + static_cast<std::ptrdiff_t>(taken));
     samples = samples.subspan(taken);
     _inspect(false);
-    if (_audio.size() == TARGET) {
-      if (auto sealed = _seal(); !sealed) {
-        return sealed;
-      }
-      _audio.erase(_audio.begin(), _audio.end() - static_cast<std::ptrdiff_t>(OVERLAP));
-      _base += TARGET - OVERLAP;
+    if (_audio.size() != TARGET)
+      continue;
+    if (auto sealed = _seal(); !sealed) {
+      return sealed;
     }
+    _audio.erase(_audio.begin(), _audio.end() - static_cast<std::ptrdiff_t>(OVERLAP));
+    _base += TARGET - OVERLAP;
   }
   return ryx::ok();
 }

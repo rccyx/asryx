@@ -162,23 +162,29 @@ std::string transcription_language(const config::Config& cfg)
   return cfg.language;
 }
 
+namespace {
+void _print_models(const config::Config& cfg, const std::vector<std::string>& quantized_models)
+{
+  std::cout << "Available models:\n";
+  for (const auto& model_name : get_supported_models()) {
+    _print_model(model_name, is_model_installed(model_name), cfg.model);
+  }
+
+  for (const auto& model_name : quantized_models) {
+    _print_model(model_name, true, cfg.model);
+  }
+
+  std::cout << "\nVAD model:\n"
+            << "  " << constants::paths::VAD_MODEL_FILE
+            << (is_vad_model_installed() ? " (installed)" : " (missing)") << "\n";
+}
+} // namespace
+
 ryx::Result<void, std::error_code> list_models()
 {
   return config::load_config().and_then([](const config::Config& cfg) {
-    return _installed_quantized_model_names().transform([&cfg](const auto& quantized_models) {
-      std::cout << "Available models:\n";
-      for (const auto& model_name : get_supported_models()) {
-        _print_model(model_name, is_model_installed(model_name), cfg.model);
-      }
-
-      for (const auto& model_name : quantized_models) {
-        _print_model(model_name, true, cfg.model);
-      }
-
-      std::cout << "\nVAD model:\n"
-                << "  " << constants::paths::VAD_MODEL_FILE
-                << (is_vad_model_installed() ? " (installed)" : " (missing)") << "\n";
-    });
+    return _installed_quantized_model_names().transform(
+        [&cfg](const auto& quantized_models) { _print_models(cfg, quantized_models); });
   });
 }
 

@@ -72,15 +72,6 @@ void redirect_stderr_to_file(const std::string& path)
   }
 }
 
-ryx::Result<void, std::error_code> close_fd(int fd)
-{
-  if (close(fd) == -1) {
-    return ryx::err(last_error());
-  }
-
-  return ryx::ok();
-}
-
 ryx::Result<void, std::error_code> write_all(int fd, const std::string& input)
 {
   const char* cursor = input.data();

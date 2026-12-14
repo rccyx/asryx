@@ -1,29 +1,6 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
+# shellcheck source=package/common.sh
+source "$(dirname -- "$0")/common.sh" || exit 1
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-ASRYX_LOG_PREFIX="asryx uninstall"
-# shellcheck source=package/lib/_shell.sh
-source "${script_dir}/lib/_shell.sh"
-# shellcheck source=package/lib/_constants.sh
-source "${script_dir}/lib/_constants.sh"
-
-main() {
-  _asryx_require_home
-
-  local owned=(
-    "$(_asryx_home_path "${ASRYX_ASRYX_BIN_REL}")"
-    "$(_asryx_home_path "${ASRYX_SHARE_DIR_REL}")"
-    "$(_asryx_config_path)"
-    "$(_asryx_home_path "${ASRYX_STATE_DIR_REL}")"
-  )
-
-  local path=""
-  for path in "${owned[@]}"; do
-    _asryx_remove_one "${path}"
-  done
-
-  _asryx_log "done"
-}
-
-main "$@"
+rm -f -- "$binary" "$config"
+rm -rf -- "$share" "$HOME/.local/state/asryx"

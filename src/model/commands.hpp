@@ -66,7 +66,7 @@ inline auto install_model(std::string name)
       .msg<"couldn't store the model">();
 }
 
-inline auto quantize_model(std::string name, std::string quant)
+inline auto quantize_model(const std::string& name, const std::string& quant)
 {
   return ryx::run<"ModelUnsupported">([name] { return supported_full_model(name); })
       .msg<"unsupported model, see asryx --model list">()
@@ -84,7 +84,7 @@ inline auto quantize_model(std::string name, std::string quant)
                               .installed = false,
                               .run = {}});
       })
-      .msg<"the whisper.cpp quantizer is missing, run ./package/install first">()
+      .msg<"the whisper.cpp quantizer is missing, run the installer first">()
       .next<"QuantizeFailed">(run_quantizer)
       .msg<"couldn't run the quantizer">()
       .next<"QuantizeRejected">(quantized)
@@ -125,7 +125,7 @@ inline auto use_language(std::string language)
       .msg<"couldn't save the config">();
 }
 
-inline auto uninstall_model(std::string name)
+inline auto uninstall_model(const std::string& name)
 {
   return ryx::run<"ModelUnsupported">([name] { return supported_model(name); })
       .msg<"unsupported model, see asryx --model list">()

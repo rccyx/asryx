@@ -22,7 +22,7 @@ using namespace rolling_fakes;
 void failed_read_preserves_target()
 {
   Recording recording(20 * RATE);
-  auto jobs = recording.jobs([](r::DecodeInput input) {
+  auto jobs = recording.jobs([](const r::DecodeInput& input) {
     if (input.purpose == r::DecodePurpose::primary) {
       return ryx::ok(heard({}));
     }
@@ -49,7 +49,7 @@ void failed_read_preserves_target()
 void earlier_passage_can_be_repaired_after_later_windows()
 {
   Recording recording(100 * RATE);
-  auto jobs = recording.jobs([](r::DecodeInput input) {
+  auto jobs = recording.jobs([](const r::DecodeInput& input) {
     auto words = seconds(input);
     if (input.purpose == r::DecodePurpose::primary && input.audio.begin == 20 * RATE) {
       words.erase(words.begin() + 6, words.begin() + 14);
@@ -76,7 +76,7 @@ void earlier_passage_can_be_repaired_after_later_windows()
 void persistent_read_failure_does_not_block_later_windows()
 {
   Recording recording(45 * RATE);
-  auto jobs = recording.jobs([](r::DecodeInput input) {
+  auto jobs = recording.jobs([](const r::DecodeInput& input) {
     auto words = seconds(input);
     if (input.audio.begin == 0) {
       words.erase(words.begin() + 6, words.begin() + 14);
@@ -98,7 +98,7 @@ void separate_failed_windows_recover_without_blocking_new_speech()
 {
   Recording recording(105 * RATE);
   unsigned primaries = 0;
-  auto jobs = recording.jobs([&](r::DecodeInput input) {
+  auto jobs = recording.jobs([&](const r::DecodeInput& input) {
     ASSERT(input.purpose != r::DecodePurpose::batch);
     if (input.purpose == r::DecodePurpose::primary) {
       ++primaries;

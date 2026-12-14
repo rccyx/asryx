@@ -26,8 +26,11 @@ ryx::Result<std::string, std::error_code> _drain(int fd)
     if (count == -1 && errno == EINTR) {
       continue;
     }
-    if (count <= 0) {
-      return sys(static_cast<int>(count)).transform([&content](int) { return std::move(content); });
+    if (count < 0) {
+      return ryx::err(process_detail::last_error());
+    }
+    if (count == 0) {
+      return ryx::ok(std::move(content));
     }
     content.append(buffer.data(), static_cast<std::size_t>(count));
   }

@@ -9,6 +9,40 @@
 
 namespace engine::transcription::vad {
 
+namespace {
+bool _valid_scalar(std::uint32_t cp, unsigned extra)
+{
+  return !(extra == 2 && cp < 0x800U) && !(extra == 3 && cp < 0x10000U) &&
+         !(cp >= 0xD800U && cp <= 0xDFFFU) && cp <= 0x10FFFFU;
+}
+
+std::uint32_t _next_scalar(std::string_view text, std::size_t& i)
+{
+  const auto first = static_cast<unsigned char>(text[i++]);
+  if (first < 0x80U)
+    return first;
+  if (first < 0xC2U || first > 0xF4U)
+    return 0xFFFDU;
+  unsigned extra = 1;
+  if (first >= 0xE0U)
+    ++extra;
+  if (first >= 0xF0U)
+    ++extra;
+  std::uint32_t cp = first & (0x3FU >> extra);
+  for (unsigned j = 0; j < extra; ++j) {
+    if (i == text.size() || (static_cast<unsigned char>(text[i]) & 0xC0U) != 0x80U)
+      return 0xFFFDU;
+    cp = (cp << 6U) | (static_cast<unsigned char>(text[i++]) & 0x3FU);
+  }
+  return _valid_scalar(cp, extra) ? cp : 0xFFFDU;
+}
+
+bool _ascii_alnum(std::uint32_t cp)
+{
+  return (cp >= '0' && cp <= '9') || (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
+}
+} // namespace
+
 std::size_t content_units(std::string_view text)
 {
   // Linux supplies this locale independently of the user's LC_CTYPE.
@@ -16,43 +50,11 @@ std::size_t content_units(std::string_view text)
   std::size_t count = 0;
   bool in_ascii_word = false;
   for (std::size_t i = 0; i < text.size();) {
-    const auto first = static_cast<unsigned char>(text[i++]);
-    std::uint32_t cp = first;
-    unsigned int extra = 0;
-    if (first >= 0xC2U && first <= 0xDFU) {
-      cp = first & 0x1FU;
-      extra = 1;
-    }
-    else if (first >= 0xE0U && first <= 0xEFU) {
-      cp = first & 0x0FU;
-      extra = 2;
-    }
-    else if (first >= 0xF0U && first <= 0xF4U) {
-      cp = first & 0x07U;
-      extra = 3;
-    }
-    else if (first >= 0x80U) {
-      in_ascii_word = false;
-      continue;
-    }
-    bool valid = true;
-    for (unsigned int j = 0; j < extra; ++j) {
-      if (i == text.size() || (static_cast<unsigned char>(text[i]) & 0xC0U) != 0x80U) {
-        valid = false;
-        break;
-      }
-      cp = (cp << 6U) | (static_cast<unsigned char>(text[i++]) & 0x3FU);
-    }
-    if (!valid || (extra == 2 && cp < 0x800U) || (extra == 3 && cp < 0x10000U) ||
-        (cp >= 0xD800U && cp <= 0xDFFFU) || cp > 0x10FFFFU)
-    {
-      in_ascii_word = false;
-      continue;
-    }
+    const auto cp = _next_scalar(text, i);
     const bool ascii = cp < 0x80U;
-    const bool alnum =
-        ascii ? ((cp >= '0' && cp <= '9') || (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z'))
-              : locale != nullptr && iswalnum_l(static_cast<wint_t>(cp), locale) != 0;
+    const bool alnum = ascii
+                           ? _ascii_alnum(cp)
+                           : locale != nullptr && iswalnum_l(static_cast<wint_t>(cp), locale) != 0;
     if (alnum && (!ascii || !in_ascii_word)) {
       ++count;
     }

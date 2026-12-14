@@ -61,6 +61,24 @@ Transcript decode_buffer(whisper::Context& context, TranscriptionRequest& reques
   return {.text = std::move(text), .reliable = reliable};
 }
 
+namespace {
+auto _decode(const TranscriptionRequest& request, const std::vector<float>& samples)
+{
+  return ryx::run<"ModelLoadFailed">([&request, &samples] {
+           return whisper::load_context(request.model_path)
+               .transform([&](whisper::Context context) {
+                 auto input = request;
+                 const double speech_seconds = whisper::detected_speech_seconds({
+                     .vad_model_path = input.vad_model_path,
+                     .samples = std::span<const float>(samples),
+                 });
+                 return decode_buffer(context, input, samples, speech_seconds);
+               });
+         })
+      .ctx(request.model_path);
+}
+} // namespace
+
 ryx::Result<Transcript, platform::FileFault> run(const TranscriptionRequest& request)
 {
   using Outcome = ryx::Result<Transcript, platform::FileFault>;
@@ -70,20 +88,7 @@ ryx::Result<Transcript, platform::FileFault> run(const TranscriptionRequest& req
         platform::FileFault{.path = path, .cause = failure.cause, .operation = failure.tag()});
   };
   return audio::read_pcm16_wav(request.wav_path)
-      .next([&request](const std::vector<float>& samples) {
-        return ryx::run<"ModelLoadFailed">([&request, &samples] {
-                 return whisper::load_context(request.model_path)
-                     .transform([&](whisper::Context context) {
-                       auto input = request;
-                       const double speech_seconds = whisper::detected_speech_seconds({
-                           .vad_model_path = input.vad_model_path,
-                           .samples = std::span<const float>(samples),
-                       });
-                       return decode_buffer(context, input, samples, speech_seconds);
-                     });
-               })
-            .ctx(request.model_path);
-      })
+      .next([&request](const std::vector<float>& samples) { return _decode(request, samples); })
       .match([](Transcript& transcript) -> Outcome { return ryx::ok(std::move(transcript)); },
              ryx::on<"WavOpenFailed">(failed), ryx::on<"WavStatFailed">(failed),
              ryx::on<"WavSizeInvalid">(failed), ryx::on<"WavReadFailed">(failed),

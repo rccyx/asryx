@@ -41,17 +41,10 @@ std::string Jobs::unresolved() const
   return rows.str();
 }
 
-ryx::Result<bool, Fault> Jobs::assemble(const Emit& emit)
+bool Jobs::_needs_fallback() const
 {
-  if (!_finished || pending()) {
-    return ryx::err(Fault{.job = count(),
-                          .begin = _base,
-                          .end = audio_end(),
-                          .cause = std::make_error_code(std::errc::operation_in_progress),
-                          .operation = "assemble"});
-  }
-  // Isolated sub-second VAD hits still get all their local retries and a
-  // warning. Avoid reprocessing hours of audio for a single short hit.
+  // isolated sub second VAD hits still get all their local retries and a warning, so avoid
+  // reprocessing hours of audio for a single short hit
   double missing = 0;
   bool failed = false;
   for (const auto& issue : _issues) {
@@ -62,6 +55,19 @@ ryx::Result<bool, Fault> Jobs::assemble(const Emit& emit)
   }
   const bool fallback = failed || missing >= 1.0;
   std::clog << "unresolved speech_seconds=" << missing << " fallback=" << fallback << '\n';
+  return fallback;
+}
+
+ryx::Result<bool, Fault> Jobs::assemble(const Emit& emit)
+{
+  if (!_finished || pending()) {
+    return ryx::err(Fault{.job = count(),
+                          .begin = _base,
+                          .end = audio_end(),
+                          .cause = std::make_error_code(std::errc::operation_in_progress),
+                          .operation = "assemble"});
+  }
+  const bool fallback = _needs_fallback();
   const auto publish = [&] {
     const auto open = unresolved();
     std::clog << "final samples=" << audio_end() << " jobs=" << count() << " fallback=" << fallback

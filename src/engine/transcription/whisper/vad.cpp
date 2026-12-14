@@ -111,6 +111,20 @@ ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& mod
       });
 }
 
+namespace {
+void _add_frame(SpeechActivity& activity, std::size_t begin, std::size_t end)
+{
+  if (!activity.intervals.empty() && activity.end == begin) {
+    activity.intervals.back().end = end;
+  }
+  else {
+    activity.intervals.push_back({begin, end});
+  }
+  activity.end = end;
+  activity.seconds += static_cast<double>(end - begin) / WHISPER_SAMPLE_RATE;
+}
+} // namespace
+
 std::optional<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples)
 {
   // Silero v6.2 at 16 kHz emits one probability per 512-sample frame.
@@ -134,14 +148,7 @@ std::optional<SpeechActivity> speech_activity(const VadContext& ctx, std::span<c
     }
     const auto begin = i * FRAME;
     const auto end = std::min(samples.size(), begin + FRAME);
-    if (!activity.intervals.empty() && activity.end == begin) {
-      activity.intervals.back().end = end;
-    }
-    else {
-      activity.intervals.push_back({begin, end});
-    }
-    activity.end = end;
-    activity.seconds += static_cast<double>(end - begin) / WHISPER_SAMPLE_RATE;
+    _add_frame(activity, begin, end);
   }
   return activity;
 }
