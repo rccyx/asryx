@@ -4,6 +4,10 @@ source "$(dirname -- "$0")/common.sh" || exit 1
 
 [[ $# == 0 || ( $# == 1 && $1 == --dev ) ]] || die "usage: ./package/setup [--dev]"
 require git cmake install
+case ${CMAKE_GENERATOR:-Unix Makefiles} in
+  Ninja*) require ninja ;;
+  "Unix Makefiles") require make ;;
+esac
 if [[ ${1:-} == --dev ]]; then
   require ninja clang clang++ clang-format clang-tidy cppcheck python3 shellcheck
   export CC=clang CXX=clang++

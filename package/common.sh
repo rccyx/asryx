@@ -24,7 +24,10 @@ require() {
   fi
 }
 
-# both local builds and installs use the same preset
+if [[ -z ${CMAKE_GENERATOR:-} ]] && command -v ninja >/dev/null; then
+  export CMAKE_GENERATOR=Ninja
+fi
+
 build() {
   local preset=release
   (( $# <= 1 )) || die "choose one backend: --cuda or --vulkan"
@@ -50,9 +53,6 @@ build() {
   fi
   require "$CC" "$CXX"
   ./package/setup
-  if [[ -z ${CMAKE_GENERATOR:-} ]] && command -v ninja >/dev/null; then
-    export CMAKE_GENERATOR=Ninja
-  fi
   cmake --fresh --preset "$preset"
   cmake --build --preset "$preset" --target asryx
   built_binary="build/$preset/asryx"
