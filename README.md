@@ -25,7 +25,7 @@ Nothing but bare metal and open weights.
 
 Runs on the CPU by default (AVX2/AVX-512 on supported hardware). [GPU](docs/gpu.md) is also supported (opt in).
 
-The final ELF binary is ~2.3mb. 
+The final ELF binary is ~2.56 MB.
 
 Not 2 Gigs of Torch, 600MB of electron or 70MB of Rust crates/bindings. Here's my issue with [bloat](#my-issues-with-the-ecosystem).
 
@@ -191,7 +191,7 @@ recording.wav
 
 Its process identity goes into `rec.pid`, its errors go into `rec.err`, and the session flips to a `recording` state.
 
-The controller also starts the transcription worker, releases the lock, and exits. The worker loads two tiny local AI models once and keeps them in memory for the session:
+The controller also starts the transcription worker, releases the lock, and exits. The worker loads two local AI models as needed and keeps them in memory for the session:
 
 - **Silero VAD (Voice Activity Detection):** A lightweight model that listens for actual human speech versus dead air or background noise. It tracks speech intervals while the worker reads the WAV.
 - **Whisper:** The speech-to-text model.
@@ -232,7 +232,11 @@ Window 2   20 .. 45 s
 Window 3   40 .. 65 s
 ```
 
-Each primary pass uses the configured prompt. The worker maps word positions back to the original WAV, checks the shared words in sequence and replays ambiguous cuts with surrounding context. A checkpoint of the current transcript is available while you speak. An earlier window can still be repaired after later ones have finished.
+Each nonzero window goes through [whisper.cpp](https://github.com/ggml-org/whisper.cpp) using GGML for inference. Whisper converts the PCM into a log-mel spectrogram, runs it through the audio encoder and decodes the text with token timestamps. Internal Whisper VAD filtering is disabled, and each primary pass uses the configured prompt without carrying decoder context from the previous window.
+
+The worker maps word positions back to the original WAV. It matches the suffix of one window against the prefix of the next within their shared audio, removes duplicate words and preserves repetitions spoken at different times. Ambiguous cuts are replayed with surrounding context.
+
+A checkpoint of the current transcript is available while you speak. The transcript is assembled from the individual windows and their reconciled overlaps. An earlier window can still be repaired after later ones have finished.
 
 ### Inference backend 
 
@@ -248,15 +252,15 @@ The CPU build chooses a bounded thread count based on the machine instead of con
 
 When you hit the keybind again, the controller finds the live recorder PID and stops it. It begins with `SIGINT` so the recorder can finish and close the WAV correctly. If the recorder refuses to exit, it escalates through `SIGTERM` and finally `SIGKILL`.
 
-Once capture has stopped, the controller publishes `stream.finish`. The worker drains the remaining audio, reconciles the last overlap, and publishes the finished transcript. If the remaining window consists entirely of audio it already processed, it doesn't run inference again.
+Once capture has stopped, the controller publishes `stream.finish`. The worker drains the remaining audio, reconciles the last overlap, checks that the processed sample count matches the WAV reader, finishes recovery and publishes the finished transcript. If the remaining window consists entirely of audio it already processed, it doesn't run inference again.
 
 ### Validation and recovery
 
-Silero processes new samples in order. Every nonzero window goes through Whisper, including windows where Silero detects no speech. The worker checks for missing passages, empty or punctuation-only results, sparse text, repeated patterns and windows that only repeat the previous overlap.
+Silero processes new samples in order and maps detected speech to the original WAV timeline. A window containing only zero samples skips Whisper. Every nonzero window goes through Whisper, including windows where Silero detects no speech. If VAD fails, the affected interval is marked as uncertain. The worker checks for missing passages, empty or punctuation-only results, sparse text, repeated patterns and windows that only repeat the previous overlap.
 
 The same worker uses spare time between primary passes to read suspect intervals from the WAV. A small wording difference in an otherwise matching overlap can be settled immediately. For ambiguous cuts, the worker looks for a single replay that connects both sides without dropping words between matching phrases.
 
-For suspected missing speech or hallucinations, the worker tries up to five local decodes. Each pass includes surrounding audio when available, within Whisper's 30-second limit.
+For suspected missing speech or hallucinations, the worker tries up to five local decodes. Each pass reads the original WAV and includes surrounding audio when available, within Whisper's 30-second limit.
 
 | Attempt | Surrounding audio per side | Decoding |
 | --- | --- | --- |
@@ -266,11 +270,11 @@ For suspected missing speech or hallucinations, the worker tries up to five loca
 | 4 | 1 second | Beam search without a prompt, relaxed silence threshold |
 | 5 | 6 seconds | Deterministic greedy decoding without a prompt, relaxed silence threshold |
 
-Only readings that pass the speech checks enter the comparison. The worker compares normalized words in the target interval using word edit distance. It picks the reading closest to its two nearest neighbours once each differs by at most a third of the longer word sequence. The chosen passage keeps its original wording. The session log records the raw readings, rejection reasons and selection.
+Only readings that pass the speech checks enter the comparison. Boundary repairs can finish as soon as a replay connects both windows. Other local repairs require at least three valid candidates. The worker compares normalized words in the target interval using word edit distance. It picks the reading closest to its two nearest neighbours once each differs by at most a third of the longer word sequence. The chosen passage keeps its original wording. The session log records the raw readings, rejection reasons and selection.
 
-Stopping drains the WAV and finishes pending attempts. If at least one second of suspected missing speech remains across intervals, or inference itself failed and is still unresolved, the worker runs Whisper on the full recording with the loaded model. Internal VAD filtering stays disabled. This fallback can take substantially longer and uses memory proportional to the recording length.
+Stopping drains the WAV and finishes pending attempts. If at least one second of suspected missing speech remains across intervals, or inference itself failed and is still unresolved, the worker runs Whisper on the full recording with the loaded model. Internal VAD filtering stays disabled. The full-recording result is used to repair the unresolved intervals in the existing transcript. This fallback can take substantially longer and uses memory proportional to the recording length.
 
-Unresolved intervals stay in `unresolved.tsv` and trigger a session warning. If the worker still suspects hallucinated text, it keeps the transcript for review without changing the clipboard. A successful copy uses the ordinary clipboard notification. A transcript with a warning never runs through `pipe_to`.
+Unresolved intervals stay in `unresolved.tsv` and trigger a session warning. If the worker still detects sparse or repetitive text, VAD disagreement, or has an incomplete result without detected speech, it keeps the transcript for review without changing the clipboard. A successful copy uses the ordinary clipboard notification. A transcript with a warning never runs through `pipe_to`.
 
 ## Clipboard and piping
 
@@ -336,50 +340,6 @@ Or follow the actual inference timings:
 tail -f ~/.local/state/asryx/sessions/active/stream.err
 ```
 
-## Diagram
-
-TL;DR:
-
-```mermaid
-flowchart LR
-    A(["invoked"]) --> B{"lock free?"}
-    B -->|"no"| Z(["exit: busy"])
-    B -->|"yes"| C{"active session?"}
-
-    C -->|"no"| D["start recorder"] --> E["start worker"] --> X1(["controller exits"])
-    D --> W["growing WAV"]
-    E --> H["load Whisper + Silero"]
-    H --> I["follow PCM"]
-    W --> I
-    I --> J["VAD + window selection"]
-    J --> K["run inference"]
-    K --> L["reconcile overlap"]
-    L --> M["update transcript"]
-    M -->|"more audio"| I
-
-    C -->|"yes"| F["stop recorder"] --> G["publish stream.finish"]
-    G --> I
-    M -->|"finished"| P["drain recovery and publish result"]
-    P -->|"deliverable"| Q["copy clipboard"]
-    P -->|"review only"| U
-    Q --> R{"complete and pipe_to set?"}
-    R -->|"yes"| S["pipe + notify"]
-    R -->|"no"| T["notify"]
-    S --> U["archive session"]
-    T --> U
-    K -->|"failure"| V["retain session for recovery"]
-
-    classDef entry fill:#EEEDFE,stroke:#534AB7,color:#26215C
-    classDef decision fill:#FAEEDA,stroke:#854F0B,color:#412402
-    classDef process fill:#E1F5EE,stroke:#0F6E56,color:#04342C
-    classDef terminal fill:#F1EFE8,stroke:#5F5E5A,color:#2C2C2A
-
-    class A entry
-    class B,C,R decision
-    class D,E,F,G,H,I,J,K,L,M,P,Q,S,T,W process
-    class Z,X1,U,V terminal
-```
-
 </details>
 
 
@@ -435,7 +395,7 @@ It also had to be as light as possible. Speaking of which:
 
 ## Footprint & Performance
 
-The final compiled CPU binary is ~2.3 MB.
+The final compiled CPU binary is ~2.56 MB.
 
 That footprint contains a neural network tensor matrix multiplication logic, execution logic, the application runtime, process management, a custom WAV parser, and more.
 
@@ -455,7 +415,7 @@ Starting from idle, when you hit the toggle, it checks its configuration and run
 
 While you're speaking, the model is loaded in the transcription worker, which processes the audio while the recorder keeps capturing it. 
 
-The actual audio buffer is bounded to a 30-second primary window (1.92 MB of floating-point PCM), with additional bounded space for overlap and replays. It doesn't grow with the duration of the recording. The original PCM16 audio takes roughly 115 MB per hour on disk, and the committed transcript accumulates on disk as well.
+The primary audio buffer holds up to 25 seconds (1.60 MB of floating-point PCM), including the overlap. Localized replays use up to 30 seconds (1.92 MB). The window results and speech intervals accumulate as you speak. Only the full-recording recovery fallback loads the entire recording into the inference buffer. The original PCM16 audio takes roughly 115 MB per hour on disk, and the committed transcript accumulates on disk as well.
 
 When you hit the toggle again, the recorder stops and the worker finishes the remaining audio.
 

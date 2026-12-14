@@ -1,6 +1,6 @@
 # GPU Acceleration Setup
 
-Just letting you know, the CPU build is ~2.1 MB. A Vulkan or CUDA build is ~56 MB.
+Just letting you know, the CPU build is ~2.56 MB. A Vulkan or CUDA build is ~56 MB.
 
 And the reason is that GGML's Vulkan backend bakes in thousands of precompiled SPIR-V shader permutations, one for each combination of tensor shape and op it needs to dispatch on your GPU, directly into C++ static byte arrays inside the binary. 
 
@@ -18,10 +18,10 @@ Prefer CUDA if you have NVIDIA, and Vulkan for the rest, AMD, and Intel (also NV
 
 From the repository root, use the recipe or its short alias.
 
-| Backend | Install | Development install |
-| --- | --- | --- |
-| Vulkan | `just install-vulkan` or `just iv` | `just install-dev-vulkan` or `just idv` |
-| CUDA | `just install-cuda` or `just ic` | `just install-dev-cuda` or `just idc` |
+| Backend | Install |
+| --- | --- |
+| Vulkan | `just install-vulkan` or `just iv` |
+| CUDA | `just install-cuda` or `just ic` |
 
 Pass either `--cuda` or `--vulkan` directly to the installer:
 
