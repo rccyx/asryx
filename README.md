@@ -65,7 +65,7 @@ Optional [advanced options](#advanced) also exists (GPU acceleration, quantizati
 
 ## Architecture 
 
-<img width="1600" height="1612" alt="image" src="https://github.com/user-attachments/assets/82f42591-afcf-489c-9609-499d1f3c2edb" />
+<img width="1600" height="964" alt="image" src="https://github.com/user-attachments/assets/54bbd46b-8ac2-4723-b7b0-b092fee94ce0" />
 
 <br/>
 
