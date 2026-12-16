@@ -41,7 +41,7 @@ ryx::Result<void, platform::FileFault> publish(const std::filesystem::path& dir,
 
 inline auto compute(std::filesystem::path dir)
 {
-  return ryx::run<"ConfigUnreadable">(config::load_config)
+  return ryx::run<"ConfigUnreadable">([dir] { return config::load_session(dir); })
       .msg<"couldn't read the config">()
       .next([](const config::Config& cfg) { return model::validate_config(cfg); })
       .next<"ModelNotInstalled">([dir](const config::Config& cfg) { return plan_model(dir, cfg); })

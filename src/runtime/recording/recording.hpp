@@ -37,14 +37,19 @@ inline auto start(const std::filesystem::path& dir)
   return ryx::run<"ConfigUnreadable">(config::load_config)
       .msg<"couldn't read the config">()
       .next([](const config::Config& cfg) { return model::validate_config(cfg); })
-      .next<"ModelNotInstalled">(
-          [](const config::Config& cfg) { return model::installed_model(cfg.model); })
+      .next<"ModelNotInstalled">([](const config::Config& cfg) {
+        return model::installed_model(cfg.model).transform(
+            [&](const std::filesystem::path&) { return cfg; });
+      })
       .msg<"the model isn't installed, install it with asryx --model install">()
-      .next<"VadModelMissing">(
-          [](const std::filesystem::path&) { return model::installed_vad_model(); })
+      .next<"VadModelMissing">([](const config::Config& cfg) {
+        return model::installed_vad_model().transform(
+            [&](const std::filesystem::path&) { return cfg; });
+      })
       .msg<"the VAD model is missing, run ./package/install first">()
-      .next<"SessionUnprepared">(
-          [dir](const std::filesystem::path&) { return session::prepare(dir); })
+      .next<"SessionUnprepared">([dir](const config::Config& cfg) {
+        return session::prepare(dir).and_then([&] { return config::save_session(dir, cfg); });
+      })
       .msg<"couldn't prepare the session directory">()
       .next<"RecorderUnavailable">([dir] { return start_recorder(dir); })
       .msg<"couldn't start pw-record or arecord">()

@@ -32,6 +32,8 @@ rolling::Fault _past(const rolling::Jobs& jobs, std::error_code cause)
 
 ryx::Result<void, rolling::Fault> _drain(rolling::Jobs& jobs, const Path& dir)
 {
+  if (auto saved = JobStore(dir).transcript(jobs.transcript()); !saved)
+    return ryx::err(_past(jobs, saved.error()));
   while (jobs.pending()) {
     if (session::cancel_requested(dir)) {
       return ryx::err(_past(jobs, _cancelled()));
@@ -39,6 +41,8 @@ ryx::Result<void, rolling::Fault> _drain(rolling::Jobs& jobs, const Path& dir)
     if (auto recovered = jobs.recover_one(); !recovered) {
       return recovered;
     }
+    if (auto saved = JobStore(dir).transcript(jobs.transcript()); !saved)
+      return ryx::err(_past(jobs, saved.error()));
   }
   return ryx::ok();
 }

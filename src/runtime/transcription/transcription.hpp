@@ -32,7 +32,7 @@ struct Delivery
 
 ryx::Result<Delivery, std::error_code> with_config(Delivery delivery);
 // fails with XDG_SESSION_TYPE's value
-ryx::Result<Delivery, std::string> with_clipboard(Delivery& delivery);
+ryx::Result<Delivery, std::string> with_clipboard(Delivery delivery);
 ryx::Result<Delivery, std::error_code> copy(Delivery& delivery);
 ryx::Result<Delivery, platform::ExitStatus> copied(Delivery& delivery);
 // a pipe target that runs and exits nonzero is the user's command failing, so it's
@@ -42,15 +42,15 @@ ryx::Result<void, platform::FileFault> conclude(Delivery& delivery);
 
 inline auto deliver(Delivery delivery)
 {
-  return ryx::run<"ConfigUnreadable">(
-             [delivery = std::move(delivery)] { return with_config(delivery); })
-      .msg<"couldn't read the config">()
-      .next<"ClipboardUnavailable">(with_clipboard)
+  return ryx::run<"ClipboardUnavailable">(
+             [delivery = std::move(delivery)] { return with_clipboard(delivery); })
       .msg<"no clipboard for this session type, asryx supports wayland and x11">()
       .next<"ClipboardFailed">(copy)
       .msg<"couldn't run the clipboard tool">()
       .next<"ClipboardRejected">(copied)
       .msg<"the clipboard tool failed, the transcript wasn't copied">()
+      .next<"ConfigUnreadable">(with_config)
+      .msg<"couldn't read the config (transcript copied)">()
       .next<"PipeFailed">(pipe)
       .msg<"couldn't run the pipe target">()
       .next<"DeliveryUnsettled">(conclude)
@@ -70,7 +70,7 @@ ryx::Result<Batch, std::string> plan_batch(const std::filesystem::path& dir,
                                            const config::Config& cfg);
 ryx::Result<Batch, std::filesystem::path> plan_vad(Batch& batch);
 ryx::Result<engine::Transcript, platform::FileFault> transcribe(const Batch& batch);
-// nothing left to deliver once a cancel, an empty transcript or an unreliable one is settled
+// cancelled or empty results have no delivery
 ryx::Result<std::optional<Delivery>, platform::FileFault> settle(const std::filesystem::path& dir,
                                                                  engine::Transcript& transcript);
 
@@ -81,7 +81,7 @@ inline auto stop_and_transcribe(const std::filesystem::path& dir, pid_t recorder
       .msg<"the recorder didn't stop, the recording is kept">()
       .next<"StateUnwritable">([dir] { return mark_transcribing(dir); })
       .msg<"couldn't record the transcribing state">()
-      .next<"ConfigUnreadable">(config::load_config)
+      .next<"ConfigUnreadable">([dir] { return config::load_session(dir); })
       .msg<"couldn't read the config">()
       .next<"ModelNotInstalled">([dir](const config::Config& cfg) { return plan_batch(dir, cfg); })
       .msg<"the model isn't installed, install it with asryx --model install">()
