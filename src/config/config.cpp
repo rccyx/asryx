@@ -58,14 +58,38 @@ ryx::Result<Config, std::error_code> load_config()
       });
 }
 
-ryx::Result<void, std::error_code> save_config(const Config& config)
+ryx::Result<Config, std::error_code> load_session(const std::filesystem::path& dir)
+{
+  return platform::read_file(dir / "session.conf")
+      .transform(_parse)
+      .or_else([](std::error_code error) -> ryx::Result<Config, std::error_code> {
+        if (error == std::errc::no_such_file_or_directory)
+          return load_config();
+        return ryx::err(error);
+      });
+}
+
+namespace {
+ryx::Result<void, std::error_code> _save(const std::filesystem::path& path, const Config& config)
 {
   std::ostringstream text;
   text << constants::config::model_key << "=" << config.model << "\n"
        << constants::config::language_key << "=" << config.language << "\n"
        << constants::config::pipe_to_key << "=" << config.pipe_to << "\n"
        << constants::config::prompt_key << "=" << config.prompt << "\n";
-  return platform::replace_file(_path(), text.str());
+  return platform::replace_file(path, text.str());
+}
+} // namespace
+
+ryx::Result<void, std::error_code> save_config(const Config& config)
+{
+  return _save(_path(), config);
+}
+
+ryx::Result<void, std::error_code> save_session(const std::filesystem::path& dir,
+                                                const Config& config)
+{
+  return _save(dir / "session.conf", config);
 }
 
 } // namespace config
