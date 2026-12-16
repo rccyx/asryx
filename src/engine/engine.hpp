@@ -45,7 +45,8 @@ ryx::Result<Transcript, platform::FileFault> transcribe(const TranscriptionReque
 // fails with XDG_SESSION_TYPE's value when it isn't wayland or x11
 ryx::Result<std::vector<std::string>, std::string> clipboard_command();
 ryx::Result<platform::ExitStatus, std::error_code>
-copy_to_clipboard(const std::vector<std::string>& command, const std::string& text);
+copy_to_clipboard(const std::vector<std::string>& command, const std::string& text,
+                  const std::string& cancel_marker = "");
 // best effort: a desktop without notify-send just shows no popup, and a popup
 // failing never changes what the command did
 void notify(std::string_view message);
