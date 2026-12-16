@@ -37,20 +37,11 @@ struct Issue
   std::string_view reason;
   unsigned attempts = 0;
   bool resolved = false;
-  std::vector<Words> candidates{};
-
-  [[nodiscard]] bool recoverable() const
-  {
-    return !resolved && reason != "vad_disagreement" && reason != "vad_unavailable";
-  }
 };
 
 struct Join
 {
-  std::size_t trim_left = 0;
   std::size_t skip_right = 0;
-  Words bridge{};
-  bool disputed = false;
 };
 
 using ReadAudio = std::function<ryx::Result<std::vector<float>, std::error_code>(Range)>;
@@ -88,7 +79,6 @@ public:
   ryx::Result<bool, Fault> assemble(const Emit& emit);
   [[nodiscard]] std::string transcript() const;
   [[nodiscard]] std::string unresolved() const;
-  [[nodiscard]] bool review_only() const;
   [[nodiscard]] bool pending() const
   {
     return !_retry.empty();
@@ -101,10 +91,6 @@ public:
   {
     return _jobs.size();
   }
-  [[nodiscard]] std::uint64_t until_primary() const
-  {
-    return TARGET - _audio.size();
-  }
 
 private:
   void _inspect(bool final);
@@ -113,15 +99,9 @@ private:
   ryx::Result<Hypothesis, Fault> _infer(DecodeInput input, std::size_t id) const;
   ryx::Result<void, Fault> _save(std::size_t id);
   void _queue(const Issue& issue);
+  void _check_fresh(const Job& job, std::span<const Word> words);
   void _join(std::size_t id);
-  bool _repair_boundary(std::size_t id, std::span<const Word> candidate);
   void _reschedule(std::size_t index);
-  void _consider(Issue& issue, Words words);
-  ryx::Result<void, Fault> _apply_batch(const Hypothesis& batch);
-  bool _repair(const Issue& issue, std::span<const Word> candidate);
-  void _settle(Issue& issue);
-  bool _needs_fallback() const;
-  ryx::Result<void, Fault> _fallback();
 };
 
 } // namespace engine::transcription::rolling

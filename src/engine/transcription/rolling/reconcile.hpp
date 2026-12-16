@@ -11,9 +11,8 @@ struct Boundary
   const Job& right;
 };
 
-Join reconcile(Boundary boundary, std::span<const Word> replay = {});
-bool insert_passage(Job& job, std::span<const Word> passage);
-bool repeats_tail(Boundary boundary);
+Join reconcile(Boundary boundary);
+void insert_passage(Job& job, std::span<const Word> passage);
 
 } // namespace engine::transcription::rolling
 #endif

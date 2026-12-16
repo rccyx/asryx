@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iomanip>
 #include <iostream>
 #include <utility>
 
@@ -26,8 +25,7 @@ void _normalize(Hypothesis& decoded, Range audio)
 {
   const auto length = audio.end - audio.begin;
   if (!decoded.original.empty() && text_of(decoded.words) != decoded.original) {
-    std::clog << "TokenTextMismatch reconstructed=" << std::quoted(text_of(decoded.words))
-              << " using original segment text\n";
+    std::clog << "TokenTextMismatch: using original segment text\n";
     decoded.words = {
         {0, length, decoded.original, {}, false}
     };
@@ -106,18 +104,7 @@ ryx::Result<Hypothesis, Fault> Jobs::_infer(DecodeInput input, std::size_t id) c
             << std::flush;
   return _session.decode(input)
       .transform([&](Hypothesis decoded) {
-        std::clog << "hypothesis job=" << id << " status=" << decoded.failure.value_or(0) << " raw="
-                  << std::quoted(decoded.original.empty() ? text_of(decoded.words)
-                                                          : decoded.original)
-                  << '\n'
-                  << std::flush;
         _normalize(decoded, range);
-        std::clog << "words job=" << id;
-        for (const auto& word : decoded.words) {
-          std::clog << ' ' << word.begin << ".." << word.end << (word.timed ? ":" : "~")
-                    << word.confidence << ':' << std::quoted(word.text);
-        }
-        std::clog << '\n' << std::flush;
         return decoded;
       })
       .transform_error([&](std::error_code cause) {
