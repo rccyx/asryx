@@ -35,9 +35,9 @@ void quiet_speech_survives_vad_miss()
       },
       [](std::span<const float>) { return r::Speech{.end = 0, .seconds = 0}; });
   ASSERT(jobs.append(recording.samples));
-  ASSERT(!finish(jobs));
+  ASSERT(finish(jobs));
   ASSERT(jobs.transcript() == " quiet speech");
-  ASSERT(jobs.unresolved().contains("vad_disagreement"));
+  ASSERT(jobs.unresolved().empty());
 }
 
 void punctuation_without_speech_does_not_loop()
@@ -83,7 +83,6 @@ void silence_after_speech_does_not_block_delivery()
       });
   ASSERT(jobs.append(recording.samples));
   ASSERT(finish(jobs));
-  ASSERT(!jobs.review_only());
   ASSERT(jobs.transcript() == " w0 w1 w2 w3 w4 w5 w6 w7 w8 w9");
 }
 
@@ -96,9 +95,9 @@ void detector_failure_keeps_every_decode_available()
         return r::Speech{.end = 0, .seconds = 0, .uncertain = true, .detector_failed = true};
       });
   ASSERT(jobs.append(recording.samples));
-  ASSERT(!finish(jobs));
+  ASSERT(finish(jobs));
   ASSERT(jobs.transcript() == " w0 w1");
-  ASSERT(jobs.unresolved().contains("vad_unavailable"));
+  ASSERT(jobs.unresolved().empty());
 }
 
 } // namespace

@@ -145,12 +145,16 @@ fi
 [[ -s "$ASRYX_TEST_CLIPBOARD" ]]
 [[ ! -e "$session/stream.pid" ]]
 [[ ! -e "$session" ]]
-[[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "transcription copied to clipboard." ]]
 shopt -s nullglob
 retained=("${session%/*}"/????-??-??_??-??-??*)
 [[ ${#retained[@]} -eq 1 ]]
 [[ -s "${retained[0]}/recording.wav" ]]
 [[ -s "${retained[0]}/coverage.tsv" ]]
+if [[ -e "${retained[0]}/error.log" ]]; then
+  [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "unreliable, copied to clipboard (@see ${retained[0]##*/})." ]]
+else
+  [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "transcription copied to clipboard." ]]
+fi
 
 if [[ "$mode" == recorder-exit || "$mode" == recorder-crash ]]; then
   shopt -s nullglob

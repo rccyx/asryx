@@ -14,26 +14,44 @@
 
 namespace {
 
-void _worker_failure_preserves_audio_and_never_retranscribes()
+void _worker_failure_preserves_prefix_when_batch_fails()
 {
   runtime_test::reset_runtime();
   runtime_test::write_recording_payload();
   runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
                            std::to_string(runtime_test::dead_pid()));
   runtime_test::write_text(runtime_test::runtime_file("stream.failed"), "decode failed");
-  // the worker's own report arrives as the cause, under the controller's tag
-  ASSERT(runtime::toggle() == platform::Exit::software);
-  ASSERT(runtime_test::state().last_notification == "rolling transcription failed");
+  runtime_test::write_text(runtime_test::runtime_file("transcript.txt"), "captured prefix");
+  runtime_test::state().transcribe_error = std::make_error_code(std::errc::io_error);
+  runtime_test::toggle_runtime();
   ASSERT(runtime_test::state().stop_calls == 1);
-  ASSERT(runtime_test::state().transcribe_calls == 0);
-  ASSERT(runtime_test::state().clipboard_calls == 0);
+  ASSERT(runtime_test::state().transcribe_calls == 1);
+  ASSERT(runtime_test::state().clipboard_calls == 1);
+  ASSERT(runtime_test::state().copied_text == "captured prefix");
   ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
   const auto retained = runtime_test::retained_session();
   ASSERT(runtime_test::read_text(retained / "recording.wav") == "fake wav\n");
+  ASSERT(runtime_test::state().last_notification ==
+         "unreliable, copied to clipboard (@see " + retained.filename().string() + ").");
   const auto log = runtime_test::read_text(retained / "error.log");
   ASSERT(log.find("[RollingFailed]") != std::string::npos);
   ASSERT(log.find("decode failed") != std::string::npos);
   runtime_test::assert_lock_released();
+}
+
+void _snapshot_survives_config_change()
+{
+  runtime_test::reset_runtime();
+  runtime_test::write_recording_payload();
+  runtime_test::write_text(runtime_test::runtime_file("session.conf"), "pipe_to=\n");
+  runtime_test::reset_config("cat > " + runtime_test::pipe_output_path().string());
+  runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
+                           std::to_string(runtime_test::dead_pid()));
+  runtime_test::write_text(runtime_test::runtime_file("transcript.txt"), "complete");
+  runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
+  runtime_test::toggle_runtime();
+  ASSERT(runtime_test::state().copied_text == "complete");
+  ASSERT(!std::filesystem::exists(runtime_test::pipe_output_path()));
 }
 
 void _completed_worker_uses_existing_delivery()
@@ -74,7 +92,9 @@ void _interrupted_session_delivers_instead_of_starting_a_new_recording()
   ASSERT(runtime_test::state().clipboard_calls == 1);
   ASSERT(runtime_test::state().copied_text == "captured prefix");
   ASSERT(runtime_test::state().notification_calls == 1);
-  ASSERT(runtime_test::state().last_notification == "transcription copied to clipboard.");
+  ASSERT(runtime_test::state().last_notification ==
+         "unreliable, copied to clipboard (@see " +
+             runtime_test::retained_session().filename().string() + ").");
   ASSERT(runtime_test::runtime_status() == "idle");
   ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
   const auto retained = runtime_test::retained_session();
@@ -182,9 +202,9 @@ void _empty_result_with_warning_retains_audio()
   runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
   runtime_test::toggle_runtime();
   ASSERT(runtime_test::state().clipboard_calls == 0);
-  ASSERT(runtime_test::state().last_notification ==
-         "no reliable transcription (recording retained)");
   const auto saved = runtime_test::retained_session();
+  ASSERT(runtime_test::state().last_notification ==
+         "transcription failed (@see " + saved.filename().string() + ").");
   ASSERT(runtime_test::read_text(saved / "recording.wav") == "fake wav\n");
   ASSERT(runtime_test::read_text(saved / "error.log").find("no words recovered") !=
          std::string::npos);
@@ -205,7 +225,9 @@ void _warning_delivers_partial_text_but_retains_audio()
   runtime_test::toggle_runtime();
   ASSERT(runtime_test::state().copied_text == "captured prefix");
   ASSERT(runtime_test::state().notification_calls == 1);
-  ASSERT(runtime_test::state().last_notification == "transcription copied to clipboard.");
+  ASSERT(runtime_test::state().last_notification ==
+         "unreliable, copied to clipboard (@see " +
+             runtime_test::retained_session().filename().string() + ").");
   const auto saved = runtime_test::retained_session();
   ASSERT(runtime_test::read_text(saved / "recording.wav") == "fake wav\n");
   ASSERT(runtime_test::read_text(saved / "error.log").find("no words recovered") !=
@@ -213,7 +235,7 @@ void _warning_delivers_partial_text_but_retains_audio()
   ASSERT(!std::filesystem::exists(runtime_test::runtime_dir()));
 }
 
-void _punctuation_from_worker_never_reaches_clipboard()
+void _punctuation_from_worker_is_copied_with_warning()
 {
   runtime_test::reset_runtime();
   runtime_test::write_recording_payload();
@@ -222,10 +244,11 @@ void _punctuation_from_worker_never_reaches_clipboard()
   runtime_test::write_text(runtime_test::runtime_file("transcript.txt"), ",");
   runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
   runtime_test::toggle_runtime();
-  ASSERT(runtime_test::state().clipboard_calls == 0);
-  ASSERT(runtime_test::state().last_notification ==
-         "no reliable transcription (recording retained)");
+  ASSERT(runtime_test::state().clipboard_calls == 1);
+  ASSERT(runtime_test::state().copied_text == ",");
   const auto retained = runtime_test::retained_session();
+  ASSERT(runtime_test::state().last_notification ==
+         "unreliable, copied to clipboard (@see " + retained.filename().string() + ").");
   ASSERT(runtime_test::read_text(retained / "recording.wav") == "fake wav\n");
 }
 
@@ -239,9 +262,11 @@ void _uncorroborated_words_are_kept_for_review()
   runtime_test::write_text(runtime_test::runtime_file("stream.warning"), "no corroborating speech");
   runtime_test::write_text(runtime_test::runtime_file("stream.done"), "review");
   runtime_test::toggle_runtime();
-  ASSERT(runtime_test::state().clipboard_calls == 0);
+  ASSERT(runtime_test::state().clipboard_calls == 1);
+  ASSERT(runtime_test::state().copied_text == "you");
   ASSERT(runtime_test::state().last_notification ==
-         "no reliable transcription (recording retained)");
+         "unreliable, copied to clipboard (@see " +
+             runtime_test::retained_session().filename().string() + ").");
   ASSERT(runtime_test::read_text(runtime_test::retained_session() / "transcript.txt") == " you\n");
 }
 
@@ -253,12 +278,14 @@ void _unresolved_transcript_is_never_piped()
   runtime_test::write_text(runtime_test::runtime_file("stream.pid"),
                            std::to_string(runtime_test::dead_pid()));
   runtime_test::write_text(runtime_test::runtime_file("transcript.txt"), " accepted prefix");
-  runtime_test::write_text(runtime_test::runtime_file("stream.warning"), "unresolved interval");
+  runtime_test::write_text(runtime_test::runtime_file("unresolved.tsv"), "0\t16000\tsparse\t0\t5");
   runtime_test::write_text(runtime_test::runtime_file("stream.done"), "");
   runtime_test::toggle_runtime();
   ASSERT(runtime_test::state().copied_text == "accepted prefix");
   ASSERT(!std::filesystem::exists(runtime_test::pipe_output_path()));
-  ASSERT(runtime_test::state().last_notification == "transcription copied to clipboard.");
+  ASSERT(runtime_test::state().last_notification ==
+         "unreliable, copied to clipboard (@see " +
+             runtime_test::retained_session().filename().string() + ").");
 }
 
 void _prior_boot_session_is_preserved_and_only_expired_archives_are_deleted()
@@ -301,7 +328,8 @@ void _prior_boot_session_is_preserved_and_only_expired_archives_are_deleted()
 
 void run_test_stream_lifecycle()
 {
-  _worker_failure_preserves_audio_and_never_retranscribes();
+  _worker_failure_preserves_prefix_when_batch_fails();
+  _snapshot_survives_config_change();
   _completed_worker_uses_existing_delivery();
   _interrupted_session_delivers_instead_of_starting_a_new_recording();
   _backup_pid_allows_normal_stop_when_primary_pid_is_missing();
@@ -311,7 +339,7 @@ void run_test_stream_lifecycle()
   _empty_rolling_result_retains_clean_silence();
   _empty_result_with_warning_retains_audio();
   _warning_delivers_partial_text_but_retains_audio();
-  _punctuation_from_worker_never_reaches_clipboard();
+  _punctuation_from_worker_is_copied_with_warning();
   _uncorroborated_words_are_kept_for_review();
   _unresolved_transcript_is_never_piped();
   _prior_boot_session_is_preserved_and_only_expired_archives_are_deleted();

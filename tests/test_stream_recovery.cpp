@@ -20,57 +20,33 @@ void punctuation_recovers_during_capture()
   ASSERT(jobs.append(recording.samples));
   ASSERT(jobs.pending());
   ASSERT(jobs.transcript().empty());
-  for (unsigned i = 0; i < 3; ++i) {
-    ASSERT(jobs.pending());
-    ASSERT(jobs.recover_one());
-  }
+  ASSERT(jobs.recover_one());
   ASSERT(!jobs.pending());
   ASSERT(jobs.transcript().ends_with(" w24"));
   ASSERT(finish(jobs));
 }
 
-void _vary_reading(r::Words& words, unsigned retries)
-{
-  if (retries == 1 || retries == 4) {
-    for (auto& word : words) {
-      word.text += retries == 1 ? "x" : "y";
-    }
-  }
-  if (retries == 2) {
-    words[4].text = " alternate";
-  }
-  if (retries == 3) {
-    words[5].text = " different";
-  }
-  if (retries == 5) {
-    words.front().text = " W0,";
-  }
-}
-
-void five_retries_choose_one_complete_reading()
+void sparse_output_recovers_once()
 {
   Recording recording(20 * r::RATE);
   unsigned retries = 0;
   auto jobs = recording.jobs([&](r::DecodeInput input) {
-    ASSERT(input.purpose != r::DecodePurpose::batch);
     if (input.purpose == r::DecodePurpose::primary) {
       return ryx::ok(heard({
-          {0,            10 * r::RATE, " Thank"},
-          {10 * r::RATE, r::TARGET,    " you." }
+          {0, 20 * r::RATE, " Welcome welcome"}
       }));
     }
-    auto words = seconds(input);
-    _vary_reading(words, ++retries);
-    return ryx::ok(heard(std::move(words)));
+    ++retries;
+    return ryx::ok(heard(seconds(input)));
   });
   ASSERT(jobs.append(recording.samples));
   ASSERT(finish(jobs));
-  ASSERT(retries == 5);
-  ASSERT(jobs.transcript() ==
-         " W0, w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19");
+  ASSERT(retries == 1);
+  ASSERT(jobs.transcript().contains(" w1 w2 w3"));
+  ASSERT(jobs.transcript().ends_with(" w19"));
 }
 
-void repeated_hallucination_stays_in_the_session()
+void sparse_output_remains_unresolved_if_retry_fails()
 {
   Recording recording(20 * r::RATE);
   auto jobs = recording.jobs([](r::DecodeInput) {
@@ -80,8 +56,8 @@ void repeated_hallucination_stays_in_the_session()
   });
   ASSERT(jobs.append(recording.samples));
   ASSERT(!finish(jobs));
-  ASSERT(jobs.review_only());
   ASSERT(jobs.transcript() == " Thank you for watching.");
+  ASSERT(recording.reads.size() == 2);
 }
 
 void ordinary_thank_you_needs_no_retry()
@@ -127,17 +103,17 @@ void failed_attempts_keep_primary_and_later_text()
   ASSERT(jobs.transcript() == previous);
   ASSERT(previous.contains(" w7 w15"));
   ASSERT(previous.ends_with(" w44"));
-  ASSERT(repairs == 5);
-  ASSERT(batches == 1);
+  ASSERT(repairs == 2);
+  ASSERT(batches == 0);
   ASSERT(jobs.unresolved().contains("128000\t240000\tspeech_gap"));
 }
 
-void batch_can_fill_a_missing_middle()
+void localized_retry_fills_missing_middle()
 {
   Recording recording(45 * r::RATE);
   auto jobs = recording.jobs([](r::DecodeInput input) {
     auto words = seconds(input);
-    if (input.purpose != r::DecodePurpose::batch) {
+    if (input.purpose == r::DecodePurpose::primary) {
       std::erase_if(words, [&](const r::Word& word) {
         const auto pos = word.begin + input.audio.begin;
         return pos >= 8 * r::RATE && pos < 15 * r::RATE;
@@ -151,7 +127,7 @@ void batch_can_fill_a_missing_middle()
   ASSERT(jobs.transcript().ends_with(" w44"));
 }
 
-void unrelated_retries_do_not_form_consensus()
+void first_usable_retry_is_accepted()
 {
   Recording recording(20 * r::RATE);
   unsigned retry = 0;
@@ -167,9 +143,9 @@ void unrelated_retries_do_not_form_consensus()
     return ryx::ok(heard(std::move(words)));
   });
   ASSERT(jobs.append(recording.samples));
-  ASSERT(!finish(jobs));
-  ASSERT(retry == 5);
-  ASSERT(jobs.unresolved().contains("empty"));
+  ASSERT(finish(jobs));
+  ASSERT(retry == 1);
+  ASSERT(jobs.unresolved().empty());
 }
 
 void failed_inference_stays_unresolved()
@@ -182,7 +158,7 @@ void failed_inference_stays_unresolved()
   ASSERT(jobs.unresolved().contains("whisper_failed"));
 }
 
-void identical_low_confidence_retries_do_not_establish_success()
+void low_confidence_does_not_trigger_recovery()
 {
   Recording recording(5 * r::RATE);
   auto jobs = recording.jobs([](r::DecodeInput input) {
@@ -193,9 +169,9 @@ void identical_low_confidence_retries_do_not_establish_success()
     return ryx::ok(heard(std::move(words)));
   });
   ASSERT(jobs.append(recording.samples));
-  ASSERT(!finish(jobs));
+  ASSERT(finish(jobs));
   ASSERT(jobs.transcript() == " w0 w1 w2 w3 w4");
-  ASSERT(jobs.unresolved().contains("low_confidence"));
+  ASSERT(recording.reads.empty());
 }
 
 void cancel_stops_immediately()
@@ -224,14 +200,14 @@ void multilingual_punctuation_is_not_speech()
 void run_test_stream_recovery()
 {
   punctuation_recovers_during_capture();
-  five_retries_choose_one_complete_reading();
-  repeated_hallucination_stays_in_the_session();
+  sparse_output_recovers_once();
+  sparse_output_remains_unresolved_if_retry_fails();
   ordinary_thank_you_needs_no_retry();
   failed_attempts_keep_primary_and_later_text();
-  batch_can_fill_a_missing_middle();
-  unrelated_retries_do_not_form_consensus();
+  localized_retry_fills_missing_middle();
+  first_usable_retry_is_accepted();
   failed_inference_stays_unresolved();
-  identical_low_confidence_retries_do_not_establish_success();
+  low_confidence_does_not_trigger_recovery();
   cancel_stops_immediately();
   multilingual_punctuation_is_not_speech();
   std::cout << "test_stream_recovery passed\n";

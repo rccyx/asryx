@@ -193,7 +193,7 @@ void test_unusable_lock_is_reported()
 }
 
 // an unreliable transcript isn't a failure, the recording is kept for another try
-void test_unreliable_transcript_is_kept_not_delivered()
+void test_unreliable_transcript_is_kept_and_delivered()
 {
   reset_runtime();
   state().transcript_reliable = false;
@@ -201,9 +201,13 @@ void test_unreliable_transcript_is_kept_not_delivered()
 
   toggle_runtime();
 
-  ASSERT(state().clipboard_calls == 0);
-  ASSERT(state().last_notification == "no reliable transcription (recording retained)");
-  ASSERT(read_text(retained_session() / "recording.wav") == "fake wav\n");
+  ASSERT(state().clipboard_calls == 1);
+  ASSERT(state().copied_text == "transcript text");
+  const auto retained = retained_session();
+  ASSERT(state().last_notification ==
+         "unreliable, copied to clipboard (@see " + retained.filename().string() + ").");
+  ASSERT(read_text(retained / "transcript.txt") == "transcript text\n");
+  ASSERT(read_text(retained / "recording.wav") == "fake wav\n");
   assert_lock_released();
 }
 
@@ -247,6 +251,18 @@ void test_cancel_recording()
   assert_lock_released();
 }
 
+void test_cancel_during_clipboard_skips_pipe()
+{
+  reset_runtime();
+  reset_config("cat > " + pipe_output_path().string());
+  write_recording_payload();
+  state().cancel_during_clipboard = true;
+  toggle_runtime();
+  ASSERT(!std::filesystem::exists(pipe_output_path()));
+  ASSERT(state().last_notification == constants::notifications::cancelled);
+  ASSERT(!runtime_payload_exists());
+}
+
 void test_cancel_transcribing()
 {
   reset_runtime();
@@ -257,8 +273,7 @@ void test_cancel_transcribing()
 
   ASSERT(state().stop_calls == 0);
   ASSERT(state().transcribe_calls == 0);
-  ASSERT(state().notification_calls == 1);
-  ASSERT(state().last_notification == std::string(constants::notifications::cancelling));
+  ASSERT(state().notification_calls == 0);
   ASSERT(std::filesystem::exists(cancel_marker_path()));
   ASSERT(std::filesystem::exists(lock_dir()));
   delete_lock();
@@ -278,10 +293,11 @@ void run_test_runtime()
   test_runtime_failure_logs_the_failure_and_keeps_the_session();
   test_recorder_that_wont_stop_fails_the_toggle();
   test_unusable_lock_is_reported();
-  test_unreliable_transcript_is_kept_not_delivered();
+  test_unreliable_transcript_is_kept_and_delivered();
   test_missing_clipboard_keeps_the_transcript();
   test_cancel_recording();
   test_cancel_transcribing();
+  test_cancel_during_clipboard_skips_pipe();
 
   clean_runtime();
   std::cout << "test_runtime passed\n";

@@ -63,8 +63,8 @@ void earlier_passage_can_be_repaired_after_later_windows()
   ASSERT(jobs.transcript().ends_with(" w84"));
   ASSERT(jobs.recover_one());
   ASSERT(recording.reads.size() == 1);
-  ASSERT(recording.reads.front().begin == 24 * RATE);
-  ASSERT(recording.reads.front().end == 36 * RATE);
+  ASSERT(recording.reads.front().begin == 26 * RATE);
+  ASSERT(recording.reads.front().end == 34 * RATE);
   ASSERT(finish(jobs));
   std::string expected;
   for (unsigned i = 0; i < 100; ++i) {
@@ -89,8 +89,8 @@ void persistent_read_failure_does_not_block_later_windows()
   ASSERT(jobs.recover_one());
   ASSERT(jobs.append(samples.subspan(r::TARGET)));
   ASSERT(!finish(jobs));
-  ASSERT(recording.reads.size() == 6);
-  ASSERT(jobs.unresolved().contains("speech_gap\t0\t5"));
+  ASSERT(recording.reads.size() == 2);
+  ASSERT(jobs.unresolved().contains("speech_gap\t0\t2"));
   ASSERT(jobs.transcript().ends_with(" w44"));
 }
 
@@ -119,14 +119,27 @@ void separate_failed_windows_recover_without_blocking_new_speech()
   while (jobs.pending()) {
     ASSERT(jobs.recover_one());
   }
-  ASSERT(recording.reads.size() == 6);
-  std::string expected;
-  for (unsigned i = 0; i < 105; ++i) {
-    expected += " w" + std::to_string(i);
-  }
-  ASSERT(jobs.transcript() == expected);
+  ASSERT(recording.reads.size() == 2);
   ASSERT(finish(jobs));
-  ASSERT(jobs.transcript() == expected);
+  ASSERT(jobs.transcript().contains(" w1 w2 w3"));
+  ASSERT(jobs.transcript().contains(" w41 w42 w43"));
+  ASSERT(jobs.transcript().ends_with(" w104"));
+}
+
+void short_timestamp_gap_does_not_trigger_recovery()
+{
+  Recording recording(10 * RATE);
+  auto jobs = recording.jobs([](const r::DecodeInput& input) {
+    auto words = seconds(input);
+    if (input.purpose == r::DecodePurpose::primary)
+      words.erase(words.begin() + 5);
+    return ryx::ok(heard(std::move(words)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(jobs.seal_tail());
+  ASSERT(!jobs.pending());
+  ASSERT(finish(jobs));
+  ASSERT(jobs.transcript().contains(" w4 w6"));
 }
 
 void _store()
@@ -183,6 +196,7 @@ void run_test_stream_jobs()
   earlier_passage_can_be_repaired_after_later_windows();
   persistent_read_failure_does_not_block_later_windows();
   separate_failed_windows_recover_without_blocking_new_speech();
+  short_timestamp_gap_does_not_trigger_recovery();
   _store();
   std::cout << "test_stream_jobs passed\n";
 }

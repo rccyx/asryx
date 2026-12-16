@@ -75,12 +75,15 @@ ryx::Result<std::vector<std::string>, std::string> clipboard_command()
 }
 
 ryx::Result<platform::ExitStatus, std::error_code>
-copy_to_clipboard(const std::vector<std::string>& command, const std::string& text)
+copy_to_clipboard(const std::vector<std::string>& command, const std::string& text,
+                  const std::string& cancel_marker)
 {
   (void)command;
   auto& state = runtime_test::state();
   ++state.clipboard_calls;
   state.copied_text = text;
+  if (state.cancel_during_clipboard)
+    runtime_test::write_text(cancel_marker, "");
   return ryx::ok(platform::ExitStatus{.code = state.clipboard_result ? 0 : 1, .signal = 0});
 }
 

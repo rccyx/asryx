@@ -49,11 +49,11 @@ void corrupt_word_timings_keep_segment_text()
     return ryx::ok(heard({}));
   });
   ASSERT(jobs.append(recording.samples));
-  ASSERT(!finish(jobs));
+  ASSERT(finish(jobs));
   ASSERT(jobs.transcript() == " original text survives");
 }
 
-void suspicious_repetition_stays_repairable()
+void intentional_repetition_is_preserved()
 {
   Recording recording(20 * r::RATE);
   auto jobs = recording.jobs([](r::DecodeInput input) {
@@ -64,8 +64,8 @@ void suspicious_repetition_stays_repairable()
     return ryx::ok(heard(std::move(words)));
   });
   ASSERT(jobs.append(recording.samples));
-  ASSERT(!finish(jobs));
-  ASSERT(jobs.unresolved().contains("repetition"));
+  ASSERT(finish(jobs));
+  ASSERT(jobs.unresolved().empty());
   ASSERT(engine::transcription::vad::content_units(jobs.transcript()) == 20);
 }
 
@@ -95,7 +95,7 @@ void run_test_stream_coverage()
   valid_short_word_passes_once();
   missing_tail_remains_visible_after_failed_recovery();
   corrupt_word_timings_keep_segment_text();
-  suspicious_repetition_stays_repairable();
+  intentional_repetition_is_preserved();
   vad_consumes_each_sample_once_independent_of_window_overlap();
   std::cout << "test_stream_coverage passed\n";
 }
