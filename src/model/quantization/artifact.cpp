@@ -45,7 +45,7 @@ std::string quantized_model_name(const ModelArtifact& artifact)
   return artifact.family + "-" + artifact.quant;
 }
 
-yx::Result<ModelArtifact> parse_quantized_model(const std::string& name)
+std::optional<ModelArtifact> parse_quantized_model(const std::string& name)
 {
   for (const auto& quant : supported_quant_types()) {
     const std::string suffix = "-" + quant;
@@ -55,13 +55,13 @@ yx::Result<ModelArtifact> parse_quantized_model(const std::string& name)
 
     const std::string family = name.substr(0, name.size() - suffix.size());
     if (!is_supported_full_model(family)) {
-      return yx::fail("unsupported model size: " + name);
+      return std::nullopt;
     }
 
-    return yx::ok(ModelArtifact{.family = family, .quant = quant});
+    return ModelArtifact{.family = family, .quant = quant};
   }
 
-  return yx::fail("unsupported model size: " + name);
+  return std::nullopt;
 }
 
 } // namespace model::artifact

@@ -1,6 +1,6 @@
 #include "config/config.hpp"
 #include "constants/constants.hpp"
-#include "error.hpp"
+#include "model/commands.hpp"
 #include "model/model.hpp"
 #include "model/store.hpp"
 #include "platform/fs.hpp"
@@ -14,14 +14,13 @@
 #include <libassert/assert.hpp>
 #include <sstream>
 #include <string>
+#include <variant>
 
 namespace {
 
 std::filesystem::path _model_path(const std::string& name)
 {
-  const auto path = model::get_model_path(name);
-  ASSERT(path.has_value());
-  return {*path};
+  return model::get_model_path(name);
 }
 
 std::filesystem::path _model_tmp_path(const std::string& name)
@@ -32,30 +31,19 @@ std::filesystem::path _model_tmp_path(const std::string& name)
 
 std::filesystem::path _quantizer_marker_path()
 {
-  const auto path = model::store::model_dir();
-  ASSERT(path.has_value());
-  return *path / ".quantizer.marker";
+  return model::store::model_dir() / ".quantizer.marker";
 }
 
 void _delete_if_exists(const std::filesystem::path& path)
 {
-  yx::ignore_failure(platform::safe_delete_file(path));
-}
-
-void _delete_quantizer()
-{
-  const auto path = model::store::whisper_model_quantizer();
-  ASSERT(path.has_value());
-  _delete_if_exists(*path);
+  ASSERT(platform::safe_delete_file(path).has_value());
 }
 
 void _write_quantizer(bool succeeds)
 {
   const auto path = model::store::whisper_model_quantizer();
-  ASSERT(path.has_value());
-
-  std::filesystem::create_directories(path->parent_path());
-  std::ofstream file(*path);
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream file(path);
   file << "#!/bin/sh\n"
        << R"(printf '%s %s %s\n' "$1" "$2" "$3" > ')" << _quantizer_marker_path().string() << "'\n";
 
@@ -67,8 +55,15 @@ void _write_quantizer(bool succeeds)
   }
 
   file.close();
-  std::filesystem::permissions(*path, std::filesystem::perms::owner_exec,
+  std::filesystem::permissions(path, std::filesystem::perms::owner_exec,
                                std::filesystem::perm_options::add);
+}
+
+config::Config _config()
+{
+  auto loaded = config::load_config();
+  ASSERT(loaded.has_value());
+  return *loaded;
 }
 
 std::string _captured_model_list()
@@ -108,190 +103,135 @@ void _test_model_catalog()
   ASSERT(std::find(quant_types.begin(), quant_types.end(), std::string("8")) == quant_types.end());
 }
 
-std::string _test_missing_default_model()
+std::filesystem::path _test_missing_default_model()
 {
-  const auto default_model_path =
-      model::get_model_path(std::string(constants::config::default_model));
-  ASSERT(default_model_path.has_value());
-  const std::string& path = *default_model_path;
+  const auto path = model::get_model_path(std::string(constants::config::default_model));
   ASSERT(!path.empty());
+  ASSERT(!model::get_vad_model_path().empty());
+  ASSERT(!model::is_vad_model_installed());
 
-  const auto vad_model_path = model::get_vad_model_path();
-  ASSERT(vad_model_path.has_value());
-  ASSERT(!vad_model_path->empty());
-
-  const auto vad_installed = model::is_vad_model_installed();
-  ASSERT(vad_installed.has_value());
-  ASSERT(!*vad_installed);
-
-  const auto missing_vad = model::validate_vad_model();
+  const auto missing_vad = model::installed_vad_model();
   ASSERT(!missing_vad.has_value());
-  ASSERT(missing_vad.error().message == "VAD model is not installed: " + *vad_model_path);
+  ASSERT(missing_vad.error() == model::get_vad_model_path());
 
-  const auto default_model_installed =
-      model::is_model_installed(std::string(constants::config::default_model));
-  ASSERT(default_model_installed.has_value());
-  ASSERT(!*default_model_installed);
-
-  const auto missing_model = model::use_model(std::string(constants::config::default_model));
-  ASSERT(!missing_model.has_value());
-  ASSERT(missing_model.error().message ==
-         "model 'base.en' is not installed. Install it with: asryx --model install base.en");
-
-  return *default_model_path;
+  ASSERT(!model::is_model_installed(std::string(constants::config::default_model)));
+  ASSERT(tag_from(model::use_model(std::string(constants::config::default_model))) ==
+         "ModelNotInstalled");
+  return path;
 }
 
 void _test_language_selection()
 {
   model_store::write_model(std::string(constants::config::default_model));
-  ASSERT(model::use_model(std::string(constants::config::default_model)).has_value());
-  ASSERT(model::use_language(std::string(constants::config::english_language)).has_value());
+  ASSERT(tag_from(model::use_model(std::string(constants::config::default_model))).empty());
+  ASSERT(tag_from(model::use_language(std::string(constants::config::english_language))).empty());
 
-  auto loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  auto cfg = *loaded_config;
+  auto cfg = _config();
   ASSERT(cfg.model == std::string(constants::config::default_model));
   ASSERT(cfg.language == std::string(constants::config::english_language));
+  ASSERT(model::transcription_language(cfg) == constants::config::english_language);
 
-  auto language = model::transcription_language_for(cfg);
-  ASSERT(language.has_value());
-  ASSERT(*language == std::string(constants::config::english_language));
+  // the failure keeps the value it refused, and nothing is saved
+  const auto invalid_language = outcome_of(model::use_language("jrnfejfef"));
+  ASSERT(tag_of(invalid_language) == "LanguageUnsupported");
+  ASSERT(_config().language == std::string(constants::config::english_language));
 
-  const auto invalid_language = model::use_language("jrnfejfef");
-  ASSERT(!invalid_language.has_value());
-  ASSERT(invalid_language.error().message == "unsupported language: jrnfejfef");
-
-  loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  cfg = *loaded_config;
-  ASSERT(cfg.language == std::string(constants::config::english_language));
-
-  const auto english_only_language = model::use_language("fr");
-  ASSERT(!english_only_language.has_value());
-  ASSERT(english_only_language.error().message ==
-         "active model base.en is English-only; use a multilingual model for fr");
-
-  loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  cfg = *loaded_config;
-  ASSERT(cfg.language == std::string(constants::config::english_language));
+  ASSERT(tag_from(model::use_language("fr")) == "LanguageNeedsMultilingual");
+  ASSERT(_config().language == std::string(constants::config::english_language));
 
   model_store::write_model("base");
-  ASSERT(model::use_model("base").has_value());
-  ASSERT(model::use_language("fr").has_value());
+  ASSERT(tag_from(model::use_model("base")).empty());
+  ASSERT(tag_from(model::use_language("fr")).empty());
 
-  loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  cfg = *loaded_config;
+  cfg = _config();
+  ASSERT(cfg.model == std::string("base"));
+  ASSERT(cfg.language == std::string("fr"));
+  ASSERT(model::transcription_language(cfg) == "fr");
+
+  ASSERT(tag_from(model::use_model(std::string(constants::config::default_model))) ==
+         "LanguageNeedsMultilingual");
+  cfg = _config();
   ASSERT(cfg.model == std::string("base"));
   ASSERT(cfg.language == std::string("fr"));
 
-  language = model::transcription_language_for(cfg);
-  ASSERT(language.has_value());
-  ASSERT(*language == std::string("fr"));
-
-  const auto english_only_model = model::use_model(std::string(constants::config::default_model));
-  ASSERT(!english_only_model.has_value());
-  ASSERT(english_only_model.error().message ==
-         "active model base.en is English-only; use a multilingual model for fr");
-
-  loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  cfg = *loaded_config;
-  ASSERT(cfg.model == std::string("base"));
-  ASSERT(cfg.language == std::string("fr"));
-
-  ASSERT(model::use_language(std::string(constants::config::auto_language)).has_value());
+  ASSERT(tag_from(model::use_language(std::string(constants::config::auto_language))).empty());
 }
 
 void _test_model_quantization()
 {
-  _delete_quantizer();
-  const auto missing_quantizer = model::quantize_model("base", "q5_0");
-  ASSERT(!missing_quantizer.has_value());
-  ASSERT(
-      missing_quantizer.error().message.starts_with("failed to quantize base as q5_0: "
-                                                    "missing whisper.cpp quantizer: "));
+  _delete_if_exists(model::store::whisper_model_quantizer());
+  ASSERT(tag_from(model::quantize_model("base", "q5_0")) == "QuantizerMissing");
   ASSERT(!std::filesystem::exists(_model_path("base-q5_0")));
 
-  const auto invalid_quant = model::quantize_model("base", "banana");
-  ASSERT(!invalid_quant.has_value());
-  ASSERT(invalid_quant.error().message ==
-         "unsupported quant type: banana\nsupported quant types: q4_0, q4_1, q5_0, q5_1, "
-         "q8_0, q2_k, q3_k, q4_k, q5_k, q6_k");
+  ASSERT(tag_from(model::quantize_model("base", "banana")) == "QuantUnsupported");
+  ASSERT(tag_from(model::quantize_model("base", "8")) == "QuantUnsupported");
+  ASSERT(tag_from(model::quantize_model("small", "q5_0")) == "ModelNotInstalled");
 
-  const auto numeric_quant = model::quantize_model("base", "8");
-  ASSERT(!numeric_quant.has_value());
-  ASSERT(numeric_quant.error().message.starts_with("unsupported quant type: 8"));
-
-  const auto missing_source = model::quantize_model("small", "q5_0");
-  ASSERT(!missing_source.has_value());
-  ASSERT(missing_source.error().message ==
-         "model 'small' is not installed. Install it with: asryx --model install small");
-
+  // a quantizer that exits nonzero is a rejection, and its staged output is discarded
   _write_quantizer(false);
-  const auto failed_quantizer = model::quantize_model("base", "q5_0");
-  ASSERT(!failed_quantizer.has_value());
-  ASSERT(failed_quantizer.error().message ==
-         "failed to quantize base as q5_0: failed to quantize model");
+  const auto failed_quantizer = outcome_of(model::quantize_model("base", "q5_0"));
+  ASSERT(tag_of(failed_quantizer) == "QuantizeRejected");
+  std::visit(
+      [](const auto& failure) {
+        if constexpr (requires { failure.cause.code; }) {
+          ASSERT(failure.cause.code == 17);
+        }
+      },
+      failed_quantizer.error());
   ASSERT(!std::filesystem::exists(_model_path("base-q5_0")));
   ASSERT(!std::filesystem::exists(_model_tmp_path("base-q5_0")));
 
   _delete_if_exists(_quantizer_marker_path());
   _write_quantizer(true);
-  ASSERT(model::quantize_model("base", "q5_0").has_value());
+  ASSERT(tag_from(model::quantize_model("base", "q5_0")).empty());
   ASSERT(std::filesystem::exists(_model_path("base-q5_0")));
   ASSERT(!std::filesystem::exists(_model_tmp_path("base-q5_0")));
   ASSERT(std::filesystem::exists(_quantizer_marker_path()));
 
+  // an existing quantized model isn't rebuilt
   _delete_if_exists(_quantizer_marker_path());
-  ASSERT(model::quantize_model("base", "q5_0").has_value());
+  ASSERT(tag_from(model::quantize_model("base", "q5_0")).empty());
   ASSERT(!std::filesystem::exists(_quantizer_marker_path()));
 
-  const std::string listed_models = _captured_model_list();
-  _assert_contains(listed_models, "base-q5_0 (installed)");
+  _assert_contains(_captured_model_list(), "base-q5_0 (installed)");
 
-  ASSERT(model::use_model("base-q5_0").has_value());
-  ASSERT(model::use_language("fr").has_value());
+  ASSERT(tag_from(model::use_model("base-q5_0")).empty());
+  ASSERT(tag_from(model::use_language("fr")).empty());
 
   model_store::write_model(std::string(constants::config::default_model));
-  ASSERT(model::quantize_model(std::string(constants::config::default_model), "q5_1").has_value());
-  const auto english_quantized_model =
-      model::use_model(std::string(constants::config::default_model) + "-q5_1");
-  ASSERT(!english_quantized_model.has_value());
-  ASSERT(english_quantized_model.error().message ==
-         "active model base.en-q5_1 is English-only; use a multilingual model for fr");
+  ASSERT(tag_from(model::quantize_model(std::string(constants::config::default_model), "q5_1"))
+             .empty());
+  ASSERT(tag_from(model::use_model(std::string(constants::config::default_model) + "-q5_1")) ==
+         "LanguageNeedsMultilingual");
+  ASSERT(model::transcription_language(_config()) == "fr");
 
-  auto loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  const auto& cfg = *loaded_config;
-  auto language = model::transcription_language_for(cfg);
-  ASSERT(language.has_value());
-  ASSERT(*language == std::string("fr"));
+  ASSERT(tag_from(model::use_language(std::string(constants::config::auto_language))).empty());
+  ASSERT(tag_from(model::use_model(std::string(constants::config::default_model))).empty());
+  ASSERT(tag_from(model::quantize_model("base", "q5_1")).empty());
+  ASSERT(tag_from(model::use_model(std::string(constants::config::default_model))).empty());
+}
 
-  ASSERT(model::use_language(std::string(constants::config::auto_language)).has_value());
-  ASSERT(model::use_model(std::string(constants::config::default_model)).has_value());
-  ASSERT(model::quantize_model("base", "q5_1").has_value());
-  ASSERT(model::use_model(std::string(constants::config::default_model)).has_value());
-
-  ASSERT(model::uninstall_model("base-q5_0").has_value());
+void _test_quantized_uninstall()
+{
+  const auto removed = outcome_of(model::uninstall_model("base-q5_0"));
+  ASSERT(removed.has_value() && *removed);
   ASSERT(!std::filesystem::exists(_model_path("base-q5_0")));
   ASSERT(std::filesystem::exists(_model_path("base")));
 
-  ASSERT(model::uninstall_model("base").has_value());
+  ASSERT(tag_from(model::uninstall_model("base")).empty());
   ASSERT(!std::filesystem::exists(_model_path("base")));
   ASSERT(std::filesystem::exists(_model_path("base-q5_1")));
+
+  const auto absent = outcome_of(model::uninstall_model("base"));
+  ASSERT(absent.has_value() && !*absent);
 }
 
-void _test_active_model_uninstall(const std::string& path)
+void _test_active_model_uninstall(const std::filesystem::path& path)
 {
-  const auto active_uninstall =
-      model::uninstall_model(std::string(constants::config::default_model));
-  ASSERT(!active_uninstall.has_value());
-  ASSERT(active_uninstall.error().message ==
-         "cannot uninstall active model 'base.en'; switch models first with: asryx --model use "
-         "<other>");
+  ASSERT(tag_from(model::uninstall_model(std::string(constants::config::default_model))) ==
+         "ModelActive");
   ASSERT(std::filesystem::exists(path));
+  ASSERT(tag_from(model::uninstall_model("not-a-model")) == "ModelUnsupported");
 }
 
 } // namespace
@@ -299,9 +239,10 @@ void _test_active_model_uninstall(const std::string& path)
 void run_test_model()
 {
   _test_model_catalog();
-  const std::string path = _test_missing_default_model();
+  const auto path = _test_missing_default_model();
   _test_language_selection();
   _test_model_quantization();
+  _test_quantized_uninstall();
   _test_active_model_uninstall(path);
 
   std::cout << "test_model passed\n";

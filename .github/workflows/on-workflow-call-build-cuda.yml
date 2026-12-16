@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   run:
-    name: x86_64
+    name: cuda (x86_64, cuda-12.8, sm_75, c++23, Release)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 

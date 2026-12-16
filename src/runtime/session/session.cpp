@@ -3,16 +3,20 @@
 #include "constants/constants.hpp"
 #include "platform/fs.hpp"
 #include "platform/process.hpp"
+#include "platform/result.hpp"
+#include "runtime/session/storage.hpp"
+#include "runtime/stream/stream.hpp"
 
-#include <array>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <thread>
 #include <unistd.h>
@@ -22,9 +26,39 @@ namespace runtime::session {
 
 namespace {
 
+class SessionLock final
+{
+private:
+  int _fd = -1;
+
+public:
+  [[nodiscard]] bool held() const
+  {
+    return _fd >= 0;
+  }
+
+  void hold(int fd)
+  {
+    _fd = fd;
+  }
+
+  void release()
+  {
+    if (held()) {
+      close(std::exchange(_fd, -1));
+    }
+  }
+};
+
+SessionLock& _session_lock()
+{
+  static SessionLock lock;
+  return lock;
+}
+
 std::filesystem::path _lock_dir_path(const std::filesystem::path& runtime_dir)
 {
-  return runtime_dir / std::string(constants::runtime::lock_dir_name);
+  return runtime_dir.parent_path() / std::string(constants::runtime::lock_dir_name);
 }
 
 std::filesystem::path _state_path(const std::filesystem::path& runtime_dir)
@@ -32,61 +66,15 @@ std::filesystem::path _state_path(const std::filesystem::path& runtime_dir)
   return runtime_dir / std::string(constants::runtime::state_file);
 }
 
-std::optional<pid_t> _read_pid_file(const std::filesystem::path& path)
-{
-  std::ifstream file(path);
-  pid_t pid = 0;
-  if (file >> pid) {
-    return pid;
-  }
-
-  return std::nullopt;
-}
-
-yx::Result<void> _create_directory(const std::filesystem::path& path)
-{
-  std::error_code error;
-  std::filesystem::create_directories(path, error);
-  if (error) {
-    return yx::fail("failed to create runtime directory: " + error.message());
-  }
-
-  return yx::ok();
-}
-
-yx::Result<void> _write_text_file(const std::filesystem::path& path, const std::string& content)
-{
-  std::ofstream file(path);
-  if (!file.is_open()) {
-    return yx::fail("failed to open file for writing: " + path.string());
-  }
-  file << content;
-  if (!file) {
-    return yx::fail("failed to write file: " + path.string());
-  }
-  file.flush();
-  if (!file) {
-    return yx::fail("failed to flush file: " + path.string());
-  }
-  file.close();
-  if (!file) {
-    return yx::fail("failed to close file: " + path.string());
-  }
-  return yx::ok();
-}
-
-yx::Result<void> _write_pid(const std::filesystem::path& lock_dir)
-{
-  return _write_text_file(lock_dir / std::string(constants::runtime::pid_file_name),
-                          std::to_string(getpid()) + "\n");
-}
-
 bool _has_live_lock(const std::filesystem::path& runtime_dir)
 {
-  const auto pid_file =
-      _lock_dir_path(runtime_dir) / std::string(constants::runtime::pid_file_name);
-  const auto maybe_pid = _read_pid_file(pid_file);
-  return maybe_pid.has_value() && platform::is_process_running(*maybe_pid);
+  const int fd = open(_lock_dir_path(runtime_dir).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    return false;
+  }
+  const bool held = flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+  close(fd);
+  return held;
 }
 
 std::string _read_text_file(const std::filesystem::path& path)
@@ -149,104 +137,91 @@ std::filesystem::path recorder_pid_path(const std::filesystem::path& runtime_dir
   return runtime_dir / std::string(constants::runtime::recorder_pid_file);
 }
 
-yx::Result<bool> acquire_lock(const std::filesystem::path& runtime_dir)
+namespace {
+ryx::Result<bool, std::error_code> _try_lock(int fd)
 {
-  const auto runtime_created = _create_directory(runtime_dir);
-  if (!runtime_created) {
-    return yx::fail(runtime_created.error());
+  if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+    _session_lock().hold(fd);
+    return ryx::ok(true);
   }
-  const auto lock_dir = _lock_dir_path(runtime_dir);
-
-  std::error_code ec;
-  if (std::filesystem::create_directory(lock_dir, ec)) {
-    return _write_pid(lock_dir).transform([] { return true; });
+  const int error = errno;
+  close(fd);
+  if (error == EWOULDBLOCK) {
+    return ryx::ok(false);
   }
+  return ryx::err(std::error_code(error, std::system_category()));
+}
+} // namespace
 
-  if (ec && ec != std::errc::file_exists) {
-    return yx::fail("failed to create lock directory: " + ec.message());
-  }
-
-  const auto maybe_pid = _read_pid_file(lock_dir / std::string(constants::runtime::pid_file_name));
-  if (!maybe_pid.has_value() || !platform::is_process_running(*maybe_pid)) {
-    const auto deleted = platform::safe_delete_directory(lock_dir);
-    if (!deleted) {
-      return yx::fail(deleted.error());
-    }
-
-    ec.clear();
-    if (std::filesystem::create_directory(lock_dir, ec)) {
-      return _write_pid(lock_dir).transform([] { return true; });
-    }
-
-    if (ec && ec != std::errc::file_exists) {
-      return yx::fail("failed to create lock directory: " + ec.message());
-    }
-  }
-
-  return yx::ok(false);
+ryx::Result<bool, std::error_code> acquire_lock(const std::filesystem::path& runtime_dir)
+{
+  // the state root is private to the user, so its parents may be shared but it isn't
+  const auto root = runtime_dir.parent_path().parent_path();
+  return platform::create_directories(root.parent_path())
+      .and_then([&root]() -> ryx::Result<void, std::error_code> {
+        if (::mkdir(root.c_str(), 0700) != 0 && errno != EEXIST) {
+          return ryx::err(std::error_code(errno, std::system_category()));
+        }
+        return ryx::ok();
+      })
+      .and_then([&runtime_dir] { return platform::create_directories(runtime_dir.parent_path()); })
+      .and_then([&]() -> ryx::Result<bool, std::error_code> {
+        if (_session_lock().held()) {
+          return ryx::ok(false);
+        }
+        const auto path = _lock_dir_path(runtime_dir);
+        return platform::sys(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600))
+            .and_then(_try_lock);
+      });
 }
 
-yx::Result<void> release_lock(const std::filesystem::path& runtime_dir)
+void release_lock()
 {
-  return platform::safe_delete_directory(_lock_dir_path(runtime_dir));
+  _session_lock().release();
 }
 
 std::optional<pid_t> live_recorder_pid(const std::filesystem::path& runtime_dir)
 {
-  const auto pid = _read_pid_file(recorder_pid_path(runtime_dir));
-  if (pid.has_value() && platform::is_process_running(*pid)) {
-    return pid;
-  }
-
-  return std::nullopt;
+  std::ifstream file(recorder_pid_path(runtime_dir));
+  return platform::read_live_process(file);
 }
 
-yx::Result<void> write_recorder_pid(const std::filesystem::path& runtime_dir, pid_t pid)
+ryx::Result<void, std::error_code> write_recorder_pid(const std::filesystem::path& runtime_dir,
+                                                      pid_t pid)
 {
-  const auto runtime_created = _create_directory(runtime_dir);
-  if (!runtime_created) {
-    return yx::fail(runtime_created.error());
-  }
-  return _write_text_file(recorder_pid_path(runtime_dir), std::to_string(pid) + "\n");
+  return platform::process_identity(pid).and_then([&runtime_dir](const std::string& identity) {
+    return platform::write_file(recorder_pid_path(runtime_dir), identity + "\n");
+  });
 }
 
-yx::Result<void> clean_payload(const std::filesystem::path& runtime_dir)
+ryx::Result<void, std::error_code> clean_payload(const std::filesystem::path& runtime_dir)
 {
-  using PathBuilder = std::filesystem::path (*)(const std::filesystem::path&);
-
-  static constexpr std::array<PathBuilder, 5> targets = {
-      recorder_pid_path, recorder_wav_path, recorder_error_path, cancel_marker_path, _state_path};
-
-  for (const auto& build_path : targets) {
-    const auto deleted = platform::safe_delete_file(build_path(runtime_dir));
-    if (!deleted) {
-      return yx::fail(deleted.error());
-    }
-  }
-
-  return yx::ok();
+  return stream::cancel_worker(runtime_dir).and_then([&runtime_dir] {
+    return platform::safe_delete_directory(runtime_dir);
+  });
 }
 
-yx::Result<void> write_state(const std::filesystem::path& runtime_dir, const std::string& state)
+ryx::Result<void, std::error_code> write_state(const std::filesystem::path& runtime_dir,
+                                               std::string_view state)
 {
-  const auto runtime_created = _create_directory(runtime_dir);
-  if (!runtime_created) {
-    return yx::fail(runtime_created.error());
-  }
-
-  return _write_text_file(_state_path(runtime_dir), state + "\n");
+  return platform::create_directories(runtime_dir).and_then([&] {
+    return platform::write_file(_state_path(runtime_dir), std::string(state) + "\n");
+  });
 }
 
 std::string status_for(const std::filesystem::path& runtime_dir)
 {
-  const auto state = _read_state(runtime_dir);
-
-  if (live_recorder_pid(runtime_dir).has_value()) {
-    return std::string(constants::runtime::recording_state);
+  if (!current_boot(runtime_dir)) {
+    return std::string(constants::runtime::idle_state);
   }
+  const auto state = _read_state(runtime_dir);
 
   if (state == constants::runtime::transcribing_state && _has_live_lock(runtime_dir)) {
     return std::string(constants::runtime::transcribing_state);
+  }
+
+  if (stream::active(runtime_dir) || live_recorder_pid(runtime_dir).has_value()) {
+    return std::string(constants::runtime::recording_state);
   }
 
   return std::string(constants::runtime::idle_state);
@@ -265,34 +240,18 @@ bool wait_for_idle(const std::filesystem::path& runtime_dir)
   return status_for(runtime_dir) == constants::runtime::idle_state;
 }
 
-yx::Result<bool> create_cancel_marker(const std::filesystem::path& runtime_dir)
+ryx::Result<bool, std::error_code> create_cancel_marker(const std::filesystem::path& runtime_dir)
 {
-  const auto runtime_created = _create_directory(runtime_dir);
-  if (!runtime_created) {
-    return yx::fail(runtime_created.error());
-  }
-
   const auto marker_path = cancel_marker_path(runtime_dir);
   const int fd = open(marker_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd == -1) {
-    if (errno == EEXIST) {
-      return yx::ok(false);
-    }
-
-    return yx::fail("failed to create cancel marker: " + marker_path.string());
+  if (fd == -1 && (errno == EEXIST || errno == ENOENT)) {
+    return ryx::ok(false);
   }
-
-  const int close_status = close(fd);
-  if (close_status == -1) {
-    const auto deleted = platform::safe_delete_file(marker_path);
-    if (!deleted) {
-      return yx::fail(deleted.error());
-    }
-
-    return yx::fail("failed to close cancel marker: " + std::string(std::strerror(errno)));
-  }
-
-  return yx::ok(true);
+  // the marker's existence is the whole signal, so nothing written means nothing to flush
+  return platform::sys(fd).transform([](int created) {
+    close(created);
+    return true;
+  });
 }
 
 bool cancel_requested(const std::filesystem::path& runtime_dir)
@@ -319,21 +278,13 @@ std::string recorder_error_text(const std::filesystem::path& runtime_dir)
   return trim(_read_text_file(recorder_error_path(runtime_dir)));
 }
 
-yx::Result<std::filesystem::path> write_log(const std::filesystem::path& runtime_dir,
-                                            const std::string& content)
+ryx::Result<std::filesystem::path, std::error_code>
+write_log(const std::filesystem::path& runtime_dir, const std::string& content)
 {
-  const auto runtime_created = _create_directory(runtime_dir);
-  if (!runtime_created) {
-    return yx::fail(runtime_created.error());
-  }
-
   auto path = runtime_dir / std::string(constants::runtime::error_log_file);
-  const auto written = _write_text_file(path, content);
-  if (!written) {
-    return yx::fail(written.error());
-  }
-
-  return yx::ok(std::move(path));
+  return platform::create_directories(runtime_dir)
+      .and_then([&] { return platform::write_file(path, content); })
+      .transform([&path] { return path; });
 }
 
 } // namespace runtime::session

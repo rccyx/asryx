@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   lint:
+    name: (clang-tidy-21 / cppcheck / project checks)
     runs-on: ubuntu-24.04
     steps:
       - name: checkout

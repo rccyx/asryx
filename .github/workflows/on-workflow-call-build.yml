@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.arch }}
+    name: cpu (${{ matrix.arch }}, clang-21, c++23, Release)
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false

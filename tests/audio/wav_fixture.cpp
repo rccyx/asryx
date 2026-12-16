@@ -1,7 +1,6 @@
 #include "tests/audio/wav_fixture.hpp"
 
 #include "engine/audio/audio.hpp"
-#include "error.hpp"
 #include "platform/fs.hpp"
 
 #include <algorithm>
@@ -9,6 +8,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <libassert/assert.hpp>
+#include <ryx/ryx.hpp>
 
 namespace audio_test {
 
@@ -37,9 +38,12 @@ struct U32Write
   std::uint32_t value = 0;
 };
 
+// inside asryx's own state, so the safe delete is allowed to clean it up
 std::filesystem::path _wav_path()
 {
-  return std::filesystem::absolute("./.asryx-test-audio-sample.wav");
+  const auto dir = platform::get_runtime_directory().parent_path();
+  std::filesystem::create_directories(dir);
+  return dir / "audio-sample.wav";
 }
 
 void _append_fourcc(std::vector<std::uint8_t>& bytes, const Fourcc& id)
@@ -76,15 +80,6 @@ void _append_chunk(std::vector<std::uint8_t>& bytes, const WavChunk& chunk)
 
   if (chunk.data.size() % 2U != 0) {
     bytes.push_back(0);
-  }
-}
-
-void _write_bytes(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes)
-{
-  std::ofstream file(path, std::ios::binary);
-
-  for (const std::uint8_t byte : bytes) {
-    file.put(static_cast<char>(byte));
   }
 }
 
@@ -226,12 +221,22 @@ void write_riff_size(std::vector<std::uint8_t>& bytes, std::uint32_t value)
   bytes[write.offset + 3] = static_cast<std::uint8_t>((write.value >> 24U) & 0xFFU);
 }
 
-yx::Result<std::vector<float>> read_samples(const std::vector<std::uint8_t>& bytes)
+void write_bytes(std::ostream& out, std::span<const std::uint8_t> bytes)
+{
+  for (const auto byte : bytes) {
+    out.put(static_cast<char>(byte));
+  }
+}
+
+Samples read_samples(const std::vector<std::uint8_t>& bytes)
 {
   const auto path = _wav_path();
-  _write_bytes(path, bytes);
-  const auto samples = engine::audio::read_pcm16_wav(path.string());
-  yx::ignore_failure(platform::safe_delete_file(path));
+  {
+    std::ofstream out(path, std::ios::binary);
+    write_bytes(out, bytes);
+  }
+  Samples samples = engine::audio::read_pcm16_wav(path.string());
+  ASSERT(platform::safe_delete_file(path).has_value());
   return samples;
 }
 

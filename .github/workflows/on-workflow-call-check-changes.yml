@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   detect:
+    name: (detect non-docs)
     runs-on: ubuntu-24.04
     outputs:
       non_docs: ${{ steps.detect.outputs.non_docs }}

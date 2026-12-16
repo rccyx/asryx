@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   sanitizers:
+    name: clang-21 (x86_64, ASan / UBSan)
     runs-on: ubuntu-24.04
     steps:
       - name: checkout

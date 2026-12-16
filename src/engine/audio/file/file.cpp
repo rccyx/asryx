@@ -1,7 +1,7 @@
 #include "engine/audio/file/file.hpp"
 
-#include <cerrno>
-#include <cstring>
+#include "platform/result.hpp"
+
 #include <fcntl.h>
 #include <limits>
 #include <sys/stat.h>
@@ -10,93 +10,46 @@
 
 namespace engine::audio {
 
-namespace {
-
-yx::Result<void> _close_file(int fd, const std::string& path)
+ryx::Result<int, std::error_code> open_wav(const std::string& path)
 {
-  if (close(fd) == -1) {
-    return yx::fail("failed to close wav file: " + path + ": " + std::strerror(errno));
-  }
-
-  return yx::ok();
+  return platform::sys(open(path.c_str(), O_RDONLY | O_CLOEXEC));
 }
 
-yx::Result<void> _read_full(int fd, std::vector<std::uint8_t>& bytes, const std::string& path)
+ryx::Result<off_t, std::error_code> wav_size(int fd)
 {
-  std::uint8_t* cursor = bytes.data();
-  size_t remaining = bytes.size();
-
-  while (remaining > 0) {
-    const ssize_t count = read(fd, cursor, remaining);
-    if (count == -1) {
-      if (errno == EINTR) {
-        continue;
-      }
-
-      return yx::fail("failed to read wav file: " + path + ": " + std::strerror(errno));
-    }
-
-    if (count == 0) {
-      return yx::fail("failed to read complete wav file: " + path);
-    }
-
-    cursor += static_cast<size_t>(count);
-    remaining -= static_cast<size_t>(count);
-  }
-
-  return yx::ok();
-}
-
-} // namespace
-
-yx::Result<std::vector<std::uint8_t>> read_audio_file(const std::string& path)
-{
-  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd == -1) {
-    return yx::fail("failed to open wav file: " + path + ": " + std::strerror(errno));
-  }
-
   struct stat status{};
-  if (fstat(fd, &status) == -1) {
-    const std::string error = std::strerror(errno);
-    const auto closed = _close_file(fd, path);
-    if (!closed) {
-      return yx::fail(closed.error());
-    }
+  return platform::sys(fstat(fd, &status)).transform([&status](int) { return status.st_size; });
+}
 
-    return yx::fail("failed to determine wav file size: " + path + ": " + error);
-  }
+ryx::Result<std::size_t, std::error_code> validate_wav_size(off_t size)
+{
+  if (!std::in_range<std::size_t>(size) || size > std::numeric_limits<ssize_t>::max())
+    return ryx::err(std::make_error_code(std::errc::file_too_large));
+  if (size == 0)
+    return ryx::err(std::make_error_code(std::errc::illegal_byte_sequence));
+  return ryx::ok(static_cast<std::size_t>(size));
+}
 
-  if (status.st_size < 0) {
-    yx::ignore_failure(_close_file(fd, path));
-    return yx::fail("failed to determine wav file size: " + path);
-  }
-
-  const auto unsigned_size = static_cast<std::uintmax_t>(status.st_size);
-  const auto max_stream_size = static_cast<std::uintmax_t>(std::numeric_limits<ssize_t>::max());
-  if (unsigned_size > max_stream_size) {
-    yx::ignore_failure(_close_file(fd, path));
-    return yx::fail("wav file is too large to read: " + path);
-  }
-
-  const auto size = static_cast<size_t>(unsigned_size);
-  if (size == 0) {
-    yx::ignore_failure(_close_file(fd, path));
-    return yx::fail("wav file is empty: " + path);
-  }
-
+// sized once up front, so a long recording is never held in memory twice
+ryx::Result<std::vector<std::uint8_t>, std::error_code> read_wav_bytes(int fd, std::size_t size)
+{
   std::vector<std::uint8_t> bytes(size);
-  const auto read = _read_full(fd, bytes, path);
-  const auto closed = _close_file(fd, path);
-  if (!read) {
-    return yx::fail(read.error());
+  std::size_t done = 0;
+  while (done < size) {
+    const ssize_t count = read(fd, bytes.data() + done, size - done);
+    if (count == -1 && errno == EINTR) {
+      continue;
+    }
+    if (count == -1) {
+      return ryx::err(std::error_code(errno, std::system_category()));
+    }
+    // end of file before the size fstat reported means the file shrank under us
+    if (count == 0) {
+      return ryx::err(std::make_error_code(std::errc::io_error));
+    }
+    done += static_cast<std::size_t>(count);
   }
-
-  if (!closed) {
-    return yx::fail(closed.error());
-  }
-
-  return yx::ok(std::move(bytes));
+  return ryx::ok(std::move(bytes));
 }
 
 } // namespace engine::audio

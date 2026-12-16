@@ -1,20 +1,26 @@
 #include "app/app.hpp"
 
-#include "config/config.hpp"
-#include "engine/engine.hpp"
-#include "model/model.hpp"
+#include "app/settings.hpp"
+#include "model/commands.hpp"
+#include "platform/fs.hpp"
+#include "platform/report.hpp"
 #include "runtime/runtime.hpp"
 
 #include <iostream>
+#include <ryx/ryx.hpp>
 #include <vector>
 
 namespace app {
 
 namespace {
 
-void _print_usage()
+using platform::Exit;
+using Args = std::vector<std::string>;
+
+Exit _usage()
 {
-  std::cerr << "asryx - native Linux voice to text toggle\n\n"
+  std::cerr << "error: invalid arguments\n\n"
+            << "asryx - native Linux voice to text toggle\n\n"
             << "Usage:\n"
             << "  asryx                           Toggle recording/transcription\n"
             << "  asryx cancel                    Cancel recording/transcription\n"
@@ -29,125 +35,213 @@ void _print_usage()
             << "  asryx --model quantize <name> <quant>\n"
             << "  asryx --model use <name>        Select active model\n"
             << "  asryx --model uninstall <name>  Uninstall a model\n";
+  return Exit::usage;
 }
 
-yx::Result<void> _set_pipe_to(const std::string& command)
+auto _fail(Exit code)
 {
-  if (command.empty()) {
-    return yx::fail("--pipe-to requires a non-empty command string");
+  return [code](const auto& failure) {
+    std::cerr << platform::render(failure) << '\n';
+    return code;
+  };
+}
+
+Exit _saved()
+{
+  return Exit::ok;
+}
+
+Exit _install(const std::string& name)
+{
+  return model::install_model(name).match(
+      [](const model::InstallPlan& plan) {
+        std::cout << "Model " << plan.name
+                  << (plan.installed ? " is already installed.\n" : " installed successfully.\n");
+        return Exit::ok;
+      },
+      ryx::on<"ModelUnsupported">(_fail(Exit::usage)),
+      ryx::on<"WhisperCheckoutMissing">(_fail(Exit::unavailable)),
+      ryx::on<"ModelDownloadFailed">(_fail(Exit::unavailable)),
+      ryx::on<"ModelDownloadRejected">(_fail(Exit::unavailable)),
+      ryx::on<"ModelStoreFailed">(_fail(Exit::io)));
+}
+
+Exit _quantize(const std::string& name, const std::string& quant)
+{
+  return model::quantize_model(name, quant)
+      .match(
+          [](const model::QuantizePlan& plan) {
+            std::cout << "Model " << plan.name << "-" << plan.quant
+                      << (plan.installed ? " is already installed.\n"
+                                         : " quantized successfully.\n");
+            return Exit::ok;
+          },
+          ryx::on<"ModelUnsupported">(_fail(Exit::usage)),
+          ryx::on<"QuantUnsupported">(_fail(Exit::usage)),
+          ryx::on<"ModelNotInstalled">(_fail(Exit::config)),
+          ryx::on<"QuantizerMissing">(_fail(Exit::unavailable)),
+          ryx::on<"QuantizeFailed">(_fail(Exit::unavailable)),
+          ryx::on<"QuantizeRejected">(_fail(Exit::software)),
+          ryx::on<"ModelStoreFailed">(_fail(Exit::io)));
+}
+
+Exit _use(const std::string& name)
+{
+  return model::use_model(name).match(
+      [](const config::Config& cfg) {
+        std::cout << "Using model: " << cfg.model << "\n";
+        return Exit::ok;
+      },
+      ryx::on<"ConfigUnreadable">(_fail(Exit::config)),
+      ryx::on<"ModelUnsupported">(_fail(Exit::usage)),
+      ryx::on<"LanguageUnsupported">(_fail(Exit::config)),
+      ryx::on<"LanguageNeedsMultilingual">(_fail(Exit::usage)),
+      ryx::on<"ModelNotInstalled">(_fail(Exit::config)),
+      ryx::on<"ConfigSaveFailed">(_fail(Exit::io)));
+}
+
+Exit _language(const std::string& language)
+{
+  return model::use_language(language).match(
+      [](const config::Config& cfg) {
+        std::cout << "Using language: " << cfg.language << "\n";
+        return Exit::ok;
+      },
+      ryx::on<"ConfigUnreadable">(_fail(Exit::config)),
+      ryx::on<"ModelUnsupported">(_fail(Exit::config)),
+      ryx::on<"LanguageUnsupported">(_fail(Exit::usage)),
+      ryx::on<"LanguageNeedsMultilingual">(_fail(Exit::usage)),
+      ryx::on<"ConfigSaveFailed">(_fail(Exit::io)));
+}
+
+Exit _uninstall(const std::string& name)
+{
+  return model::uninstall_model(name).match(
+      [&name](bool removed) {
+        std::cout << "Model " << name
+                  << (removed ? " uninstalled successfully.\n" : " is not installed.\n");
+        return Exit::ok;
+      },
+      ryx::on<"ModelUnsupported">(_fail(Exit::usage)),
+      ryx::on<"ConfigUnreadable">(_fail(Exit::config)), ryx::on<"ModelActive">(_fail(Exit::usage)),
+      ryx::on<"ModelDeleteFailed">(_fail(Exit::io)));
+}
+
+Exit _list()
+{
+  return ryx::run<"ModelsUnlistable">(model::list_models)
+      .msg<"couldn't list the models">()
+      .match(_saved, ryx::on<"ModelsUnlistable">(_fail(Exit::config)));
+}
+
+Exit _pipe_to(const std::string& command)
+{
+  return set_pipe_to(command).match(_saved, ryx::on<"PipeEmpty">(_fail(Exit::usage)),
+                                    ryx::on<"ConfigUnreadable">(_fail(Exit::config)),
+                                    ryx::on<"ConfigSaveFailed">(_fail(Exit::io)));
+}
+
+Exit _prompt(const std::string& prompt)
+{
+  return set_prompt(prompt).match(_saved, ryx::on<"PromptEmpty">(_fail(Exit::usage)),
+                                  ryx::on<"ConfigUnreadable">(_fail(Exit::config)),
+                                  ryx::on<"ModelNotInstalled">(_fail(Exit::config)),
+                                  ryx::on<"ModelUnloadable">(_fail(Exit::data)),
+                                  ryx::on<"PromptTooLong">(_fail(Exit::usage)),
+                                  ryx::on<"ConfigSaveFailed">(_fail(Exit::io)));
+}
+
+Exit _no_pipe()
+{
+  return clear_pipe_to().match(_saved, ryx::on<"ConfigUnreadable">(_fail(Exit::config)),
+                               ryx::on<"ConfigSaveFailed">(_fail(Exit::io)));
+}
+
+Exit _no_prompt()
+{
+  return clear_prompt().match(_saved, ryx::on<"ConfigUnreadable">(_fail(Exit::config)),
+                              ryx::on<"ConfigSaveFailed">(_fail(Exit::io)));
+}
+
+Exit _status()
+{
+  std::cout << runtime::status() << "\n";
+  return Exit::ok;
+}
+
+Exit _model(const Args& args)
+{
+  const auto& action = args[1];
+  if (args.size() == 2 && action == "list") {
+    return _list();
   }
-
-  return config::load_config().and_then([&command](config::Config config) {
-    config.pipe_to = command;
-    return config::save_config(config);
-  });
-}
-
-yx::Result<void> _clear_pipe_to()
-{
-  return config::load_config().and_then([](config::Config config) {
-    config.pipe_to.clear();
-    return config::save_config(config);
-  });
-}
-
-yx::Result<void> _set_prompt(const std::string& prompt)
-{
-  if (prompt.empty()) {
-    return yx::fail("--prompt requires a non-empty prompt string");
+  if (args.size() == 3 && action == "install") {
+    return _install(args[2]);
   }
-
-  return config::load_config().and_then([&prompt](config::Config config) {
-    return model::get_model_path(config.model)
-        .and_then([&prompt](const std::string& model_path) {
-          return engine::validate_prompt(model_path, prompt);
-        })
-        .and_then([&config, &prompt] {
-          config.prompt = prompt;
-          return config::save_config(config);
-        });
-  });
+  if (args.size() == 3 && action == "use") {
+    return _use(args[2]);
+  }
+  if (args.size() == 3 && action == "uninstall") {
+    return _uninstall(args[2]);
+  }
+  if (args.size() == 4 && action == "quantize") {
+    return _quantize(args[2], args[3]);
+  }
+  return _usage();
 }
 
-yx::Result<void> _clear_prompt()
+Exit _single_command(const std::string& command)
 {
-  return config::load_config().and_then([](config::Config config) {
-    config.prompt.clear();
-    return config::save_config(config);
-  });
+  if (command == "cancel") {
+    return runtime::cancel();
+  }
+  if (command == "status") {
+    return _status();
+  }
+  if (command == "--no-pipe") {
+    return _no_pipe();
+  }
+  if (command == "--no-prompt") {
+    return _no_prompt();
+  }
+  if (command == "transcription-worker") {
+    return runtime::run_worker();
+  }
+  return _usage();
 }
 
-yx::Result<int> _headless_exit(const yx::Result<void>& result)
+Exit _dispatch(const Args& args)
 {
-  return yx::ok(result ? 0 : 1);
+  if (args.empty()) {
+    return runtime::toggle();
+  }
+  const auto& command = args[0];
+  if (args.size() == 1)
+    return _single_command(command);
+  if (args.size() == 2 && command == "--pipe-to") {
+    return _pipe_to(args[1]);
+  }
+  if (args.size() == 2 && command == "--prompt") {
+    return _prompt(args[1]);
+  }
+  if (args.size() == 2 && command == "--language") {
+    return _language(args[1]);
+  }
+  if (args.size() >= 2 && command == "--model") {
+    return _model(args);
+  }
+  return _usage();
 }
 
 } // namespace
 
-yx::Result<int> run(const std::vector<std::string>& args)
+Exit run(const std::vector<std::string>& args)
 {
-  if (args.empty()) {
-    return _headless_exit(runtime::toggle());
-  }
-
-  if (args.size() == 1 && args[0] == "cancel") {
-    return _headless_exit(runtime::cancel());
-  }
-
-  if (args.size() == 1 && args[0] == "status") {
-    return runtime::get_status().transform([](const std::string& status) {
-      std::cout << status << "\n";
-      return 0;
-    });
-  }
-
-  if (args.size() == 2 && args[0] == "--pipe-to") {
-    return _set_pipe_to(args[1]).transform([] { return 0; });
-  }
-
-  if (args.size() == 1 && args[0] == "--no-pipe") {
-    return _clear_pipe_to().transform([] { return 0; });
-  }
-
-  if (args.size() == 2 && args[0] == "--prompt") {
-    return _set_prompt(args[1]).transform([] { return 0; });
-  }
-
-  if (args.size() == 1 && args[0] == "--no-prompt") {
-    return _clear_prompt().transform([] { return 0; });
-  }
-
-  if (args.size() == 2 && args[0] == "--model") {
-    if (args[1] == "list") {
-      return model::list_models().transform([] { return 0; });
-    }
-  }
-
-  if (args.size() == 2 && args[0] == "--language") {
-    return model::use_language(args[1]).transform([] { return 0; });
-  }
-
-  if (args.size() == 3 && args[0] == "--model") {
-    if (args[1] == "install") {
-      return model::install_model(args[2]).transform([] { return 0; });
-    }
-
-    if (args[1] == "use") {
-      return model::use_model(args[2]).transform([] { return 0; });
-    }
-
-    if (args[1] == "uninstall") {
-      return model::uninstall_model(args[2]).transform([] { return 0; });
-    }
-  }
-
-  if (args.size() == 4 && args[0] == "--model" && args[1] == "quantize") {
-    return model::quantize_model(args[2], args[3]).transform([] { return 0; });
-  }
-
-  std::cerr << "error: invalid arguments\n\n";
-  _print_usage();
-  return yx::ok(1);
+  // every path below is built from HOME, so it's checked once, here
+  return ryx::run<"HomeUnset">(platform::home)
+      .msg<"HOME must be set to an absolute path">()
+      .match([&args](const std::filesystem::path&) { return _dispatch(args); },
+             ryx::on<"HomeUnset">(_fail(Exit::config)));
 }
 
 } // namespace app

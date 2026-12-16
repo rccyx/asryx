@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   run:
-    name: x86_64
+    name: vulkan (x86_64, c++23, Release)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
