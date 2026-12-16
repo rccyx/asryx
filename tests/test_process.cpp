@@ -1,6 +1,7 @@
 #include "platform/process.hpp"
 #include "tests/tests.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <iostream>
 #include <libassert/assert.hpp>
@@ -44,6 +45,11 @@ void run_test_process()
   ASSERT(!stdin_closed.has_value());
   ASSERT(stdin_closed.error() == std::errc::broken_pipe);
   ASSERT(platform::is_process_running(getpid()));
+
+  const auto blocked = platform::run_process_with_stdin({"sh", "-c", "sleep 30"}, unread_input, "",
+                                                        std::chrono::milliseconds(100));
+  ASSERT(!blocked);
+  ASSERT(blocked.error() == std::errc::timed_out);
 
   // exec failing comes back through the status pipe as the real errno
   const auto missing = platform::spawn_process_background({"/does-not-exist/asryx"}, "");
