@@ -11,23 +11,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - distro: debian-trixie / x86_64
+          - distro: debian-trixie
             image: debian:trixie
             toolchain: clang-19
-          - distro: debian-trixie / x86_64
+          - distro: debian-trixie
             image: debian:trixie
             toolchain: gcc-14
-          - distro: ubuntu-24.04 / x86_64
+          - distro: ubuntu-24.04
             image: ubuntu:24.04
             toolchain: distro-default
-          - distro: fedora-latest / x86_64
+          - distro: fedora-latest
             image: fedora:latest
             toolchain: distro-default
-          - distro: arch-latest / x86_64
+          - distro: arch-latest
             image: archlinux:latest
             toolchain: distro-default
 
-    name: smoke / ${{ matrix.distro }} / ${{ matrix.toolchain }}
+    name: ${{ matrix.distro }} (x86_64, ${{ matrix.toolchain }}, lifecycle)
     container:
       image: ${{ matrix.image }}
 

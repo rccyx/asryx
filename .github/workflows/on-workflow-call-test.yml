@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   test:
+    name: clang-21 (x86_64, c++23, ctest)
     runs-on: ubuntu-24.04
     steps:
       - name: checkout

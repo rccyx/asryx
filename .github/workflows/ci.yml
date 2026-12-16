@@ -21,6 +21,7 @@ jobs:
     uses: ./.github/workflows/on-workflow-call-check-changes.yml
 
   shellcheck:
+    name: shell
     needs: changes
     if: needs.changes.outputs.non_docs == 'true'
     uses: ./.github/workflows/on-workflow-call-shell-check.yml
@@ -37,12 +38,14 @@ jobs:
     uses: ./.github/workflows/on-workflow-call-build.yml
 
   build-vulkan:
+    name: build
     needs:
       - shellcheck
       - format
     uses: ./.github/workflows/on-workflow-call-build-vulkan.yml
 
   build-cuda:
+    name: build
     needs:
       - shellcheck
       - format
@@ -61,6 +64,7 @@ jobs:
     uses: ./.github/workflows/on-workflow-call-sanitizers.yml
 
   install-uninstall:
+    name: install
     needs:
       - shellcheck
       - format
