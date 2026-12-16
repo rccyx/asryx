@@ -60,6 +60,10 @@ void Jobs::_join(std::size_t id)
   if (id == 0 || id >= count()) {
     return;
   }
+  auto retained = std::move(_joins[id].retained_bridge);
+  auto& old_bridge = _joins[id].bridge;
+  retained.insert(retained.end(), old_bridge.begin(), old_bridge.end());
+  _joins[id] = {.retained_bridge = std::move(retained), .disputed = true};
   const auto& left = _jobs[id - 1];
   const auto& right = _jobs[id];
   const Boundary boundary{.left = left, .right = right};
@@ -87,6 +91,7 @@ void Jobs::_join(std::size_t id)
   if (joined.disputed) {
     _queue({.job = id, .target = shared, .reason = "boundary"});
   }
+  joined.retained_bridge = std::move(_joins[id].retained_bridge);
   _joins[id] = std::move(joined);
 }
 

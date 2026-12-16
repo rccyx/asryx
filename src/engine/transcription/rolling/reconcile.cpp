@@ -18,7 +18,7 @@ struct Anchor
 bool _same(const Word& a, const Word& b)
 {
   constexpr auto DRIFT = RATE * 2;
-  if (a.end + DRIFT < b.begin || b.end + DRIFT < a.begin) {
+  if (!a.timed || !b.timed || a.end + DRIFT < b.begin || b.end + DRIFT < a.begin) {
     return false;
   }
   const auto key = word_key(a);
@@ -138,7 +138,9 @@ Join _bridge(Boundary boundary, View replay)
   const auto passage = tail.first(finish->replay + 2);
   const auto replaced = left.subspan(start->original);
   const auto skipped = right.first(finish->original + 2);
-  if (_omits(replaced, passage) || _omits(skipped, passage)) {
+  if (_omits(replaced, passage) || _omits(skipped, passage) || !_preserves(replaced, passage) ||
+      !_preserves(skipped, passage))
+  {
     return {.disputed = true};
   }
   return {.trim_left = replaced.size(),
@@ -160,30 +162,6 @@ bool repeats_tail(Boundary boundary)
 }
 
 namespace {
-bool _repeated(View words, std::size_t index)
-{
-  return (index && _same(words[index], words[index - 1])) ||
-         (index + 1 < words.size() && _same(words[index], words[index + 1]));
-}
-
-std::optional<Join> _single_difference(View suffix, View phrase)
-{
-  const auto n = suffix.size();
-  // one different word between otherwise matching cuts needs no replay.
-  const auto mismatch = std::ranges::mismatch(suffix, phrase, _same);
-  const auto index = static_cast<std::size_t>(mismatch.in1 - suffix.begin());
-  if (n >= 4 && suffix[index].begin <= phrase[index].end + (RATE / 2) &&
-      phrase[index].begin <= suffix[index].end + (RATE / 2) &&
-      std::ranges::equal(suffix.subspan(index + 1), phrase.subspan(index + 1), _same))
-  {
-    if (_repeated(phrase, index) || _repeated(suffix, index)) {
-      return Join{.disputed = true};
-    }
-    return index < n / 2 ? Join{.skip_right = n} : Join{.trim_left = n};
-  }
-  return std::nullopt;
-}
-
 std::optional<Join> _overlap(Boundary boundary, std::size_t n)
 {
   const View left = boundary.left.words;
@@ -205,7 +183,7 @@ std::optional<Join> _overlap(Boundary boundary, std::size_t n)
   if (std::ranges::equal(suffix, phrase, _same)) {
     return Join{.skip_right = n};
   }
-  return _single_difference(suffix, phrase);
+  return std::nullopt;
 }
 } // namespace
 

@@ -29,7 +29,8 @@ constexpr std::array<Attempt, 5> ATTEMPTS{
 
 Range _context(Range target, std::uint64_t margin)
 {
-  margin = std::min(margin, (LIMIT - (target.end - target.begin)) / 2);
+  const auto length = target.end - target.begin;
+  margin = length < LIMIT ? std::min(margin, (LIMIT - length) / 2) : 0;
   return {target.begin - std::min(target.begin, margin), target.end + margin};
 }
 
@@ -108,7 +109,7 @@ bool Jobs::_repair_boundary(std::size_t id, std::span<const Word> candidate)
   if (!_joins[id].disputed) {
     return true;
   }
-  const auto joined = reconcile({.left = _jobs[id - 1], .right = job}, candidate);
+  auto joined = reconcile({.left = _jobs[id - 1], .right = job}, candidate);
   if (joined.disputed ||
       joined.trim_left + _joins[id - 1].skip_right > _jobs[id - 1].words.size() ||
       (id + 1 < count() && joined.skip_right + _joins[id + 1].trim_left > job.words.size()))
@@ -117,7 +118,8 @@ bool Jobs::_repair_boundary(std::size_t id, std::span<const Word> candidate)
   }
   std::clog << "join repaired job=" << id << " trim_left=" << joined.trim_left
             << " skip_right=" << joined.skip_right << " bridge=" << text_of(joined.bridge) << '\n';
-  _joins[id] = joined;
+  joined.retained_bridge = std::move(_joins[id].retained_bridge);
+  _joins[id] = std::move(joined);
   return true;
 }
 
@@ -160,10 +162,10 @@ void Jobs::_settle(Issue& issue)
     return;
   }
   const auto id = issue.job;
-  if (id && issue.target.begin < _jobs[id - 1].end) {
+  if (id) {
     _join(id);
   }
-  if (id + 1 < count() && issue.target.end > _jobs[id + 1].begin) {
+  if (id + 1 < count()) {
     _join(id + 1);
   }
 }
@@ -251,6 +253,12 @@ ryx::Result<void, Fault> Jobs::recover_one()
 ryx::Result<void, Fault> Jobs::_apply_batch(const Hypothesis& batch)
 {
   if (batch.failure) {
+    return ryx::ok();
+  }
+  if (batch.words.size() == 1 && !batch.words.front().timed &&
+      batch.words.front().end - batch.words.front().begin > TARGET)
+  {
+    _unlocalized_batch = text_of(batch.words);
     return ryx::ok();
   }
   const auto outstanding = _issues.size();

@@ -50,6 +50,7 @@ struct Join
   std::size_t trim_left = 0;
   std::size_t skip_right = 0;
   Words bridge{};
+  Words retained_bridge{};
   bool disputed = false;
 };
 
@@ -74,6 +75,7 @@ private:
   std::vector<Range> _unknown;
   std::vector<Job> _jobs;
   std::vector<Join> _joins;
+  std::string _unlocalized_batch;
   std::deque<Issue> _issues;
   std::deque<std::size_t> _retry;
   std::uint64_t _base = 0;

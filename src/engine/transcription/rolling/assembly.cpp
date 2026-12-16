@@ -14,9 +14,17 @@ std::string Jobs::transcript() const
   for (const auto& job : _jobs) {
     const auto& join = _joins[job.id];
     const auto trim = job.id + 1 < count() ? _joins[job.id + 1].trim_left : 0;
+    text += text_of(join.retained_bridge);
     text += text_of(join.bridge);
     const auto words = std::span<const Word>(job.words);
+    if (join.skip_right > words.size() || trim > words.size() - join.skip_right) {
+      text += text_of(words);
+      continue;
+    }
     text += text_of(words.subspan(join.skip_right, words.size() - trim - join.skip_right));
+  }
+  if (!_unlocalized_batch.empty()) {
+    text += "\n" + _unlocalized_batch;
   }
   return text;
 }

@@ -160,17 +160,15 @@ bool covers(std::span<const Word> words, Range target)
   return std::ranges::any_of(
              spans,
              [&](Range span) { return span.begin < target.end && span.end > target.begin; }) &&
-         std::ranges::none_of(gaps, [](Range gap) { return gap.end - gap.begin >= 2 * RATE; });
+         std::ranges::none_of(gaps, [](Range gap) { return gap.end - gap.begin >= GUARD; });
 }
 
 namespace {
-void _record_gaps(std::vector<Issue>& issues, std::size_t id, Range speech,
-                  std::span<const Range> gaps)
+void _record_gaps(std::vector<Issue>& issues, std::size_t id, std::span<const Range> gaps)
 {
   for (const auto& gap : gaps) {
     const auto length = gap.end - gap.begin;
-    const bool whole = length == speech.end - speech.begin;
-    if (length >= 2 * RATE || (whole && length >= GUARD)) {
+    if (length >= GUARD) {
       issues.push_back({id, gap, "speech_gap"});
     }
   }
@@ -182,7 +180,7 @@ std::vector<Issue> _speech_gaps(const Job& job, const Hypothesis& decoded)
   const auto spans = _extents(decoded.words);
   for (const auto& local : job.speech.intervals) {
     const Range speech{local.begin + job.begin, local.end + job.begin};
-    _record_gaps(issues, job.id, speech, _gaps(spans, speech));
+    _record_gaps(issues, job.id, _gaps(spans, speech));
   }
   return issues;
 }
