@@ -3,6 +3,7 @@
 
 #include "constants/constants.hpp"
 
+#include <filesystem>
 #include <ryx/result.hpp>
 #include <string>
 #include <system_error>
@@ -20,6 +21,9 @@ struct Config
 // a missing file is a fresh install and reads as the defaults
 ryx::Result<Config, std::error_code> load_config();
 ryx::Result<void, std::error_code> save_config(const Config& config);
+ryx::Result<Config, std::error_code> load_session(const std::filesystem::path& dir);
+ryx::Result<void, std::error_code> save_session(const std::filesystem::path& dir,
+                                                const Config& config);
 
 } // namespace config
 
