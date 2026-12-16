@@ -2,6 +2,7 @@
 #include "engine/engine.hpp"
 #include "platform/process.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <string>
 
@@ -23,9 +24,10 @@ ryx::Result<std::vector<std::string>, std::string> clipboard_command()
 }
 
 ryx::Result<platform::ExitStatus, std::error_code>
-copy_to_clipboard(const std::vector<std::string>& command, const std::string& text)
+copy_to_clipboard(const std::vector<std::string>& command, const std::string& text,
+                  const std::string& cancel_marker)
 {
-  return platform::run_process_with_stdin(command, text);
+  return platform::run_process_with_stdin(command, text, cancel_marker, std::chrono::seconds(10));
 }
 
 void notify(std::string_view message)

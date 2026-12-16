@@ -65,6 +65,9 @@ void _preserve(const Path& dir, std::string log)
   if (!worker) {
     log += "worker still running: " + platform::describe(worker.error()) + '\n';
   }
+  const auto previous = platform::read_file(dir / std::string(constants::runtime::error_log_file));
+  if (previous && !previous->empty())
+    log = *previous + "\n" + log;
   _also(session::write_log(dir, log), "write the session log");
   if (!worker) {
     std::cerr << "recording kept in " << dir << '\n';
@@ -108,16 +111,32 @@ auto _fail(const Path& dir, Exit code)
   };
 }
 
+auto _fail_after_capture(const Path& dir, Exit code)
+{
+  return [&dir, code](const auto& failure) {
+    if (session::cancel_requested(dir)) {
+      const auto cleaned = session::clean_payload(dir);
+      if (cleaned) {
+        engine::notify(constants::notifications::cancelled);
+        return _done();
+      }
+      _also(cleaned, "clean the cancelled session");
+    }
+    return _fail(dir, code)(failure);
+  };
+}
+
 Exit _deliver(transcription::Delivery delivery)
 {
   const auto dir = delivery.dir;
   return transcription::deliver(std::move(delivery))
-      .match([] { return _done(); }, ryx::on<"ConfigUnreadable">(_fail(dir, Exit::config)),
-             ryx::on<"ClipboardUnavailable">(_fail(dir, Exit::unavailable)),
-             ryx::on<"ClipboardFailed">(_fail(dir, Exit::unavailable)),
-             ryx::on<"ClipboardRejected">(_fail(dir, Exit::unavailable)),
-             ryx::on<"PipeFailed">(_fail(dir, Exit::unavailable)),
-             ryx::on<"DeliveryUnsettled">(_fail(dir, Exit::io)));
+      .match([] { return _done(); },
+             ryx::on<"ConfigUnreadable">(_fail_after_capture(dir, Exit::config)),
+             ryx::on<"ClipboardUnavailable">(_fail_after_capture(dir, Exit::unavailable)),
+             ryx::on<"ClipboardFailed">(_fail_after_capture(dir, Exit::unavailable)),
+             ryx::on<"ClipboardRejected">(_fail_after_capture(dir, Exit::unavailable)),
+             ryx::on<"PipeFailed">(_fail_after_capture(dir, Exit::unavailable)),
+             ryx::on<"DeliveryUnsettled">(_fail_after_capture(dir, Exit::io)));
 }
 
 Exit _delivered(std::optional<transcription::Delivery>& delivery)
@@ -131,7 +150,6 @@ Exit _finish_rolling(const Path& dir)
                                    ryx::on<"RecorderUnstoppable">(_fail(dir, Exit::software)),
                                    ryx::on<"FinishUnsignalled">(_fail(dir, Exit::io)),
                                    ryx::on<"WorkerUnstoppable">(_fail(dir, Exit::software)),
-                                   ryx::on<"RollingFailed">(_fail(dir, Exit::software)),
                                    ryx::on<"SessionUnsettled">(_fail(dir, Exit::io)));
 }
 
@@ -143,7 +161,7 @@ Exit _transcribe(const Path& dir, pid_t recorder)
              ryx::on<"ConfigUnreadable">(_fail(dir, Exit::config)),
              ryx::on<"ModelNotInstalled">(_fail(dir, Exit::config)),
              ryx::on<"VadModelMissing">(_fail(dir, Exit::unavailable)),
-             ryx::on<"RecordingUntranscribable">(_fail(dir, Exit::data)),
+             ryx::on<"RecordingUntranscribable">(_fail_after_capture(dir, Exit::data)),
              ryx::on<"SessionUnsettled">(_fail(dir, Exit::io)));
 }
 
@@ -223,16 +241,7 @@ Exit _cancel_transcribing(const Path& dir)
   return ryx::run<"CancelUnmarked">([&dir] { return session::create_cancel_marker(dir); })
       .msg<"couldn't mark the session cancelled">()
       .ctx(dir)
-      .match(
-          [&dir](bool created) {
-            if (created && !session::wait_for_idle(dir) &&
-                session::status_for(dir) == constants::runtime::transcribing_state)
-            {
-              engine::notify(constants::notifications::cancelling);
-            }
-            return Exit::ok;
-          },
-          ryx::on<"CancelUnmarked">(_report(Exit::io)));
+      .match([](bool) { return Exit::ok; }, ryx::on<"CancelUnmarked">(_report(Exit::io)));
 }
 
 using Locked = Exit (*)(const Path&);

@@ -24,6 +24,7 @@ struct WorkerReport
 std::string describe(const WorkerReport& report);
 
 bool active(const std::filesystem::path& dir);
+std::string recover_failed_worker(const std::filesystem::path& dir);
 std::optional<pid_t> live_recorder_pid(const std::filesystem::path& dir);
 // spawns the worker and records the worker and recorder identities next to each other
 ryx::Result<void, std::error_code> start(const std::filesystem::path& dir, pid_t recorder);
@@ -37,7 +38,7 @@ ryx::Result<void, platform::FileFault> signal_finish(const std::filesystem::path
                                                      bool interrupted);
 ryx::Result<void, std::error_code> await_worker(const std::filesystem::path& dir);
 ryx::Result<void, WorkerReport> worker_succeeded(const std::filesystem::path& dir);
-// nothing left to deliver once a cancel, an empty transcript or a rejected one is settled
+// cancelled or empty results have no delivery
 ryx::Result<std::optional<transcription::Delivery>, platform::FileFault>
 settle(const std::filesystem::path& dir);
 
@@ -54,8 +55,6 @@ inline auto finish(const std::filesystem::path& dir)
       .msg<"couldn't signal the rolling worker to finish">()
       .next<"WorkerUnstoppable">([dir] { return await_worker(dir); })
       .msg<"the rolling worker didn't exit, the recording is kept">()
-      .next<"RollingFailed">([dir] { return worker_succeeded(dir); })
-      .msg<"rolling transcription failed">()
       .next<"SessionUnsettled">([dir] { return settle(dir); })
       .msg<"couldn't settle the transcription session">()
       .ctx(dir);

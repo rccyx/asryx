@@ -32,6 +32,8 @@ rolling::Fault _past(const rolling::Jobs& jobs, std::error_code cause)
 
 ryx::Result<void, rolling::Fault> _drain(rolling::Jobs& jobs, const Path& dir)
 {
+  if (auto saved = JobStore(dir).transcript(jobs.transcript()); !saved)
+    return ryx::err(_past(jobs, saved.error()));
   while (jobs.pending()) {
     if (session::cancel_requested(dir)) {
       return ryx::err(_past(jobs, _cancelled()));
@@ -39,21 +41,19 @@ ryx::Result<void, rolling::Fault> _drain(rolling::Jobs& jobs, const Path& dir)
     if (auto recovered = jobs.recover_one(); !recovered) {
       return recovered;
     }
+    if (auto saved = JobStore(dir).transcript(jobs.transcript()); !saved)
+      return ryx::err(_past(jobs, saved.error()));
   }
   return ryx::ok();
 }
 
-Transcript _summary(const rolling::Jobs& jobs, bool complete, std::string warning)
+Transcript _summary(bool complete, std::string warning)
 {
   if (!complete) {
     warning += warning.empty() ? "" : ". ";
     warning += "incomplete transcription (see unresolved.tsv and stream.err)";
   }
-  const bool review = !complete && jobs.review_only();
-  if (review) {
-    warning += ". Unverified text kept in transcript.txt for review";
-  }
-  return {.warning = std::move(warning), .review_only = review};
+  return {.warning = std::move(warning)};
 }
 
 ryx::Result<Transcript, rolling::Fault> _finish(const engine::audio::WavFollower& wav,
@@ -98,7 +98,7 @@ ryx::Result<Transcript, rolling::Fault> _finish(const engine::audio::WavFollower
       .next<"UnresolvedWriteFailed">(
           [&] { return platform::replace_file(dir / "unresolved.tsv", jobs.unresolved()); })
       .ctx(dir)
-      .match([&]() -> Outcome { return ryx::ok(_summary(jobs, complete, std::move(warning))); },
+      .match([&]() -> Outcome { return ryx::ok(_summary(complete, std::move(warning))); },
              ryx::on<"TailFailed">(failed), ryx::on<"SampleCountMismatch">(write_failed),
              ryx::on<"RecoveryFailed">(failed), ryx::on<"AssemblyFailed">(failed),
              ryx::on<"CoverageFailed">(failed), ryx::on<"UnresolvedWriteFailed">(write_failed));
@@ -134,7 +134,6 @@ class LiveJobs
 {
   rolling::Jobs& _jobs;
   const Path& _dir;
-  std::chrono::milliseconds _estimate{500};
   std::string _warning;
 
   ryx::Result<void, rolling::Fault> _checkpoint() const
@@ -148,22 +147,22 @@ class LiveJobs
         });
   }
 
-  ryx::Result<void, rolling::Fault> _append(std::span<const float> audio)
+  ryx::Result<void, rolling::Fault> _append(std::span<const float> audio, bool finished)
   {
-    using Clock = std::chrono::steady_clock;
     const auto before = _jobs.count();
-    const auto started = Clock::now();
     return _jobs.append(audio).and_then([&]() -> ryx::Result<void, rolling::Fault> {
       if (_jobs.count() == before)
         return ryx::ok();
-      _estimate = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
-      return _checkpoint();
+      return _checkpoint().and_then([&] {
+        if (!finished && _jobs.pending())
+          return _jobs.recover_one().and_then([this] { return _checkpoint(); });
+        return ryx::Result<void, rolling::Fault>(ryx::ok());
+      });
     });
   }
   ryx::Result<void, rolling::Fault> _idle() const
   {
-    const auto room = std::chrono::milliseconds(_jobs.until_primary() * 1000 / rolling::RATE);
-    if (_jobs.pending() && room > _estimate)
+    if (_jobs.pending())
       return _jobs.recover_one().and_then([this] { return _checkpoint(); });
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     return ryx::ok();
@@ -189,7 +188,7 @@ public:
       return ryx::ok(true);
     }
     if (!audio->empty())
-      return _append(*audio).transform([] { return false; });
+      return _append(*audio, finished).transform([] { return false; });
     if (finished)
       return ryx::ok(true);
     return _idle().transform([] { return false; });

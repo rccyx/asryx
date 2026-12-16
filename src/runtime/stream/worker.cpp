@@ -82,7 +82,7 @@ Decoded _decode(asr::whisper::TranscribeInput input, Purpose purpose)
 {
   input.no_prompt =
       purpose != Purpose::primary && purpose != Purpose::batch && purpose != Purpose::localized;
-  input.deterministic = input.no_prompt;
+  input.deterministic = true;
   input.beam_search = purpose == Purpose::beam || purpose == Purpose::beam_permissive;
   input.permissive_no_speech = purpose == Purpose::localized ||
                                purpose == Purpose::beam_permissive ||
@@ -269,10 +269,8 @@ ryx::Result<void, platform::FileFault> publish(const Path& dir, const Transcript
                     : platform::write_file(warning, transcript.warning + "\n")
                           .transform_error(platform::at(warning));
   // stream.done goes last, since the controller reads everything once it appears
-  return warned.and_then([&] {
-    return platform::replace_file(done, transcript.review_only ? "review" : "")
-        .transform_error(platform::at(done));
-  });
+  return warned.and_then(
+      [&] { return platform::replace_file(done, "").transform_error(platform::at(done)); });
 }
 
 } // namespace runtime::stream::worker

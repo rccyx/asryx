@@ -51,11 +51,14 @@ ryx::Result<void, platform::FileFault> _log(const Path& dir, const std::string& 
       .transform_error(platform::at(dir / std::string(constants::runtime::error_log_file)));
 }
 
-ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> _keep(const Path& dir)
+ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> _keep(const Path& dir,
+                                                                               bool warned)
 {
   return session::retain(dir)
-      .transform([](const Path& kept) {
+      .transform([warned](const Path& kept) {
         std::cerr << "recording kept in " << kept << '\n';
+        engine::notify(warned ? "transcription failed (@see " + kept.filename().string() + ")."
+                              : "no output");
         return std::optional<transcription::Delivery>{};
       })
       .transform_error(platform::at(dir));
@@ -74,6 +77,9 @@ std::string _warning(const Path& dir)
   auto warning = _first_line(dir / "stream.warning");
   if (warning.empty() && std::filesystem::exists(dir / "stream.warning")) {
     warning = "unreadable or empty worker warning";
+  }
+  if (warning.empty() && !_first_line(dir / "unresolved.tsv").empty()) {
+    warning = "unresolved transcription";
   }
   if (std::filesystem::exists(dir / "stream.interrupted")) {
     const auto signal = _first_line(dir / "rec.stop");
@@ -96,16 +102,8 @@ ryx::Result<void, std::error_code> _save_pids(const Path& dir, pid_t child, pid_
 using Settled = ryx::Result<std::optional<transcription::Delivery>, platform::FileFault>;
 Settled _delivery(const Path& dir, const std::string& output, const std::string& warning)
 {
-  if (!output.empty() && engine::transcription::vad::content_units(output) == 0) {
-    engine::notify("no reliable transcription (recording retained)");
-    return _log(dir, "warning: punctuation-only transcript rejected\n").and_then([&dir] {
-      return _keep(dir);
-    });
-  }
-  if (output.empty() || _first_line(dir / "stream.done") == "review") {
-    engine::notify(warning.empty() ? "no output"
-                                   : "no reliable transcription (recording retained)");
-    return _keep(dir);
+  if (output.empty()) {
+    return _keep(dir, !warning.empty());
   }
   return ryx::ok(
       std::optional<transcription::Delivery>(transcription::Delivery{.dir = dir,
@@ -132,6 +130,7 @@ auto _report_failure(const Path& dir, platform::Exit code)
       std::cerr << "also couldn't publish the failure for the controller: "
                 << platform::describe(published.error()) << '\n';
     }
+    engine::notify("transcription interrupted (press hotkey to finish)");
     return code;
   };
 }
@@ -247,7 +246,9 @@ ryx::Result<void, std::error_code> await_worker(const Path& dir)
 
 ryx::Result<void, WorkerReport> worker_succeeded(const Path& dir)
 {
-  if (session::cancel_requested(dir) || std::filesystem::exists(dir / "stream.done")) {
+  if (session::cancel_requested(dir) || (std::filesystem::exists(dir / "stream.done") &&
+                                         !std::filesystem::exists(dir / "stream.failed")))
+  {
     return ryx::ok();
   }
   return ryx::err(WorkerReport{.text = _first_line(dir / "stream.failed")});
@@ -255,22 +256,38 @@ ryx::Result<void, WorkerReport> worker_succeeded(const Path& dir)
 
 ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> settle(const Path& dir)
 {
+  const auto transcript = dir / "transcript.txt";
+  const auto finished = worker_succeeded(dir);
+  auto warning = _warning(dir);
+  if (!finished && !session::cancel_requested(dir)) {
+    warning += "\n[RollingFailed] " + describe(finished.error());
+    warning += "\n" + recover_failed_worker(dir);
+  }
   if (session::cancel_requested(dir)) {
+    engine::notify(constants::notifications::cancelled);
     return session::clean_payload(dir)
         .transform([] { return std::optional<transcription::Delivery>{}; })
         .transform_error(platform::at(dir));
   }
-  const auto transcript = dir / "transcript.txt";
   return platform::read_file(transcript)
+      .or_else([](std::error_code error) -> ryx::Result<std::string, std::error_code> {
+        if (error == std::errc::no_such_file_or_directory)
+          return ryx::ok(std::string{});
+        return ryx::err(error);
+      })
       .transform_error(platform::at(transcript))
-      .and_then([&dir](const std::string& text) -> Settled {
+      .and_then([&](const std::string& text) -> Settled {
         const auto output = session::trim(text);
-        const auto warning = _warning(dir);
+        if (warning.empty() && !output.empty() &&
+            engine::transcription::vad::content_units(output) == 0)
+          warning = "punctuation-only transcript";
         auto logged =
             warning.empty()
                 ? ryx::Result<void, platform::FileFault>(ryx::ok())
                 : _log(dir, "warning: " + warning + "\n" + session::recorder_error_text(dir));
-        return std::move(logged).and_then([&] { return _delivery(dir, output, warning); });
+        if (!logged)
+          std::cerr << platform::describe(logged.error()) << '\n';
+        return _delivery(dir, output, warning);
       });
 }
 
