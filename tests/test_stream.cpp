@@ -53,7 +53,7 @@ void final_suffix_keeps_real_context()
   ASSERT(jobs.transcript().ends_with(" w24 w25"));
 }
 
-void inflection_at_a_cut_needs_no_replay()
+void different_readings_at_a_cut_preserve_both()
 {
   Recording recording(45 * r::RATE);
   unsigned replays = 0;
@@ -68,9 +68,10 @@ void inflection_at_a_cut_needs_no_replay()
     return ryx::ok(heard(std::move(words)));
   });
   ASSERT(jobs.append(recording.samples));
-  ASSERT(finish(jobs));
-  ASSERT(replays == 0);
-  ASSERT(jobs.transcript().contains(" w19 w20 w21 w22 w23 w24 w25"));
+  ASSERT(!finish(jobs));
+  ASSERT(replays > 0);
+  ASSERT(jobs.transcript().contains(" w24s"));
+  ASSERT(jobs.transcript().contains(" w24 w25"));
 }
 
 void replay_must_not_omit_a_word_between_anchors()
@@ -126,9 +127,9 @@ void coarse_timing_preserves_distinct_suffix()
   }
   right.words.push_back({320000, 480000, " more", {}, false});
   const auto join = r::reconcile({left, right});
-  ASSERT(!join.disputed);
-  ASSERT(join.skip_right == 4);
-  ASSERT(right.words[join.skip_right].text == " more");
+  ASSERT(join.disputed);
+  ASSERT(join.skip_right == 0);
+  ASSERT(join.trim_left == 0);
 }
 
 void replay_keeps_negation_between_matching_phrases()
@@ -165,7 +166,7 @@ void run_test_stream()
   replay_must_not_omit_a_word_between_anchors();
   separate_occurrences_of_a_phrase_survive();
   repeated_single_word_needs_more_evidence();
-  inflection_at_a_cut_needs_no_replay();
+  different_readings_at_a_cut_preserve_both();
   coarse_timing_preserves_distinct_suffix();
   replay_keeps_negation_between_matching_phrases();
   std::cout << "test_stream passed\n";

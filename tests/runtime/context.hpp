@@ -30,6 +30,7 @@ struct TestState
   int prompt_tokens = 10;
   bool clipboard_result = true;
   bool cancel_during_transcribe = false;
+  bool cancel_during_clipboard = false;
   bool stop_result = true;
   bool saw_transcribing_state = false;
   pid_t last_started_pid = 0;

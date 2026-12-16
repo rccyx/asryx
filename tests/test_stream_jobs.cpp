@@ -129,6 +129,23 @@ void separate_failed_windows_recover_without_blocking_new_speech()
   ASSERT(jobs.transcript() == expected);
 }
 
+void short_speech_gap_is_recovered()
+{
+  Recording recording(10 * RATE);
+  auto jobs = recording.jobs([](const r::DecodeInput& input) {
+    auto words = seconds(input);
+    if (input.purpose == r::DecodePurpose::primary)
+      words.erase(words.begin() + 5);
+    return ryx::ok(heard(std::move(words)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(jobs.seal_tail());
+  ASSERT(jobs.unresolved().contains("80000\t96000\tspeech_gap"));
+  while (jobs.pending())
+    ASSERT(jobs.recover_one());
+  ASSERT(jobs.transcript().contains(" w4 w5 w6"));
+}
+
 void _store()
 {
   const auto dir =
@@ -183,6 +200,7 @@ void run_test_stream_jobs()
   earlier_passage_can_be_repaired_after_later_windows();
   persistent_read_failure_does_not_block_later_windows();
   separate_failed_windows_recover_without_blocking_new_speech();
+  short_speech_gap_is_recovered();
   _store();
   std::cout << "test_stream_jobs passed\n";
 }

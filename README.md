@@ -179,7 +179,7 @@ When a transcript looks wrong, check `unresolved.tsv` and find the matching `job
 
 ## Recording and transcription
 
-The first invocation archives any abandoned session, reads the configuration, checks that the selected models are installed, and starts a native recorder.
+The first invocation validates the configuration and checks that the selected models are installed, archives any abandoned session, saves a session configuration snapshot, and starts a native recorder. The worker and delivery use that snapshot.
 
 PipeWire is preferred. ALSA is the fallback.
 
@@ -274,7 +274,7 @@ Only readings that pass the speech checks enter the comparison. Boundary repairs
 
 Stopping drains the WAV and finishes pending attempts. If at least one second of suspected missing speech remains across intervals, or inference itself failed and is still unresolved, the worker runs Whisper on the full recording with the loaded model. Internal VAD filtering stays disabled. The full-recording result is used to repair the unresolved intervals in the existing transcript. This fallback can take substantially longer and uses memory proportional to the recording length.
 
-Unresolved intervals stay in `unresolved.tsv` and trigger a session warning. If the worker still detects sparse or repetitive text, VAD disagreement, or has an incomplete result without detected speech, it keeps the transcript for review without changing the clipboard. A successful copy uses the ordinary clipboard notification. A transcript with a warning never runs through `pipe_to`.
+Unresolved intervals stay in `unresolved.tsv` and trigger a session warning. Any non-whitespace transcript is copied to the clipboard, including warned results and text recovered before worker failure. Warned transcripts never run through `pipe_to`. The original WAV, transcript and diagnostics remain in the timestamped session directory. The notification names that directory, for example `copied to clipboard (check 2026-12-15_19-24-38).`
 
 ## Clipboard and piping
 
@@ -298,7 +298,7 @@ If clipboard delivery succeeds and no custom command is configured, the rolling 
 
 When `pipe_to` is configured, the transcript is then passed to the configured command through standard input:
 
-The configured command is executed by the shell, while the text moves separately through stdin.
+The configured command is executed by the shell, while the text moves separately through stdin. Clipboard execution is bounded to 10 seconds; cancellation stops pending delivery and terminates the active clipboard or pipe process. Commands that have already acted cannot be undone.
 
 This makes the clipboard the safety path.
 
@@ -310,7 +310,7 @@ If the custom command fails, the transcript has already been copied. The program
 
 If the recorder disappears while you're speaking, the worker keeps the prefix it has already decoded. It doesn't assume that the recording has finished and discard the session. So hit the keybind to finish processing the audio that's actually available. If the recorder crashed without updating its WAV header, the worker can recover complete samples from its current byte offset.
 
-If transcription fails, the program preserves the original recording and the partial transcript instead of throwing them away.
+If the rolling worker fails, stopping attempts batch recovery from the WAV. Existing text survives a failed batch attempt. Differing readings may be retained together to avoid dropping content. A failed session with no text leaves the clipboard unchanged.
 
 ```text
 ~/.local/state/asryx/sessions/
