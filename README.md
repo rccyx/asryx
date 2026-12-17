@@ -421,9 +421,7 @@ When you hit the toggle again, the recorder stops and the worker finishes the re
 
 I spoke for 11 minutes straight using `small.en`. It took 7 seconds after stopping to get the entire transcription.
 
-Earlier, I spoke for 8 minutes using `medium.en` (Q4 quantized). It took 2 seconds after stopping. I had been silent for the last 12 seconds trying to fix a tab, so the worker had already processed most of it.
-
-Both were on my mid range 3 year old i7 using CPU inference. 
+Earlier, I spoke for 26 minutes straight using `small.en`. It took exactly 3 seconds after stopping to copy everything to my clipboard.
 
 When transcription finishes, the transcript is copied, the model context is released, the rolling session is archived, and the process exits.
 
