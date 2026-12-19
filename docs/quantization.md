@@ -13,8 +13,8 @@ asryx --model use large-v3-turbo-q5_0
 Switching between them is just `asryx --model use <name>`, no re-download needed.
 
 ```text
-Base Model File:       ~/.local/share/asryx/models/ggml-<family>.bin           (e.g. ggml-base.en.bin)
-Quantized Model File:  ~/.local/share/asryx/models/ggml-<family>-<quant>.bin   (e.g. ggml-base.en-q4_0.bin)
+Base Model File:       ~/.local/share/osyx/asryx/models/ggml-<family>.bin           (e.g. ggml-base.en.bin)
+Quantized Model File:  ~/.local/share/osyx/asryx/models/ggml-<family>-<quant>.bin   (e.g. ggml-base.en-q4_0.bin)
 ```
 
 Supported schemes:

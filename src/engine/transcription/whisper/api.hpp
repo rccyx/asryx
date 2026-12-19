@@ -2,16 +2,33 @@
 #define ASRYX_ENGINE_TRANSCRIPTION_WHISPER_API_HPP
 
 #include "engine/engine.hpp"
-#include "error.hpp"
+#include "engine/transcription/vad/speech.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <ryx/result.hpp>
 #include <span>
 #include <string>
+#include <system_error>
+#include <vector>
 
 namespace engine::transcription::whisper {
 
 struct _context_state;
+struct _vad_state;
 struct TranscribeInput;
+
+struct Word
+{
+  std::int64_t t0_cs;
+  std::int64_t t1_cs;
+  std::string text;
+  std::vector<std::int32_t> tokens;
+  bool timed;
+  float confidence = 1.0F;
+};
 
 class Context final
 {
@@ -26,12 +43,22 @@ public:
 private:
   explicit Context(std::unique_ptr<_context_state> state);
 
-  friend yx::Result<Context> load_context(const std::string& model_path);
-  friend yx::Result<int> prompt_token_count(const Context& ctx, const std::string& prompt);
-  friend bool transcribe(const TranscribeInput& input);
+  friend ryx::Result<Context, std::error_code> load_context(const std::string& model_path);
+  friend int prompt_token_count(const Context& ctx, const std::string& prompt);
+  friend ryx::Result<void, int> transcribe(const TranscribeInput& input);
   friend std::string read_output(const Context& ctx);
+  friend std::vector<Word> read_words(const Context& ctx);
 
   std::unique_ptr<_context_state> _state;
+};
+
+struct Timings
+{
+  float encode_ms = 0.0F;
+  float decode_ms = 0.0F;
+  float prompt_ms = 0.0F;
+  float batchd_ms = 0.0F;
+  float sample_ms = 0.0F;
 };
 
 struct TranscribeInput
@@ -41,6 +68,11 @@ struct TranscribeInput
   std::span<const float> samples;
   bool use_vad;
   bool permissive_no_speech;
+  bool token_timestamps = false;
+  Timings* timings = nullptr;
+  bool no_prompt = false;
+  bool beam_search = false;
+  bool deterministic = false;
 };
 
 struct SpeechInput
@@ -49,12 +81,44 @@ struct SpeechInput
   std::span<const float> samples;
 };
 
-yx::Result<Context> load_context(const std::string& model_path);
-yx::Result<int> prompt_token_count(const Context& ctx, const std::string& prompt);
-bool transcribe(const TranscribeInput& input);
+ryx::Result<Context, std::error_code> load_context(const std::string& model_path);
+int prompt_token_count(const Context& ctx, const std::string& prompt);
+// the failure is whisper_full's own status
+ryx::Result<void, int> transcribe(const TranscribeInput& input);
 std::string read_output(const Context& ctx);
+std::vector<Word> read_words(const Context& ctx);
 double detected_speech_seconds(const SpeechInput& input);
+struct SpeechActivity
+{
+  std::size_t end;
+  double seconds;
+  std::vector<vad::Interval> intervals{};
+};
+
+class VadContext final
+{
+public:
+  VadContext(VadContext&& other) noexcept;
+  VadContext(const VadContext&) = delete;
+  ~VadContext();
+
+  VadContext& operator=(VadContext&& other) noexcept;
+  VadContext& operator=(const VadContext&) = delete;
+
+private:
+  explicit VadContext(std::unique_ptr<_vad_state> state);
+  friend ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& model_path);
+  friend std::optional<SpeechActivity> speech_activity(const VadContext& ctx,
+                                                       std::span<const float> samples);
+
+  std::unique_ptr<_vad_state> _state;
+};
+
+ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& model_path);
+// nullopt when the detector produced no usable answer for these samples
+std::optional<SpeechActivity> speech_activity(const VadContext& ctx,
+                                              std::span<const float> samples);
 
 } // namespace engine::transcription::whisper
 
-#endif // ASRYX_ENGINE_TRANSCRIPTION_WHISPER_API_HPP
+#endif

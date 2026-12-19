@@ -1,0 +1,17 @@
+Diagnostics:
+  UnusedIncludes: Strict
+  MissingIncludes: None
+  ClangTidy:
+    FastCheckFilter: None
+
+---
+If:
+  PathMatch: src/.*
+CompileFlags:
+  CompilationDatabase: build/release
+
+---
+If:
+  PathMatch: tests/.*
+CompileFlags:
+  CompilationDatabase: build/test

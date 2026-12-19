@@ -1,23 +1,23 @@
 #include "app/app.hpp"
+#include "app/settings.hpp"
 #include "config/config.hpp"
 #include "constants/constants.hpp"
-#include "error.hpp"
 #include "platform/fs.hpp"
-#include "platform/process.hpp"
+#include "runtime/context.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/stream/stream.hpp"
 #include "tests/model_store.hpp"
 #include "tests/tests.hpp"
 
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <libassert/assert.hpp>
-#include <span>
 #include <string>
-#include <sys/types.h>
 #include <vector>
 
 namespace {
+
+using platform::Exit;
 
 std::filesystem::path runtime_file(const std::string& name)
 {
@@ -26,16 +26,13 @@ std::filesystem::path runtime_file(const std::string& name)
 
 void clean_runtime_files()
 {
-  yx::ignore_failure(
-      platform::safe_delete_file(runtime_file(std::string(constants::runtime::recorder_pid_file))));
-  yx::ignore_failure(
-      platform::safe_delete_file(runtime_file(std::string(constants::runtime::recorder_wav_file))));
-  yx::ignore_failure(platform::safe_delete_file(
-      runtime_file(std::string(constants::runtime::recorder_error_file))));
-  yx::ignore_failure(platform::safe_delete_file(
-      runtime_file(std::string(constants::runtime::cancel_marker_file))));
-  yx::ignore_failure(
-      platform::safe_delete_file(runtime_file(std::string(constants::runtime::state_file))));
+  for (const auto name :
+       {constants::runtime::recorder_pid_file, constants::runtime::recorder_wav_file,
+        constants::runtime::recorder_error_file, constants::runtime::cancel_marker_file,
+        constants::runtime::state_file})
+  {
+    ASSERT(platform::safe_delete_file(runtime_file(std::string(name))).has_value());
+  }
 }
 
 bool recording_files_exist()
@@ -57,37 +54,24 @@ void reset_config()
 void assert_control_command_does_not_record(const std::vector<std::string>& args)
 {
   clean_runtime_files();
-  const auto exit_code = app::run(args);
-  ASSERT(exit_code.has_value());
-  ASSERT(*exit_code == 0);
-
-  const auto status = runtime::get_status();
-  ASSERT(status.has_value());
-  ASSERT(*status == std::string(constants::runtime::idle_state));
+  ASSERT(app::run(args) == Exit::ok);
+  ASSERT(runtime::status() == constants::runtime::idle_state);
   ASSERT(!recording_files_exist());
 }
 
-void assert_control_commands_do_not_record(std::span<const std::vector<std::string>> commands)
+void assert_refused(const std::vector<std::string>& args, Exit expected)
 {
-  for (const auto& command : commands) {
-    assert_control_command_does_not_record(command);
-  }
+  clean_runtime_files();
+  ASSERT(app::run(args) == expected);
+  ASSERT(runtime::status() == constants::runtime::idle_state);
+  ASSERT(!recording_files_exist());
 }
 
-void stop_started_recording()
+config::Config loaded_config()
 {
-  std::ifstream pid_file(runtime_file(std::string(constants::runtime::recorder_pid_file)));
-  pid_t pid = 0;
-  pid_file >> pid;
-
-  if (pid > 0) {
-    if (pid != getpid()) {
-      yx::ignore_failure(platform::stop_process(pid));
-      yx::ignore_failure(platform::wait_process(pid));
-    }
-  }
-
-  clean_runtime_files();
+  auto loaded = config::load_config();
+  ASSERT(loaded.has_value());
+  return *loaded;
 }
 
 } // namespace
@@ -98,15 +82,12 @@ void run_test_app()
   reset_config();
   clean_runtime_files();
 
-  auto exit_code = app::run({});
-  ASSERT(exit_code.has_value());
-  ASSERT(*exit_code == 0);
-
-  auto status = runtime::get_status();
-  ASSERT(status.has_value());
-  ASSERT(*status == std::string(constants::runtime::recording_state));
+  ASSERT(app::run({}) == Exit::ok);
+  ASSERT(runtime::status() == constants::runtime::recording_state);
   ASSERT(recording_files_exist());
-  stop_started_recording();
+  ASSERT(runtime::stream::active(platform::get_runtime_directory()));
+  ASSERT(app::run({"cancel"}) == Exit::ok);
+  ASSERT(!runtime::stream::active(platform::get_runtime_directory()));
 
   const std::vector<std::vector<std::string>> control_commands = {
       {"status"},
@@ -119,45 +100,35 @@ void run_test_app()
       {"--prompt", "Project Atlas, Kubernetes, PostgreSQL, OAuth"},
       {"cancel"},
   };
-  assert_control_commands_do_not_record(control_commands);
+  for (const auto& command : control_commands) {
+    assert_control_command_does_not_record(command);
+  }
 
-  auto loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  auto cfg = *loaded_config;
+  auto cfg = loaded_config();
   ASSERT(cfg.pipe_to == std::string("tee -a ~/x.txt"));
   ASSERT(cfg.prompt == std::string("Project Atlas, Kubernetes, PostgreSQL, OAuth"));
 
   assert_control_command_does_not_record({"--no-pipe"});
-  loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  cfg = *loaded_config;
+  cfg = loaded_config();
   ASSERT(cfg.pipe_to == std::string(""));
   ASSERT(cfg.prompt == std::string("Project Atlas, Kubernetes, PostgreSQL, OAuth"));
 
   assert_control_command_does_not_record({"--no-prompt"});
-  loaded_config = config::load_config();
-  ASSERT(loaded_config.has_value());
-  cfg = *loaded_config;
-  ASSERT(cfg.prompt == std::string(""));
+  ASSERT(loaded_config().prompt == std::string(""));
 
-  clean_runtime_files();
-  exit_code = app::run({"--output", "clipboard"});
-  ASSERT(exit_code.has_value());
-  ASSERT(*exit_code == 1);
+  assert_refused({"--output", "clipboard"}, Exit::usage);
+  assert_refused({"--output", "exec", "--pipe-to", "tee -a ~/x.txt"}, Exit::usage);
+  assert_refused({"--model"}, Exit::usage);
+  assert_refused({"--pipe-to", ""}, Exit::usage);
+  assert_refused({"--prompt", ""}, Exit::usage);
+  assert_refused({"--model", "install", "not-a-model"}, Exit::usage);
+  assert_refused({"--language", "jrnfejfef"}, Exit::usage);
 
-  status = runtime::get_status();
-  ASSERT(status.has_value());
-  ASSERT(*status == std::string(constants::runtime::idle_state));
-  ASSERT(!recording_files_exist());
-
-  exit_code = app::run({"--output", "exec", "--pipe-to", "tee -a ~/x.txt"});
-  ASSERT(exit_code.has_value());
-  ASSERT(*exit_code == 1);
-
-  status = runtime::get_status();
-  ASSERT(status.has_value());
-  ASSERT(*status == std::string(constants::runtime::idle_state));
-  ASSERT(!recording_files_exist());
+  // a prompt past whisper's limit is refused and nothing is saved
+  runtime_test::state().prompt_tokens = 300;
+  ASSERT(tag_from(app::set_prompt("too long")) == "PromptTooLong");
+  ASSERT(loaded_config().prompt.empty());
+  runtime_test::state().prompt_tokens = 10;
 
   model_store::delete_default_model_and_vad();
   std::cout << "test_app passed\n";
