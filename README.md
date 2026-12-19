@@ -129,13 +129,13 @@ Also, a dead process can't leave the application permanently stuck in a bad stat
 Every active transcription session is under:
 
 ```text
-~/.local/state/asryx/sessions/active
+~/.local/state/osyx/asryx/sessions/active
 ```
 
 The runtime uses an exclusive, nonblocking Linux `flock` on:
 
 ```text
-~/.local/state/asryx/sessions/lock
+~/.local/state/osyx/asryx/sessions/lock
 ```
 
 Why?
@@ -313,7 +313,7 @@ If the recorder disappears while you're speaking, the worker keeps the prefix it
 If the rolling worker fails, stopping attempts batch recovery from the WAV. Existing text survives a failed batch attempt. Differing readings may be retained together to avoid dropping content. A failed session with no text leaves the clipboard unchanged.
 
 ```text
-~/.local/state/asryx/sessions/
+~/.local/state/osyx/asryx/sessions/
 ├── lock
 └── YYYY-MM-DD_HH-MM-SS/
     ├── recording.wav
@@ -331,13 +331,13 @@ The worker syncs each window and its corresponding audio before moving on. A rec
 During a recording you can inspect the current transcript:
 
 ```bash
-cat ~/.local/state/asryx/sessions/active/transcript.txt
+cat ~/.local/state/osyx/asryx/sessions/active/transcript.txt
 ```
 
 Or follow the actual inference timings:
 
 ```bash
-tail -f ~/.local/state/asryx/sessions/active/stream.err
+tail -f ~/.local/state/osyx/asryx/sessions/active/stream.err
 ```
 
 </details>
@@ -565,12 +565,13 @@ Installed paths:
 
 ```text
 ~
-├── .asryx.conf <-- config file
+├── .config/
+│   └── osyx/asryx/config.conf <-- config file
 └── .local/
     ├── bin/
     │   └── asryx <-- binary
     └── share/
-        └── asryx/ <-- all assets
+        └── osyx/asryx/ <-- all assets
             ├── deps/
             │   └── whisper.cpp/
             └── models/
@@ -789,7 +790,7 @@ Set the post copy pipe hook:
 asryx --pipe-to 'tee -a ~/transcripts.txt'
 ```
 
-`asryx --pipe-to '<COMMAND>'` simply updates `pipe_to` in `~/.asryx.conf` and exits. You can also do it manually.
+`asryx --pipe-to '<COMMAND>'` simply updates `pipe_to` in `~/.config/osyx/asryx/config.conf` and exits. You can also do it manually.
 
 `--pipe-to` is just a shell command string, so it can be a script path, a binary, or any command expression the shell can run.
 
@@ -802,7 +803,7 @@ Clear the post copy pipe hook:
 asryx --no-pipe
 ```
 
-This clears `pipe_to` in `~/.asryx.conf` and exits.
+This clears `pipe_to` in `~/.config/osyx/asryx/config.conf` and exits.
 
 Clipboard output is the default and always happens first. A completed clipboard-only transcription sends this notification:
 
@@ -845,14 +846,14 @@ Speed is relative to large on CPU.
 Installed models are stored here:
 
 ```text
-~/.local/share/asryx/models/
+~/.local/share/osyx/asryx/models/
 ```
 
 Examples:
 
 ```text
-~/.local/share/asryx/models/ggml-base.en.bin
-~/.local/share/asryx/models/ggml-silero-v6.2.0.bin
+~/.local/share/osyx/asryx/models/ggml-base.en.bin
+~/.local/share/osyx/asryx/models/ggml-silero-v6.2.0.bin
 ```
 
 Want smaller/faster local copies of any of these? See [Quantization](/docs/quantization.md).
@@ -861,7 +862,7 @@ I personally use a quantized `medium.en` for my main rig.
 
 ## Configuration
 
-Everything is under `~/.asryx.conf`.
+Everything is under `~/.config/osyx/asryx/config.conf`.
 
 **Model**
 
@@ -1009,9 +1010,9 @@ This simply removes the owned files and folders:
 
 ```text
 ~/.local/bin/asryx
-~/.local/share/asryx/
-~/.asryx.conf
-~/.local/state/asryx/
+~/.local/share/osyx/asryx/
+~/.config/osyx/asryx/config.conf
+~/.local/state/osyx/asryx/
 ```
 
 > [!NOTE]

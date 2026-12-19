@@ -77,7 +77,9 @@ ryx::Result<void, std::error_code> _save(const std::filesystem::path& path, cons
        << constants::config::language_key << "=" << config.language << "\n"
        << constants::config::pipe_to_key << "=" << config.pipe_to << "\n"
        << constants::config::prompt_key << "=" << config.prompt << "\n";
-  return platform::replace_file(path, text.str());
+  return platform::create_directories(path.parent_path()).and_then([&] {
+    return platform::replace_file(path, text.str());
+  });
 }
 } // namespace
 

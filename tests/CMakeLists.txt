@@ -1,4 +1,4 @@
-list(APPEND CMAKE_PREFIX_PATH "$ENV{HOME}/.local/share/asryx/deps/libassert/install")
+list(APPEND CMAKE_PREFIX_PATH "$ENV{HOME}/.local/share/osyx/asryx/deps/libassert/install")
 
 find_package(libassert CONFIG REQUIRED)
 

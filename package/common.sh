@@ -10,9 +10,9 @@ die() {
 
 [[ ${HOME:-} == /* && $HOME != / ]] || die "expected an absolute, non-root HOME"
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." || die "cannot locate repository"
-share="$HOME/.local/share/asryx"
+share="$HOME/.local/share/osyx/asryx"
 binary="$HOME/.local/bin/asryx"
-config="$HOME/.asryx.conf"
+config="$HOME/.config/osyx/asryx/config.conf"
 
 require() {
   local tool missing=()

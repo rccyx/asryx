@@ -3,4 +3,4 @@
 source "$(dirname -- "$0")/common.sh" || exit 1
 
 rm -f -- "$binary" "$config"
-rm -rf -- "$share" "$HOME/.local/state/asryx"
+rm -rf -- "$share" "$HOME/.local/state/osyx/asryx"

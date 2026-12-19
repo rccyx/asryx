@@ -11,7 +11,7 @@ inline constexpr std::string_view app_name = "asryx";
 
 namespace config {
 
-inline constexpr std::string_view file_name = ".asryx.conf";
+inline constexpr std::string_view file_name = ".config/osyx/asryx/config.conf";
 inline constexpr std::string_view model_key = "model";
 inline constexpr std::string_view language_key = "language";
 inline constexpr std::string_view pipe_to_key = "pipe_to";
@@ -25,7 +25,7 @@ inline constexpr std::string_view english_language = "en";
 
 namespace runtime {
 
-inline constexpr std::string_view state_dir_rel = ".local/state/asryx";
+inline constexpr std::string_view state_dir_rel = ".local/state/osyx/asryx";
 inline constexpr std::string_view lock_dir_name = "lock";
 inline constexpr std::string_view recorder_pid_file = "rec.pid";
 inline constexpr std::string_view recorder_wav_file = "recording.wav";
@@ -60,9 +60,9 @@ namespace paths {
 
 inline constexpr std::string_view local_bin_dir_rel = ".local/bin";
 inline constexpr std::string_view asryx_bin_rel = ".local/bin/asryx";
-inline constexpr std::string_view data_dir_rel = ".local/share/asryx";
-inline constexpr std::string_view models_dir_rel = ".local/share/asryx/models";
-inline constexpr std::string_view whisper_checkout_rel = ".local/share/asryx/deps/whisper.cpp";
+inline constexpr std::string_view data_dir_rel = ".local/share/osyx/asryx";
+inline constexpr std::string_view models_dir_rel = ".local/share/osyx/asryx/models";
+inline constexpr std::string_view whisper_checkout_rel = ".local/share/osyx/asryx/deps/whisper.cpp";
 inline constexpr std::string_view VAD_MODEL_FILE = "ggml-silero-v6.2.0.bin";
 
 inline std::filesystem::path config_path(const std::filesystem::path& home)

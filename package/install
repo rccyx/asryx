@@ -20,6 +20,7 @@ install -Dm755 "$built_binary" "$binary"
 
 model=base.en
 if [[ ! -e $config ]]; then
+  mkdir -p "${config%/*}"
   printf 'model=%s\nlanguage=auto\npipe_to=\n' "$model" > "$config"
 fi
 

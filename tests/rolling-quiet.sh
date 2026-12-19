@@ -7,18 +7,18 @@ fi
 
 binary="$(realpath "$1")"
 root="$(mktemp -d)"
-model_dir="$HOME/.local/share/asryx/models"
-mkdir -p "$root/home/.local/share/asryx" "$root/runtime" "$root/bin"
-ln -s "$model_dir" "$root/home/.local/share/asryx/models"
-if [[ -f "$HOME/.asryx.conf" ]]; then
-  sed '/^pipe_to=/d' "$HOME/.asryx.conf" > "$root/home/.asryx.conf"
+model_dir="$HOME/.local/share/osyx/asryx/models"
+mkdir -p "$root/home/.local/share/osyx/asryx" "$root/home/.config/osyx/asryx" "$root/runtime" "$root/bin"
+ln -s "$model_dir" "$root/home/.local/share/osyx/asryx/models"
+if [[ -f "$HOME/.config/osyx/asryx/config.conf" ]]; then
+  sed '/^pipe_to=/d' "$HOME/.config/osyx/asryx/config.conf" > "$root/home/.config/osyx/asryx/config.conf"
 fi
 export HOME="$root/home" XDG_RUNTIME_DIR="$root/runtime" XDG_SESSION_TYPE=wayland
 export PATH="$root/bin:$PATH"
 export ASRYX_TEST_WRITTEN="$root/written" ASRYX_TEST_CLIPBOARD="$root/clipboard"
 export ASRYX_TEST_NOTIFY="$root/notify"
 # A mocked recorder, notification and clipboard with real worker/model inference.
-session="$HOME/.local/state/asryx/sessions/active"
+session="$HOME/.local/state/osyx/asryx/sessions/active"
 cleanup() {
   "$binary" cancel >/dev/null 2>&1 || true
   rm -rf -- "$root"

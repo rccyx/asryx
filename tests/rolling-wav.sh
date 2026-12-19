@@ -9,14 +9,14 @@ fi
 binary="$(realpath "$1")"
 runtime_root="$(mktemp -d)"
 trap 'rm -rf -- "$runtime_root"' EXIT
-model_dir="$HOME/.local/share/asryx/models"
-mkdir -p "$runtime_root/home/.local/share/asryx"
-ln -s "$model_dir" "$runtime_root/home/.local/share/asryx/models"
-if [[ -f "$HOME/.asryx.conf" ]]; then
-  cp -- "$HOME/.asryx.conf" "$runtime_root/home/.asryx.conf"
+model_dir="$HOME/.local/share/osyx/asryx/models"
+mkdir -p "$runtime_root/home/.local/share/osyx/asryx" "$runtime_root/home/.config/osyx/asryx"
+ln -s "$model_dir" "$runtime_root/home/.local/share/osyx/asryx/models"
+if [[ -f "$HOME/.config/osyx/asryx/config.conf" ]]; then
+  cp -- "$HOME/.config/osyx/asryx/config.conf" "$runtime_root/home/.config/osyx/asryx/config.conf"
 fi
 export HOME="$runtime_root/home"
-session="$HOME/.local/state/asryx/sessions/active"
+session="$HOME/.local/state/osyx/asryx/sessions/active"
 mkdir -p "$session"
 cp -- "$2" "$session/recording.wav"
 touch "$session/stream.finish"

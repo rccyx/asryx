@@ -15,14 +15,14 @@ case "$mode" in
 esac
 script_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 root="$(mktemp -d)"
-model_dir="$HOME/.local/share/asryx/models"
-source_config="$HOME/.asryx.conf"
+model_dir="$HOME/.local/share/osyx/asryx/models"
+source_config="$HOME/.config/osyx/asryx/config.conf"
 
 # A real worker and model, but isolated capture, clipboard, config and runtime.
-mkdir -p "$root/home/.local/share/asryx" "$root/runtime" "$root/bin"
-ln -s "$model_dir" "$root/home/.local/share/asryx/models"
+mkdir -p "$root/home/.local/share/osyx/asryx" "$root/home/.config/osyx/asryx" "$root/runtime" "$root/bin"
+ln -s "$model_dir" "$root/home/.local/share/osyx/asryx/models"
 if [[ -f "$source_config" ]]; then
-  sed '/^pipe_to=/d' "$source_config" > "$root/home/.asryx.conf"
+  sed '/^pipe_to=/d' "$source_config" > "$root/home/.config/osyx/asryx/config.conf"
 fi
 export HOME="$root/home"
 export XDG_RUNTIME_DIR="$root/runtime"
@@ -33,7 +33,7 @@ export ASRYX_TEST_TAIL_SAMPLES="${ASRYX_TEST_TAIL_SAMPLES:-3200}"
 export ASRYX_TEST_WRITTEN="$root/written"
 export ASRYX_TEST_CLIPBOARD="$root/clipboard"
 export ASRYX_TEST_NOTIFICATIONS="$root/notifications"
-session="$HOME/.local/state/asryx/sessions/active"
+session="$HOME/.local/state/osyx/asryx/sessions/active"
 
 cleanup() {
   if [[ -e "$root/stream.pid.saved" ]]; then

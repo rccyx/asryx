@@ -25,7 +25,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(BUILD_TESTS "Build tests" OFF)
 
-find_package(ryx CONFIG QUIET HINTS "$ENV{HOME}/.local/share/asryx/deps/ryx/install")
+find_package(ryx CONFIG QUIET HINTS "$ENV{HOME}/.local/share/osyx/asryx/deps/ryx/install")
 if(NOT ryx_FOUND)
   message(FATAL_ERROR "missing RYX package. run ./package/setup first.")
 endif()
@@ -42,7 +42,7 @@ set_property(
   PROPERTY STRINGS cpu cuda vulkan
 )
 
-set(WHISPER_SOURCE_DIR "$ENV{HOME}/.local/share/asryx/deps/whisper.cpp")
+set(WHISPER_SOURCE_DIR "$ENV{HOME}/.local/share/osyx/asryx/deps/whisper.cpp")
 
 if(NOT EXISTS "${WHISPER_SOURCE_DIR}/CMakeLists.txt")
   message(
