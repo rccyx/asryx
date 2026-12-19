@@ -6,8 +6,6 @@
   </a>
 </p>
 
-
-
 ## Overview
 
 Ultra-lightweight C++ speech recognition program, offline and native for Linux. 
@@ -16,14 +14,27 @@ This is a [CLI](#cli) that's also a stateless toggle (you can [keybind](#keybind
 
 Runs local transcription against [GGML Whisper](https://github.com/ggml-org/whisper.cpp), linked in [process](/src/engine/transcription/whisper/api.cpp).
 
-> [!IMPORTANT]
-> Since `v3`, I implemented a [rolling transcription model](#architecture). Transcription runs while you speak. Stop latency depends on how much audio and recovery work remains.
+And no, this is not another Whisper wrapper.
+
+I built a custom [rolling transcription architecture](#architecture) around Whisper and [Silero VAD](https://github.com/snakers4/silero-vad) so it runs close to streaming on a plain laptop (~1s regardless of how long I speak on my rig). 
+
+Plus it's super fast, crash proof, hallucination resistant. But more on this later.
 
 Daemonless. There is no ASR server, permanent background daemon, hosted API, cloud, Python/PyTorch abstractions, pip, cargo, npm, Docker, GUIs, dashboards, subscriptions, telemetry, etc.
 
 Nothing but bare metal and open weights.
 
-Runs on the CPU by default (AVX2/AVX-512 on supported hardware). [GPU](docs/gpu.md) is also supported (opt in).
+Runs on the CPU by default (AVX2/AVX-512 on supported hardware). 
+
+[GPU](docs/gpu.md) is also supported (opt in). CUDA and Vulkan.
+
+Built assuming you're a totally normal human being running a normal laptop, not a degen sitting on a rack of liquid cooled fanned out RTXs priced like a square foot in Manhattan, and don't want to stream your voice 24/7 to "allow us to improve the model for everyone".
+
+My current laptop is some mid range i7 with 32 GB RAM and integrated Intel graphics.
+
+I personally only use ultrabooks, so I rent cloud VMs for heavy compute. 
+
+Speaking of compute.
 
 The final ELF binary is ~2.56 MB.
 
@@ -43,7 +54,7 @@ You press a key once, say you hit `Alt + W` (or whatever [keybind](#keybind) you
 
 You get a native Linux notification, it says "recording...".
 
-You can walk around and talk (no need to press and hold anything) as long as you want. The worker transcribes what you have already said while you continue talking and retries on suspicious output. 
+You can walk around and talk (no need to press and hold anything) as long as you want. The worker transcribes what you have already said while you continue talking and retries on suspicious output in the background. 
 
 The transcription is made to be **extremely reliable.** 
 
@@ -51,17 +62,27 @@ You can spend 20 minutes in a complete zen flow state, talking through an idea y
 
 Twenty minutes of pure unadulterated alpha gone to dust.
 
-The program writes the original audio to disk as you speak and progressively saves the transcription alongside it. If inference fails, the recorder crashes, clipboard delivery fails, pkill, shutdown, etc, the captured audio and any committed text are retained locally for recovery (10 days).
+The program writes the original audio to disk as you speak and progressively saves the transcription alongside it. If inference fails, the recorder crashes, clipboard delivery fails, pkill, shutdown, etc, the captured audio and any committed text are retained locally for recovery (for 10 days).
 
 Plus it runs offline, so an interrupted internet connection can't affect the recording.
 
 I built this around the assumption that what you're saying might be irreplaceable. **An inference failure should never cost the recording.**
 
+
+> [!NOTE]
+> Reliability and accuracy are two different things though:
+>
+> This is Whisper running locally. There are no LLMs rewriting your transcript afterward, no cloud APIs, and no GPU clusters cleaning up output behind the scenes.
+>
+> There are two kinds of Whisper failures:
+> - **Hallucinations:** outputting "Hey, Hey, Hey", "Thank you for watching", or dropping a lone comma after 20 seconds of talking. The rolling worker checks for these in the background and retries them from the raw audio.
+> - **Misheard words:** the model weights simply picking the wrong word. No runtime can fix that. If you want higher raw accuracy, step up to a stronger model like `large-v3-turbo` (or a quantized build of it). More on this later.
+
 Done rambling?
 
 Hit `Alt + W` again, it launches, stops recording, finishes the remaining audio using the local [Whisper](https://github.com/openai/whisper) model (you choose/download through the CLI) and [VAD](https://developers.openai.com/api/docs/guides/realtime-vad) model, copies the entire text, notifies you, or pipes to another command, archives the session, and kills itself again (back to 0 MB RAM).
 
-Optional [advanced options](#advanced) also exists (GPU acceleration, quantization, build tuning). 
+Optional [advanced options](#advanced) exists (GPU acceleration, quantization, build tuning). 
 
 ## Architecture 
 
@@ -419,9 +440,11 @@ The primary audio buffer holds up to 25 seconds (1.60 MB of floating-point PCM),
 
 When you hit the toggle again, the recorder stops and the worker finishes the remaining audio.
 
-I spoke for 11 minutes straight using `small.en`. It took 7 seconds after stopping to get the entire transcription.
+Earlier, I spoke for 26 minutes straight using `small.en` on the CPU. Flow state, no interruptions.
 
-Earlier, I spoke for 26 minutes straight using `small.en`. It took exactly 3 seconds after stopping to copy everything to my clipboard.
+It took exactly 3 seconds after stopping to copy everything to the clipboard.
+
+With [Vulkan](docs/gpu.md) on a mid-range Intel notebook with no dedicated GPU (heats up on heavy compute and can't run games), stop latency drops is (~1 second max) even after talking for 3 minutes straight.
 
 When transcription finishes, the transcript is copied, the model context is released, the rolling session is archived, and the process exits.
 
@@ -859,6 +882,8 @@ Examples:
 Want smaller/faster local copies of any of these? See [Quantization](/docs/quantization.md).
 
 I personally use a quantized `medium.en` for my main rig.
+
+On a normal laptop, `small.en` hits a great balance of speed and accuracy. If you have stronger hardware (or a dedicated GPU) and want maximum word accuracy, use `large-v3-turbo` or quantize it.
 
 ## Configuration
 
