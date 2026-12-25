@@ -1,0 +1,3 @@
+#!/bin/sh
+for message; do :; done
+printf '%s\n' "$message" >>"$ASRYX_TEST_DESK/notifications"

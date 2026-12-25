@@ -26,9 +26,9 @@ runs:
           hashFiles(
             'CMakeLists.txt',
             'CMakePresets.json',
+            'package/common.sh',
             'package/install',
-            'package/lib/**',
-            'versions/**'
+            'package/setup'
           ) }}
         restore-keys: |
           ${{ runner.os }}-install-${{ inputs.backend }}-${{ inputs.dev }}-

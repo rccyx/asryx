@@ -1,0 +1,33 @@
+list(APPEND CMAKE_PREFIX_PATH "${DEPS_DIR}/libassert/install")
+find_package(libassert CONFIG REQUIRED)
+
+# helpers sit next to the tests that use them, and only a file with a main is a test
+file(GLOB_RECURSE FILES CONFIGURE_DEPENDS "*.cpp")
+add_library(unit_support STATIC)
+add_custom_target(unit_tests)
+
+function(configure target)
+  target_link_libraries(${target} PUBLIC asryx_core libassert::assert)
+  enable_warnings(${target})
+  enable_hardening(${target})
+  enable_sanitizers(${target})
+endfunction()
+
+foreach(file ${FILES})
+  file(STRINGS "${file}" main REGEX "^int main\\(")
+  if(NOT main)
+    target_sources(unit_support PRIVATE "${file}")
+    continue()
+  endif()
+  cmake_path(RELATIVE_PATH file BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE name)
+  cmake_path(REMOVE_EXTENSION name)
+  string(REPLACE "/" "_" target "${name}")
+  add_executable(${target} "${file}")
+  target_link_libraries(${target} PRIVATE unit_support)
+  configure(${target})
+  add_dependencies(unit_tests ${target})
+  add_test(NAME ${name} COMMAND ${target})
+endforeach()
+
+target_include_directories(unit_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+configure(unit_support)

@@ -15,7 +15,7 @@ DELETE_CALLS = [
 
 ALLOWED_FILES = {
     "src/platform/fs.cpp",
-    "tests/test_main.cpp",
+    "tests/unit/harness/home.cpp",
 }
 
 violations: list[str] = []

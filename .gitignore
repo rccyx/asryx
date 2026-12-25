@@ -29,7 +29,4 @@ compile_commands.json
 
 # local presets
 CMakeUserPresets.json
-
-# runtime crumbs from local testing
-.asryx-test-home/
-.asryx-test-runtime/
+__pycache__/

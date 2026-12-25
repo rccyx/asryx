@@ -45,5 +45,5 @@ tidy tests build/test || status=1
 # run cppcheck separately with the project suppression list.
 cppcheck --quiet --enable=all --error-exitcode=1 --inline-suppr \
   --suppress=checkersReport --suppress=missingInclude --suppress=normalCheckLevelMaxBranches \
-  --suppressions-list=cppcheck.suppressions --std=c++23 -I src -I tests -I . src tests || status=1
+  --suppressions-list=cppcheck.suppressions --std=c++23 -I src -I tests/unit src tests/unit || status=1
 exit "$status"

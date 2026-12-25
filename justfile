@@ -29,10 +29,9 @@ cpp_sources := "find src tests -type f \\( -name '*.cpp' -o -name '*.hpp' -o -na
 @format-check:
 	{{cpp_sources}} | xargs -0 -r clang-format --dry-run --Werror
 
-@test:
-	CC=clang CXX=clang++ cmake --preset test
-	cmake --build --preset test --target asryx_tests
-	ctest --preset test
+# just test, just test unit, just test integration
+@test suite="all":
+	bash ./package/test {{suite}}
 
 @install:
 	bash ./package/install
@@ -50,7 +49,7 @@ cpp_sources := "find src tests -type f \\( -name '*.cpp' -o -name '*.hpp' -o -na
 	bash ./package/lint
 
 @shellcheck:
-	shellcheck -x package/*
+	shellcheck -x package/* tests/integration/desktop/wl-copy tests/integration/desktop/notify-send
 
 @build:
 	bash ./package/build
@@ -63,11 +62,11 @@ cpp_sources := "find src tests -type f \\( -name '*.cpp' -o -name '*.hpp' -o -na
 
 @sanitizers:
 	CC=clang CXX=clang++ cmake --preset asan
-	cmake --build --preset asan --target asryx_tests
+	cmake --build --preset asan --target unit_tests
 	ctest --preset asan
 	CC=clang CXX=clang++ cmake --preset ubsan
-	cmake --build --preset ubsan --target asryx_tests
+	cmake --build --preset ubsan --target unit_tests
 	ctest --preset ubsan
 
 @clean:
-	rm -rf build .cache .asryx-test-home .asryx-test-runtime
+	rm -rf build .cache
