@@ -52,7 +52,7 @@ endif()
 
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/*.[ch]pp")
 list(REMOVE_ITEM SOURCES "${PROJECT_SOURCE_DIR}/src/main.cpp")
-add_library(asryx_core STATIC ${SOURCES})
+add_library(asryx_core OBJECT ${SOURCES})
 target_include_directories(asryx_core PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_compile_definitions(asryx_core PRIVATE ASRYX_BACKEND_${BACKEND_NAME}=1)
 target_link_libraries(asryx_core PUBLIC ryx::ryx whisper)

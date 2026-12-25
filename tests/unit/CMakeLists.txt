@@ -3,7 +3,7 @@ find_package(libassert CONFIG REQUIRED)
 
 # helpers sit next to the tests that use them, and only a file with a main is a test
 file(GLOB_RECURSE FILES CONFIGURE_DEPENDS "*.cpp")
-add_library(unit_support STATIC)
+add_library(unit_support OBJECT)
 add_custom_target(unit_tests)
 
 function(configure target)
