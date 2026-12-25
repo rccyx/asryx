@@ -54,18 +54,7 @@ jobs:
 
   test:
     needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: unit, logic without models
-            suite: unit
-          - name: integration, real binary and Whisper on real speech
-            suite: integration
-    name: test (${{ matrix.name }})
     uses: ./.github/workflows/on-workflow-call-test.yml
-    with:
-      suite: ${{ matrix.suite }}
 
   sanitizers:
     needs: build

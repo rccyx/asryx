@@ -2,18 +2,20 @@ name: test
 
 on:
   workflow_call:
-    inputs:
-      suite:
-        description: "unit or integration"
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 jobs:
   test:
+    name: ${{ matrix.suite }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - unit
+          - integration
     steps:
       - name: checkout
         uses: actions/checkout@v4
@@ -26,5 +28,5 @@ jobs:
         with:
           dev: "true"
 
-      - name: ${{ inputs.suite }} tests
-        run: just test ${{ inputs.suite }}
+      - name: test
+        run: just test ${{ matrix.suite }}

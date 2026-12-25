@@ -16,8 +16,8 @@ integration() {
   for model in ggml-base.en.bin ggml-silero-v6.2.0.bin; do
     [[ -s $share/models/$model ]] || die "missing $model, run ./package/install first"
   done
-  build
-  export ASRYX_BINARY=$built_binary PYTHONDONTWRITEBYTECODE=1
+  ./package/build
+  export ASRYX_BINARY=build/release/asryx PYTHONDONTWRITEBYTECODE=1
   printf '%s\0' tests/integration/test_*.py | xargs -0 -n 1 -P "$(( ($(nproc) + 3) / 4 ))" python3
 }
 
