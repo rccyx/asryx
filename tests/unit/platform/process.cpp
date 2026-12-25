@@ -25,7 +25,9 @@ void exit_code_is_reported()
 
 void fatal_signal_is_reported()
 {
-  ASSERT(platform::run_process_blocking({"sh", "-c", "kill -9 $$"})->signal == SIGKILL);
+  const auto killed = platform::run_process_blocking({"sh", "-c", "kill -9 $$"});
+  ASSERT(killed);
+  ASSERT(killed->signal == SIGKILL);
 }
 
 void missing_command_keeps_its_errno()
@@ -40,7 +42,9 @@ void exited_child_is_not_running()
   siginfo_t info{};
   ASSERT(waitid(P_PID, static_cast<id_t>(child), &info, WEXITED | WNOWAIT) == 0);
   ASSERT(!platform::is_process_running(child));
-  ASSERT(platform::wait_process(child)->code == 0);
+  const auto exited = platform::wait_process(child);
+  ASSERT(exited);
+  ASSERT(exited->code == 0);
 }
 
 void input_past_the_pipe_buffer_arrives_whole()

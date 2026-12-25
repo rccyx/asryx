@@ -21,21 +21,27 @@ void installed_model_becomes_active()
   const harness::TemporaryHome home;
   model_test::place_model("base");
   ASSERT(tag_from(model::use_model("base")).empty());
-  ASSERT(config::load_config()->model == "base");
+  const auto cfg = config::load_config();
+  ASSERT(cfg);
+  ASSERT(cfg->model == "base");
 }
 
 void unknown_language_is_not_saved()
 {
   const harness::TemporaryHome home;
   ASSERT(tag_from(model::use_language("jrnfejfef")) == "LanguageUnsupported");
-  ASSERT(config::load_config()->language == "auto");
+  const auto cfg = config::load_config();
+  ASSERT(cfg);
+  ASSERT(cfg->language == "auto");
 }
 
 void english_only_model_refuses_other_languages()
 {
   const harness::TemporaryHome home;
   ASSERT(tag_from(model::use_language("fr")) == "LanguageNeedsMultilingual");
-  ASSERT(config::load_config()->language == "auto");
+  const auto cfg = config::load_config();
+  ASSERT(cfg);
+  ASSERT(cfg->language == "auto");
 }
 
 void multilingual_model_accepts_other_languages()
@@ -55,7 +61,9 @@ void quantized_english_only_model_refuses_the_saved_language()
   ASSERT(tag_from(model::use_model("base")).empty());
   ASSERT(tag_from(model::use_language("fr")).empty());
   ASSERT(tag_from(model::use_model("base.en-q5_1")) == "LanguageNeedsMultilingual");
-  ASSERT(config::load_config()->model == "base");
+  const auto cfg = config::load_config();
+  ASSERT(cfg);
+  ASSERT(cfg->model == "base");
 }
 
 } // namespace

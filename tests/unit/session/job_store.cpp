@@ -46,7 +46,9 @@ void later_attempt_replaces_the_saved_one()
   ASSERT(store.save(job));
   job.attempt = 2;
   ASSERT(store.save(job));
-  ASSERT(store.load(0)->attempt == 2);
+  const auto loaded = store.load(0);
+  ASSERT(loaded);
+  ASSERT(loaded->attempt == 2);
 }
 
 void failed_transcript_write_keeps_the_previous_text()
