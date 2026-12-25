@@ -20,7 +20,6 @@ private:
   int _opened;
 
 public:
-  // O_EXCL by default, since a transcript is written once. job temps pass O_TRUNC
   explicit TranscriptFile(const std::filesystem::path& path, int mode = O_EXCL)
       : _fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | mode, 0600))
       , _opened(_fd >= 0 ? 0 : errno)
@@ -36,7 +35,6 @@ public:
       ::close(_fd);
     }
   }
-  // the errno open failed with, so callers report why the file couldn't be created
   [[nodiscard]] ryx::Result<void, std::error_code> opened() const
   {
     if (_fd < 0) {
@@ -80,7 +78,6 @@ public:
   explicit JobStore(std::filesystem::path dir);
   ryx::Result<void, std::error_code> save(const engine::transcription::rolling::Job& job) const;
   ryx::Result<void, std::error_code> transcript(std::string_view text) const;
-  // a record that doesn't parse back into a sane job fails with bad_message
   ryx::Result<engine::transcription::rolling::Job, std::error_code> load(std::uint64_t id) const;
   ryx::Result<void, engine::transcription::rolling::Fault> write_coverage(std::uint64_t count,
                                                                           std::uint64_t end) const;

@@ -2,6 +2,7 @@
 
 #include "constants/constants.hpp"
 #include "engine/engine.hpp"
+#include "engine/transcription/rolling/rolling.hpp"
 #include "engine/transcription/vad/speech.hpp"
 #include "platform/process.hpp"
 #include "platform/report.hpp"
@@ -57,7 +58,8 @@ ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> _keep(c
   return session::retain(dir)
       .transform([warned](const Path& kept) {
         std::cerr << "recording kept in " << kept << '\n';
-        engine::notify(warned ? "transcription failed (@see " + kept.filename().string() + ")."
+        engine::notify(warned ? std::string(constants::notifications::transcription_failed) +
+                                    std::string(constants::notifications::see_latest)
                               : "no output");
         return std::optional<transcription::Delivery>{};
       })
@@ -71,7 +73,36 @@ bool _waiting(const Path& dir, const std::optional<pid_t>& pid)
          pid && _worker_pid(dir) == pid;
 }
 
-// what the recording loses when capture ended early or the WAV had to be salvaged
+bool _worker_failed(const Path& dir)
+{
+  return !std::filesystem::exists(dir / "stream.done") ||
+         std::filesystem::exists(dir / "stream.failed");
+}
+
+std::string _clock(std::uint64_t seconds)
+{
+  const auto rest = std::to_string(seconds % 60);
+  return std::to_string(seconds / 60) + (rest.size() == 1 ? ":0" : ":") + rest;
+}
+
+std::string _review(const Path& dir)
+{
+  constexpr auto RATE = engine::transcription::rolling::RATE;
+  std::ifstream in(dir / "unresolved.tsv");
+  std::string review;
+  std::uint64_t begin = 0;
+  std::uint64_t end = 0;
+  std::string rest;
+  for (unsigned count = 0; in >> begin >> end && std::getline(in, rest); ++count) {
+    if (count == 3) {
+      return review + " and more";
+    }
+    review +=
+        (review.empty() ? "" : ", ") + _clock(begin / RATE) + "-" + _clock((end + RATE - 1) / RATE);
+  }
+  return review;
+}
+
 std::string _warning(const Path& dir)
 {
   auto warning = _first_line(dir / "stream.warning");
@@ -113,13 +144,13 @@ Settled _delivery(const Path& dir, const std::string& output, const std::string&
                                                                      .config = {},
                                                                      .clipboard = {},
                                                                      .copied = {},
-                                                                     .pipe_failed = false}));
+                                                                     .pipe_failed = false,
+                                                                     .review = _review(dir)}));
 }
 
 auto _report_failure(const Path& dir, platform::Exit code)
 {
   return [&dir, code](const auto& failure) {
-    // a cancel tears the worker's inputs down on purpose, so nothing failed
     if (session::cancel_requested(dir)) {
       return platform::Exit::ok;
     }
@@ -137,11 +168,6 @@ auto _report_failure(const Path& dir, platform::Exit code)
 
 } // namespace
 
-std::string describe(const WorkerReport& report)
-{
-  return report.text.empty() ? "the worker exited without a report" : report.text;
-}
-
 bool active(const Path& dir)
 {
   return session::current_boot(dir) && std::filesystem::exists(dir / "stream.pid");
@@ -149,8 +175,7 @@ bool active(const Path& dir)
 
 std::optional<pid_t> live_recorder_pid(const Path& dir)
 {
-  // Keep the capture PID alongside the worker PID. A missing primary PID
-  // file must not prevent the controller from stopping its own recorder.
+  // rec.pid can go missing, so stream.pid has the recorder too
   std::ifstream in(dir / "stream.pid");
   std::string line;
   if (std::getline(in, line) && std::getline(in, line)) {
@@ -166,8 +191,6 @@ ryx::Result<void, std::error_code> start(const Path& dir, pid_t recorder)
                                             (dir / "stream.err").string())
       .and_then([&](pid_t child) {
         auto saved = _save_pids(dir, child, recorder);
-        // a worker nobody can find again would decode forever, so it goes now.
-        // the failure that got us here is the one worth reporting
         if (!saved && platform::stop_process(child, SIGKILL)) {
           (void)platform::wait_process(child);
         }
@@ -202,35 +225,18 @@ ryx::Result<void, std::error_code> cancel_worker(const Path& dir)
       });
 }
 
-ryx::Result<void, platform::FileFault> mark_transcribing(const Path& dir)
+ryx::Result<void, platform::FileFault> signal_finish(const Path& dir, std::optional<int> signal)
 {
-  return session::write_state(dir, constants::runtime::transcribing_state)
-      .transform_error(platform::at(dir))
-      .and_then([&dir] { return _touch(dir / "stream.stopping"); });
-}
-
-ryx::Result<bool, std::error_code> stop_capture(const Path& dir)
-{
-  const auto recorder = live_recorder_pid(dir);
-  if (!recorder) {
-    return ryx::ok(true);
-  }
-  return engine::stop_recording(*recorder).transform([&](int signal) {
-    const auto saved = platform::write_file(dir / "rec.stop", std::to_string(signal) + "\n");
+  if (signal) {
+    const auto saved = platform::write_file(dir / "rec.stop", std::to_string(*signal) + "\n");
     if (!saved) {
-      std::cerr << "[RecorderSignalWriteFailed] " << dir << " signal=" << signal << ' '
+      std::cerr << "[RecorderSignalWriteFailed] " << dir << " signal=" << *signal << ' '
                 << platform::describe(saved.error()) << '\n';
+      signal.reset();
     }
-    return signal != SIGINT || !saved;
-  });
-}
-
-ryx::Result<void, platform::FileFault> signal_finish(const Path& dir, bool interrupted)
-{
-  // capture exiting on its own still leaves a decoded prefix and maybe unread
-  // PCM, so this hotkey finishes it like any other stop
-  auto marked = interrupted ? _touch(dir / "stream.interrupted")
-                            : ryx::Result<void, platform::FileFault>(ryx::ok());
+  }
+  auto marked = signal == SIGINT ? ryx::Result<void, platform::FileFault>(ryx::ok())
+                                 : _touch(dir / "stream.interrupted");
   return marked.and_then([&dir] { return _touch(dir / "stream.finish"); });
 }
 
@@ -244,23 +250,14 @@ ryx::Result<void, std::error_code> await_worker(const Path& dir)
   return cancel_worker(dir);
 }
 
-ryx::Result<void, WorkerReport> worker_succeeded(const Path& dir)
-{
-  if (session::cancel_requested(dir) || (std::filesystem::exists(dir / "stream.done") &&
-                                         !std::filesystem::exists(dir / "stream.failed")))
-  {
-    return ryx::ok();
-  }
-  return ryx::err(WorkerReport{.text = _first_line(dir / "stream.failed")});
-}
-
 ryx::Result<std::optional<transcription::Delivery>, platform::FileFault> settle(const Path& dir)
 {
   const auto transcript = dir / "transcript.txt";
-  const auto finished = worker_succeeded(dir);
   auto warning = _warning(dir);
-  if (!finished && !session::cancel_requested(dir)) {
-    warning += "\n[RollingFailed] " + describe(finished.error());
+  if (_worker_failed(dir) && !session::cancel_requested(dir)) {
+    const auto report = _first_line(dir / "stream.failed");
+    warning += "\n[RollingFailed] " +
+               (report.empty() ? std::string("the worker exited without a report") : report);
     warning += "\n" + recover_failed_worker(dir);
   }
   if (session::cancel_requested(dir)) {
@@ -295,8 +292,6 @@ platform::Exit run_worker()
 {
   using platform::Exit;
   const auto dir = platform::get_runtime_directory();
-  // the controller reads stream.failed and reports it as its own failure, so the
-  // worker's report goes there and into stream.err
   const auto fail = [&dir](Exit code) {
     return _report_failure(dir, code);
   };

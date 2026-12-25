@@ -5,8 +5,7 @@
 
 namespace platform {
 
-// the exit status contract. hotkey scripts branch on these, so main translates a
-// failure into one of them once, and nothing below main returns a bare integer
+// hotkey scripts branch on these numbers
 enum class Exit : int
 {
   ok = EX_OK,

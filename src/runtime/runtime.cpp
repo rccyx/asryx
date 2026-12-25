@@ -25,7 +25,6 @@ namespace {
 using platform::Exit;
 using Path = std::filesystem::path;
 
-// what the recorder and the worker said on their way down
 std::string _diagnostics(const Path& dir)
 {
   std::ostringstream content;
@@ -38,8 +37,6 @@ std::string _diagnostics(const Path& dir)
   return content.str();
 }
 
-// recovery's own failures never replace the one being recovered from, but they're
-// still said out loud
 template <class Result> void _also(const Result& result, std::string_view what)
 {
   if (!result) {
@@ -47,7 +44,6 @@ template <class Result> void _also(const Result& result, std::string_view what)
   }
 }
 
-// keeps the session for a later look, after making sure nothing is still writing to it
 void _preserve(const Path& dir, std::string log)
 {
   const bool capturing =
@@ -86,7 +82,6 @@ Exit _done()
   return Exit::ok;
 }
 
-// reports a failure that happened before this invocation owned the session
 auto _report(Exit code)
 {
   return [code](const auto& failure) {
@@ -96,7 +91,6 @@ auto _report(Exit code)
   };
 }
 
-// reports a failure while holding the session, and leaves it recoverable
 auto _fail(const Path& dir, Exit code)
 {
   return [&dir, code](const auto& failure) {
@@ -147,6 +141,7 @@ Exit _delivered(std::optional<transcription::Delivery>& delivery)
 Exit _finish_rolling(const Path& dir)
 {
   return stream::finish(dir).match(_delivered, ryx::on<"StateUnwritable">(_fail(dir, Exit::io)),
+                                   ryx::on<"StopUnannounced">(_fail(dir, Exit::io)),
                                    ryx::on<"RecorderUnstoppable">(_fail(dir, Exit::software)),
                                    ryx::on<"FinishUnsignalled">(_fail(dir, Exit::io)),
                                    ryx::on<"WorkerUnstoppable">(_fail(dir, Exit::software)),
@@ -195,20 +190,15 @@ Exit _toggle(const Path& dir)
   return recorder ? _transcribe(dir, *recorder) : _start(dir);
 }
 
-ryx::Result<void, std::error_code> _mark_cancel(const Path& dir, bool rolling)
+auto _mark_cancel(const Path& dir, bool worker_running)
 {
-  if (!rolling) {
-    return ryx::ok();
-  }
-  return session::create_cancel_marker(dir).transform([](bool) {});
-}
-
-ryx::Result<void, std::error_code> _stop(std::optional<pid_t> recorder)
-{
-  if (!recorder) {
-    return ryx::ok();
-  }
-  return engine::stop_recording(*recorder).transform([](int) {});
+  return ryx::run<"CancelUnmarked">([&dir, worker_running]() -> ryx::Result<void, std::error_code> {
+           if (!worker_running) {
+             return ryx::ok();
+           }
+           return session::create_cancel_marker(dir).transform([](bool) {});
+         })
+      .msg<"couldn't mark the session cancelled">();
 }
 
 Exit _cancel_recording(const Path& dir)
@@ -218,11 +208,9 @@ Exit _cancel_recording(const Path& dir)
   if (!recorder && !rolling) {
     return _done();
   }
-  return ryx::run<"CancelUnmarked">([&] { return _mark_cancel(dir, rolling); })
-      .msg<"couldn't mark the session cancelled">()
-      .next<"RecorderUnstoppable">([&] { return _stop(recorder); })
-      .msg<"the recorder didn't stop, the recording is kept">()
-      .next<"SessionUncleaned">([&] { return session::clean_payload(dir); })
+  return _mark_cancel(dir, rolling)
+      .next([recorder] { return session::stop_recorder(recorder); })
+      .next<"SessionUncleaned">([&](std::optional<int>) { return session::clean_payload(dir); })
       .msg<"couldn't clean up the cancelled session">()
       .ctx(dir)
       .match(
@@ -235,18 +223,14 @@ Exit _cancel_recording(const Path& dir)
           ryx::on<"SessionUncleaned">(_fail(dir, Exit::io)));
 }
 
-// the transcribing invocation owns the session, so this only asks it to stop
 Exit _cancel_transcribing(const Path& dir)
 {
-  return ryx::run<"CancelUnmarked">([&dir] { return session::create_cancel_marker(dir); })
-      .msg<"couldn't mark the session cancelled">()
-      .ctx(dir)
-      .match([](bool) { return Exit::ok; }, ryx::on<"CancelUnmarked">(_report(Exit::io)));
+  return _mark_cancel(dir, true).ctx(dir).match([] { return Exit::ok; },
+                                                ryx::on<"CancelUnmarked">(_report(Exit::io)));
 }
 
 using Locked = Exit (*)(const Path&);
 
-// runs locked with the session lock held, and busy when another invocation holds it
 Exit _locked(const Path& dir, Locked locked, Locked busy)
 {
   return ryx::run<"LockUnavailable">([&dir] { return session::acquire_lock(dir); })
@@ -256,7 +240,6 @@ Exit _locked(const Path& dir, Locked locked, Locked busy)
              ryx::on<"LockUnavailable">(_report(Exit::io)));
 }
 
-// another invocation holding the lock is already doing the work
 Exit _busy([[maybe_unused]] const Path& dir)
 {
   return Exit::ok;

@@ -11,8 +11,6 @@
 
 namespace platform {
 
-// one line per cause type. a cause type from a higher layer brings its own
-// describe in its namespace, and render finds it there
 std::string describe(const std::error_code& cause);
 std::string describe(const ExitStatus& status);
 std::string describe(const FileFault& fault);
@@ -28,8 +26,6 @@ template <class... Fields> std::string describe(const std::tuple<Fields...>& con
   return text;
 }
 
-// the whole failure as one report: what the user should know, what broke
-// underneath, which step it was, and every context field of the invocation
 template <class Failure> std::string render(const Failure& failure)
 {
   std::string text = "error: ";

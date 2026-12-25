@@ -17,6 +17,9 @@ void write_model(const std::string& name)
   std::filesystem::create_directories(path.parent_path());
   std::ofstream model_file(path);
   model_file << "fake model content";
+  model_file.close();
+  // sparse, so it has the real size without using the disk
+  std::filesystem::resize_file(path, model::full_model_bytes(name));
 }
 
 void write_default_model_and_vad()

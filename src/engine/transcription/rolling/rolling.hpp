@@ -16,6 +16,8 @@ namespace engine::transcription::rolling {
 
 inline constexpr std::uint64_t RATE = 16'000;
 inline constexpr std::uint64_t TARGET = 25 * RATE;
+// shorter windows run whisper more for few extra clean cuts
+inline constexpr std::uint64_t SHORTEST = 15 * RATE;
 inline constexpr std::uint64_t LIMIT = 30 * RATE;
 inline constexpr std::uint64_t OVERLAP = 5 * RATE;
 
@@ -54,7 +56,7 @@ enum class DecodePurpose
   localized,
   independent,
   beam,
-  beam_permissive,
+  split,
   greedy_permissive,
   batch,
 };

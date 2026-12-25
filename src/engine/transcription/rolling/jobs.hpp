@@ -42,6 +42,7 @@ struct Issue
 struct Join
 {
   std::size_t skip_right = 0;
+  std::size_t drop_left = 0;
 };
 
 using ReadAudio = std::function<ryx::Result<std::vector<float>, std::error_code>(Range)>;
@@ -95,13 +96,19 @@ public:
 private:
   void _inspect(bool final);
   Speech _activity(Range audio) const;
-  ryx::Result<void, Fault> _seal();
+  [[nodiscard]] std::optional<std::uint64_t> _pause() const;
+  void _advance(std::uint64_t begin);
+  ryx::Result<void, Fault> _seal(std::uint64_t end);
   ryx::Result<Hypothesis, Fault> _infer(DecodeInput input, std::size_t id) const;
   ryx::Result<void, Fault> _save(std::size_t id);
   void _queue(const Issue& issue);
   void _check_fresh(const Job& job, std::span<const Word> words);
   void _join(std::size_t id);
-  void _reschedule(std::size_t index);
+  [[nodiscard]] std::vector<Range> _halves(Range target) const;
+  ryx::Result<Words, Fault> _listen(const DecodeInput& input, const Issue& issue) const;
+  ryx::Result<void, Fault> _attempt(Issue& issue);
+  void _accept(Issue& issue, Words words);
+  void _settle(std::size_t index);
 };
 
 } // namespace engine::transcription::rolling

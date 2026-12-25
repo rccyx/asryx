@@ -13,7 +13,6 @@
 
 namespace platform {
 
-// how a child ended. signal is non-zero when it was killed instead of exiting
 struct ExitStatus
 {
   int code = 0;
@@ -26,12 +25,9 @@ ryx::Result<pid_t, std::error_code> spawn_process_background(const std::vector<s
 ryx::Result<ExitStatus, std::error_code> wait_process(pid_t pid);
 ryx::Result<ExitStatus, std::error_code> run_process_blocking(const std::vector<std::string>& argv);
 ryx::Result<ExitStatus, std::error_code>
-run_process_with_stdin(const std::vector<std::string>& argv, const std::string& input);
-ryx::Result<ExitStatus, std::error_code>
 run_process_with_stdin(const std::vector<std::string>& argv, const std::string& input,
-                       const std::string& cancel_marker,
+                       const std::string& cancel_marker = "",
                        std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
-// the failure is the status itself, so a stage can turn a non-zero exit into its own tag
 ryx::Result<void, ExitStatus> succeeded(ExitStatus status);
 bool is_process_running(pid_t pid);
 std::string boot_id();

@@ -49,7 +49,7 @@ ryx::Result<std::filesystem::path, std::string> home()
   return ryx::ok(std::filesystem::path(value));
 }
 
-// app::run refuses to start without an absolute HOME, so it's always set by the time we get here
+// app::run already refused to start without HOME
 std::filesystem::path home_directory()
 {
   return std::getenv("HOME");
@@ -125,7 +125,6 @@ ryx::Result<void, std::error_code> safe_delete_file(const std::filesystem::path&
     return ryx::err(std::make_error_code(std::errc::permission_denied));
   }
 
-  // remove reports a missing file as false, not as an error, so absence is already success
   return checked([&path](std::error_code& error) { std::filesystem::remove(path, error); });
 }
 

@@ -3,7 +3,6 @@
 #include "engine/transcription/transcription.hpp"
 #include "engine/transcription/whisper/api.hpp"
 #include "platform/report.hpp"
-#include "runtime/session/session.hpp"
 #include "runtime/stream/job_store.hpp"
 
 #include <algorithm>
@@ -38,8 +37,8 @@ std::string_view _attempt_name(Purpose purpose)
       return "localized";
     case Purpose::greedy_permissive:
       return "greedy permissive";
-    case Purpose::beam_permissive:
-      return "beam permissive";
+    case Purpose::split:
+      return "split";
   }
   std::unreachable();
 }
@@ -80,12 +79,11 @@ using Decoded = ryx::Result<asr::rolling::Hypothesis, std::error_code>;
 
 Decoded _decode(asr::whisper::TranscribeInput input, Purpose purpose)
 {
-  input.no_prompt =
-      purpose != Purpose::primary && purpose != Purpose::batch && purpose != Purpose::localized;
+  input.no_prompt = purpose != Purpose::primary && purpose != Purpose::batch &&
+                    purpose != Purpose::localized && purpose != Purpose::split;
   input.deterministic = true;
-  input.beam_search = purpose == Purpose::beam || purpose == Purpose::beam_permissive;
-  input.permissive_no_speech = purpose == Purpose::localized ||
-                               purpose == Purpose::beam_permissive ||
+  input.beam_search = purpose == Purpose::beam;
+  input.permissive_no_speech = purpose == Purpose::localized || purpose == Purpose::split ||
                                purpose == Purpose::greedy_permissive;
   const auto attempt = _attempt_name(purpose);
   std::clog << "whisper mode=" << attempt << " prompt=" << !input.no_prompt
@@ -117,8 +115,7 @@ asr::rolling::Speech _undecided()
   return {.end = 0, .seconds = 0.0, .uncertain = true, .detector_failed = true};
 }
 
-// the detector loads lazily, and a detector that can't load or can't decide makes
-// every window uncertain rather than failing the recording
+// no VAD means uncertain windows, not a failed recording
 class Detector final
 {
 private:
@@ -164,32 +161,8 @@ public:
 
 } // namespace
 
-ryx::Result<Plan, std::string> plan_model(const Path& dir, const config::Config& cfg)
+ryx::Result<Live, platform::FileFault> open_recording(transcription::Plan& plan)
 {
-  return model::installed_model(cfg.model).transform([&](const Path& model_path) {
-    return Plan{
-        .dir = dir,
-        .request = {.model_path = model_path.string(),
-                    .vad_model_path = {},
-                    .wav_path = session::recorder_wav_path(dir).string(),
-                    .language = model::transcription_language(cfg),
-                    .prompt = cfg.prompt,
-                    .cancel_marker_path = session::cancel_marker_path(dir).string()}
-    };
-  });
-}
-
-ryx::Result<Plan, Path> plan_vad(Plan& plan)
-{
-  return model::installed_vad_model().transform([&plan](const Path& vad) {
-    plan.request.vad_model_path = vad.string();
-    return std::move(plan);
-  });
-}
-
-ryx::Result<Live, platform::FileFault> open_recording(Plan& plan)
-{
-  // copied first, because the success path moves the plan out
   const auto wav_path = plan.request.wav_path;
   Capture capture(plan.dir);
   return capture.open()
@@ -207,15 +180,15 @@ ryx::Result<Transcript, asr::rolling::Fault> follow(Live& live)
   JobStore store(live.plan.dir);
   std::clog << "recording=" << request.wav_path << " model=" << request.model_path
             << " language=" << request.language << " vad=" << request.vad_model_path
-            << " rate=16000 window=400000 stride=320000 prompt_bytes=" << request.prompt.size()
-            << '\n'
+            << " rate=16000 window=240000..400000 overlap=80000 prompt_bytes="
+            << request.prompt.size() << '\n'
             << std::flush;
   asr::rolling::Jobs jobs(
       {.decode = [&](asr::rolling::DecodeInput window) -> Decoded {
          const auto decode = [&] {
            auto input = asr::batch_input(*context, request);
            input.samples = window.samples;
-           // Internal filtering would load another Silero and remove samples.
+           // whisper's own VAD would load a second silero and cut samples
            input.use_vad = false;
            input.token_timestamps = true;
            return _decode(input, window.purpose);
@@ -242,20 +215,15 @@ ryx::Result<Transcript, asr::rolling::Fault> follow(Live& live)
            [&](asr::rolling::Range range) { return live.wav.read_range(range.begin, range.end); },
        .save =
            [&](const asr::rolling::Job& job) {
+             const auto failed = [](const auto& failure) -> ryx::Result<void, std::error_code> {
+               std::clog << platform::render(failure) << '\n';
+               return ryx::err(failure.cause);
+             };
              return ryx::run<"WavSyncFailed">([&] { return live.wav.sync(); })
                  .next<"ChunkWriteFailed">([&] { return store.save(job); })
                  .ctx(live.plan.dir / ("chunk-" + std::to_string(job.id) + ".txt"))
                  .match([]() -> ryx::Result<void, std::error_code> { return ryx::ok(); },
-                        ryx::on<"WavSyncFailed">(
-                            [](const auto& failure) -> ryx::Result<void, std::error_code> {
-                              std::clog << platform::render(failure) << '\n';
-                              return ryx::err(failure.cause);
-                            }),
-                        ryx::on<"ChunkWriteFailed">(
-                            [](const auto& failure) -> ryx::Result<void, std::error_code> {
-                              std::clog << platform::render(failure) << '\n';
-                              return ryx::err(failure.cause);
-                            }));
+                        ryx::on<"WavSyncFailed">(failed), ryx::on<"ChunkWriteFailed">(failed));
            }});
   return live.capture.follow(live.wav, jobs);
 }

@@ -57,10 +57,11 @@ void Jobs::_check_fresh(const Job& job, std::span<const Word> words)
   }
 }
 
-ryx::Result<void, Fault> Jobs::_seal()
+ryx::Result<void, Fault> Jobs::_seal(std::uint64_t end)
 {
   const auto id = count();
-  const Range range{_base, audio_end()};
+  const Range range{_base, end};
+  const auto samples = std::span<const float>(_audio).first(end - _base);
   Job job{.id = id, .begin = range.begin, .end = range.end, .speech = _activity(range)};
   std::clog << "primary job=" << id << " samples=" << range.begin << ".." << range.end
             << " speech_seconds=" << job.speech.seconds << " vad=";
@@ -74,10 +75,10 @@ ryx::Result<void, Fault> Jobs::_seal()
     _join(id);
     return _save(id);
   };
-  if (std::ranges::all_of(_audio, [](float sample) { return sample == 0.0F; }))
+  if (std::ranges::all_of(samples, [](float sample) { return sample == 0.0F; }))
     return save();
 
-  const DecodeInput input{.samples = _audio, .audio = range, .purpose = DecodePurpose::primary};
+  const DecodeInput input{.samples = samples, .audio = range, .purpose = DecodePurpose::primary};
   auto primary = _infer(input, id);
   if (!primary) {
     if (primary.error().cause == std::errc::operation_canceled) {
@@ -88,6 +89,7 @@ ryx::Result<void, Fault> Jobs::_seal()
     return save();
   }
   job.attempt = 1;
+  clear_silence(job, *primary);
   const auto issues = inspect_text(job, *primary);
   for (const auto& issue : issues) {
     _queue(issue);

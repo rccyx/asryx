@@ -125,8 +125,28 @@ void coarse_timing_preserves_distinct_suffix()
     right.words.push_back({320000, 480000, word, {}, false});
   }
   right.words.push_back({320000, 480000, " more", {}, false});
+  // the shared words appear once and the new one stays
   const auto join = r::reconcile({left, right});
-  ASSERT(join.skip_right == 0);
+  ASSERT(join.skip_right == 4 && join.drop_left == 0);
+}
+
+void overlap_heard_differently_is_written_once()
+{
+  Recording recording(45 * r::RATE);
+  auto jobs = recording.jobs([](r::DecodeInput input) {
+    auto words = seconds(input);
+    // whisper rarely repeats its own punctuation, timing or every word
+    if (input.audio.begin != 0) {
+      words[0].text = " uh";
+      words[1].text += ",";
+      words[2].begin += r::RATE / 2;
+      words[3].text = " W23.";
+    }
+    return ryx::ok(heard(std::move(words)));
+  });
+  ASSERT(jobs.append(recording.samples));
+  ASSERT(finish(jobs));
+  ASSERT(jobs.transcript().contains(" w19 w20 w21 w22 w23 w24 w25 w26"));
 }
 
 void replay_keeps_negation_between_matching_phrases()
@@ -153,6 +173,71 @@ void replay_keeps_negation_between_matching_phrases()
   ASSERT(jobs.transcript().contains(" w20 w21 not w22 w23 w24 w25"));
 }
 
+r::Speech loud(std::span<const float> pcm)
+{
+  r::Speech heard{.end = 0, .seconds = 0};
+  for (std::size_t i = 0; i < pcm.size(); ++i) {
+    if (pcm[i] == 0.0F) {
+      continue;
+    }
+    if (heard.intervals.empty() || heard.intervals.back().end != i) {
+      heard.intervals.push_back({i, i});
+    }
+    heard.intervals.back().end = i + 1;
+    heard.end = i + 1;
+  }
+  return heard;
+}
+
+std::vector<r::Range> windows(Recording& recording, std::size_t step)
+{
+  std::vector<r::Range> cuts;
+  auto jobs = recording.jobs(
+      [&](r::DecodeInput input) {
+        cuts.push_back(input.audio);
+        return ryx::ok(heard({
+            {0, input.samples.size(), " word"}
+        }));
+      },
+      loud);
+  for (std::size_t at = 0; at < recording.samples.size(); at += step) {
+    const auto size = std::min(step, recording.samples.size() - at);
+    ASSERT(jobs.append(std::span<const float>(recording.samples).subspan(at, size)));
+  }
+  ASSERT(jobs.seal_tail());
+  return cuts;
+}
+
+void windows_end_in_a_pause_when_there_is_one()
+{
+  Recording recording(50 * r::RATE);
+  // too early, too short, then a usable one
+  for (const auto& [begin, end] :
+       {
+           std::pair{8.0,  9.0  },
+           {16.0, 16.25},
+           {18.0, 18.5 }
+  })
+  {
+    std::fill(recording.samples.begin() + static_cast<std::ptrdiff_t>(begin * r::RATE),
+              recording.samples.begin() + static_cast<std::ptrdiff_t>(end * r::RATE), 0.0F);
+  }
+  const auto cuts = windows(recording, 1000);
+  ASSERT(cuts.size() == 3);
+  ASSERT(cuts[0].end > 18 * r::RATE && cuts[0].end < 19 * r::RATE - (r::RATE / 2));
+  // a pause cut shares nothing, a cut through speech keeps the overlap
+  ASSERT(cuts[1].begin == cuts[0].end);
+  ASSERT(cuts[1].end == cuts[1].begin + r::TARGET);
+  ASSERT(cuts[2].begin == cuts[1].end - r::OVERLAP);
+  ASSERT(cuts[2].end == recording.samples.size());
+
+  // how capture batches the audio can't move the cuts
+  const auto whole = windows(recording, recording.samples.size());
+  ASSERT(std::ranges::equal(cuts, whole, [](r::Range left, r::Range right) {
+    return left.begin == right.begin && left.end == right.end;
+  }));
+}
+
 } // namespace
 
 void run_test_stream()
@@ -164,6 +249,8 @@ void run_test_stream()
   repeated_single_word_needs_more_evidence();
   different_readings_at_a_cut_preserve_both();
   coarse_timing_preserves_distinct_suffix();
+  overlap_heard_differently_is_written_once();
   replay_keeps_negation_between_matching_phrases();
+  windows_end_in_a_pause_when_there_is_one();
   std::cout << "test_stream passed\n";
 }

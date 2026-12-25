@@ -129,7 +129,7 @@ ryx::Result<std::int64_t, std::error_code> WavFollower::_read_end(bool finalized
   if (_data_end)
     return ryx::ok(*_data_end);
 
-  // Live writers can leave placeholder sizes until they close the file.
+  // live writers can leave placeholder sizes until they close the file
   auto declared = _declared_end(stat.st_size);
   if (!finalized && !declared)
     return ryx::ok(stat.st_size);
@@ -180,7 +180,6 @@ ryx::Result<std::vector<float>, std::error_code> WavFollower::_read_samples(std:
 ryx::Result<std::vector<float>, std::error_code> WavFollower::read_range(std::uint64_t begin,
                                                                          std::uint64_t end) const
 {
-  // only PCM this follower already read is known to be on disk and final
   if (begin >= end || end > samples_read()) {
     return ryx::err(std::make_error_code(std::errc::result_out_of_range));
   }
@@ -227,17 +226,14 @@ ryx::Result<void, std::error_code> WavFollower::sync() const
 
 ryx::Result<void, std::error_code> WavFollower::recover_tail()
 {
-  // only called after capture has stopped and strict finalization failed.
   struct stat stat{};
   if (::fstat(_fd, &stat) != 0) {
     return ryx::err(std::error_code{errno, std::generic_category()});
   }
-  // the file shrank below what was already consumed
   if (stat.st_size < _offset) {
     return ryx::err(std::make_error_code(std::errc::bad_message));
   }
 
-  // A crashed writer can leave stale lengths or half a PCM16 sample.
   const auto remaining = stat.st_size - _offset;
   const auto end = _declared_end(stat.st_size).value_or(stat.st_size - (remaining % 2));
   if (_offset > end)

@@ -1,6 +1,11 @@
 #include "engine/transcription/rolling/reconcile.hpp"
 
+#include "engine/transcription/rolling/quality.hpp"
+
 #include <algorithm>
+#include <cstdlib>
+#include <utility>
+#include <vector>
 
 namespace engine::transcription::rolling {
 namespace {
@@ -48,6 +53,62 @@ bool _duplicate(View left, View right, Range overlap, std::size_t n)
                              [&](const Word& word) { return word.text != prefix[0].text; }) &&
          _unique(left, suffix) && _unique(right, prefix);
 }
+
+constexpr std::int64_t DRIFT = 3 * RATE;
+constexpr std::size_t ENOUGH = 3;
+
+using Match = std::pair<std::size_t, std::size_t>;
+
+bool _same_speech(const Word& left, const Word& right)
+{
+  const auto apart = static_cast<std::int64_t>(left.begin) - static_cast<std::int64_t>(right.begin);
+  if (left.timed && right.timed && std::abs(apart) > DRIFT) {
+    return false;
+  }
+  const auto text = plain(left.text);
+  return !text.empty() && text == plain(right.text);
+}
+
+std::vector<Match> _align(View left, View right)
+{
+  const auto width = right.size() + 1;
+  std::vector<std::size_t> best((left.size() + 1) * width);
+  for (auto i = left.size(); i-- > 0;) {
+    for (auto j = right.size(); j-- > 0;) {
+      best[(i * width) + j] =
+          _same_speech(left[i], right[j])
+              ? 1 + best[((i + 1) * width) + j + 1]
+              : std::max(best[((i + 1) * width) + j], best[(i * width) + j + 1]);
+    }
+  }
+  std::vector<Match> matches;
+  for (std::size_t i = 0, j = 0; i < left.size() && j < right.size();) {
+    if (_same_speech(left[i], right[j])) {
+      matches.emplace_back(i++, j++);
+    }
+    else if (best[((i + 1) * width) + j] >= best[(i * width) + j + 1]) {
+      ++i;
+    }
+    else {
+      ++j;
+    }
+  }
+  return matches;
+}
+
+Join _splice(View left, View right)
+{
+  const auto matches = _align(left, right);
+  if (matches.size() < ENOUGH || matches.size() * 2 < std::min(left.size(), right.size())) {
+    return {};
+  }
+  const auto [left_first, right_first] = matches.front();
+  const auto [left_last, right_last] = matches.back();
+  if (right_last - right_first > left_last - left_first) {
+    return {.skip_right = right_first, .drop_left = left.size() - left_first};
+  }
+  return {.skip_right = right_last + 1};
+}
 } // namespace
 
 Join reconcile(Boundary boundary)
@@ -60,10 +121,13 @@ Join reconcile(Boundary boundary)
       return {.skip_right = n};
     }
   }
-  return {};
+  const auto from =
+      std::ranges::find_if(left, [overlap](const Word& word) { return word.end > overlap.begin; });
+  const auto to = std::ranges::find_if(
+      right, [overlap](const Word& word) { return word.begin >= overlap.end; });
+  return _splice({from, left.end()}, {right.begin(), to});
 }
 
-// Recovery only adds text. Match occurrences one-to-one, never by vocabulary alone.
 void insert_passage(Job& job, std::span<const Word> passage)
 {
   std::size_t cursor = 0;

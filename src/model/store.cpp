@@ -64,7 +64,6 @@ ryx::Result<void, std::error_code> copy_model_into_store(const std::filesystem::
             [&](std::error_code& renamed) { std::filesystem::rename(tmp, target, renamed); });
       })
       .or_else([&tmp](std::error_code cause) -> ryx::Result<void, std::error_code> {
-        // the copy failure is what the caller needs, a leftover temp file is harmless
         (void)platform::safe_delete_file(tmp);
         return ryx::err(cause);
       });

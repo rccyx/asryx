@@ -30,7 +30,6 @@ ryx::Result<std::size_t, std::error_code> validate_wav_size(off_t size)
   return ryx::ok(static_cast<std::size_t>(size));
 }
 
-// sized once up front, so a long recording is never held in memory twice
 ryx::Result<std::vector<std::uint8_t>, std::error_code> read_wav_bytes(int fd, std::size_t size)
 {
   std::vector<std::uint8_t> bytes(size);
@@ -43,7 +42,6 @@ ryx::Result<std::vector<std::uint8_t>, std::error_code> read_wav_bytes(int fd, s
     if (count == -1) {
       return ryx::err(std::error_code(errno, std::system_category()));
     }
-    // end of file before the size fstat reported means the file shrank under us
     if (count == 0) {
       return ryx::err(std::make_error_code(std::errc::io_error));
     }

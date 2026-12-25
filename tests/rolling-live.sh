@@ -146,20 +146,20 @@ fi
 [[ ! -e "$session/stream.pid" ]]
 [[ ! -e "$session" ]]
 shopt -s nullglob
-retained=("${session%/*}"/????-??-??_??-??-??*)
-[[ ${#retained[@]} -eq 1 ]]
+retained=("${session%/*}"/latest)
+[[ -d "${retained[0]}" ]]
 [[ -s "${retained[0]}/recording.wav" ]]
 [[ -s "${retained[0]}/coverage.tsv" ]]
 if [[ -e "${retained[0]}/error.log" ]]; then
-  [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "unreliable, copied to clipboard (@see ${retained[0]##*/})." ]]
+  [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "copied to clipboard, unreliable audio"*" (see sessions/latest)" ]]
 else
   [[ "$(tail -n 1 "$ASRYX_TEST_NOTIFICATIONS")" == "transcription copied to clipboard." ]]
 fi
 
 if [[ "$mode" == recorder-exit || "$mode" == recorder-crash ]]; then
   shopt -s nullglob
-  retained=("${session%/*}"/????-??-??_??-??-??*)
-  [[ ${#retained[@]} -eq 1 ]]
+  retained=("${session%/*}"/latest)
+  [[ -d "${retained[0]}" ]]
   retained_wav=("${retained[0]}/recording.wav")
   python3 - "$ASRYX_TEST_CLIPBOARD" "${retained[0]}/transcript.txt" <<'PYTEXT'
 import pathlib

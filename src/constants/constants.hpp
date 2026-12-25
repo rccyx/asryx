@@ -44,6 +44,8 @@ namespace notifications {
 inline constexpr std::string_view transcription_copied = "transcription copied to clipboard.";
 inline constexpr std::string_view pipe_copied = "piped and copied to clipboard.";
 inline constexpr std::string_view pipe_failed = "copied to clipboard (pipe failed).";
+inline constexpr std::string_view unreliable = "copied to clipboard, unreliable audio";
+inline constexpr std::string_view see_latest = " (see sessions/latest)";
 inline constexpr std::string_view cancelled = "cancelled";
 inline constexpr std::string_view cancelling = "cancelling…";
 inline constexpr std::string_view clipboard_failed = "clipboard failed";

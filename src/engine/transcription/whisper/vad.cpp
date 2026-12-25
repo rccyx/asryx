@@ -96,7 +96,6 @@ VadContext::VadContext(std::unique_ptr<_vad_state> state)
 
 ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& model_path)
 {
-  // same reasoning as load_context: access gives the errno whisper won't
   return platform::sys(access(model_path.c_str(), R_OK))
       .and_then([&model_path](int) -> ryx::Result<VadContext, std::error_code> {
         auto state = std::make_unique<_vad_state>();
@@ -127,7 +126,7 @@ void _add_frame(SpeechActivity& activity, std::size_t begin, std::size_t end)
 
 std::optional<SpeechActivity> speech_activity(const VadContext& ctx, std::span<const float> samples)
 {
-  // Silero v6.2 at 16 kHz emits one probability per 512-sample frame.
+  // silero v6.2 at 16 kHz gives one probability per 512 samples
   constexpr std::size_t FRAME = 512;
   auto* vad = ctx._state->ctx.get();
   if (!whisper_vad_detect_speech_no_reset(vad, samples.data(), static_cast<int>(samples.size()))) {

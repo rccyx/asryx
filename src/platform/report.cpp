@@ -8,7 +8,6 @@ namespace platform {
 
 std::string describe(const std::error_code& cause)
 {
-  // strerror for the reader, the symbolic errno name for whoever greps for it
   const char* const name = strerrorname_np(cause.value());
   return cause.message() + (name != nullptr ? " (" + std::string(name) + ")" : "");
 }

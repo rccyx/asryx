@@ -2,6 +2,7 @@
 #include "platform/process.hpp"
 #include "runtime/context.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/session/storage.hpp"
 #include "runtime/stream/stream.hpp"
 #include "tests/tests.hpp"
 
@@ -205,7 +206,7 @@ void test_unreliable_transcript_is_kept_and_delivered()
   ASSERT(state().copied_text == "transcript text");
   const auto retained = retained_session();
   ASSERT(state().last_notification ==
-         "unreliable, copied to clipboard (@see " + retained.filename().string() + ").");
+         "copied to clipboard, unreliable audio (see sessions/latest)");
   ASSERT(read_text(retained / "transcript.txt") == "transcript text\n");
   ASSERT(read_text(retained / "recording.wav") == "fake wav\n");
   assert_lock_released();
@@ -279,6 +280,29 @@ void test_cancel_transcribing()
   delete_lock();
 }
 
+void test_finished_session_is_latest_until_the_next_one_finishes()
+{
+  runtime_test::reset_runtime();
+  const auto dir = runtime_test::runtime_dir();
+  const auto latest = dir.parent_path() / "latest";
+  for (const auto* audio : {"first", "second", "third"}) {
+    runtime_test::write_text(dir / "recording.wav", audio);
+    const auto kept = runtime::session::retain(dir);
+    ASSERT(kept && *kept == latest);
+    ASSERT(!std::filesystem::exists(dir));
+    ASSERT(runtime_test::read_text(latest / "recording.wav") == std::string(audio) + "\n");
+  }
+  // both older ones finished in the same second, and neither is lost
+  std::string archived;
+  for (const auto& entry : std::filesystem::directory_iterator(dir.parent_path())) {
+    if (entry.is_directory() && entry.path() != latest) {
+      ASSERT(entry.path().filename().string().starts_with("20"));
+      archived += runtime_test::read_text(entry.path() / "recording.wav");
+    }
+  }
+  ASSERT(archived.contains("first") && archived.contains("second"));
+}
+
 } // namespace
 
 void run_test_runtime()
@@ -294,6 +318,7 @@ void run_test_runtime()
   test_recorder_that_wont_stop_fails_the_toggle();
   test_unusable_lock_is_reported();
   test_unreliable_transcript_is_kept_and_delivered();
+  test_finished_session_is_latest_until_the_next_one_finishes();
   test_missing_clipboard_keeps_the_transcript();
   test_cancel_recording();
   test_cancel_transcribing();

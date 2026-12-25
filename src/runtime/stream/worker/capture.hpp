@@ -12,7 +12,6 @@
 
 namespace runtime::stream::worker {
 
-// warnings the worker hit on the way, empty when there were none
 struct Transcript
 {
   std::string warning;
@@ -25,11 +24,10 @@ private:
   std::optional<std::chrono::steady_clock::time_point> _missing_since;
   bool _notified = false;
 
-  void observe(const std::filesystem::path& dir);
+  void _watch_recorder();
 
 public:
   explicit Capture(std::filesystem::path dir);
-  // a cancel while waiting fails with operation_canceled
   ryx::Result<engine::audio::WavFollower, std::error_code> open();
   ryx::Result<Transcript, engine::transcription::rolling::Fault>
   follow(engine::audio::WavFollower& wav, engine::transcription::rolling::Jobs& jobs);

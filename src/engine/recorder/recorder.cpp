@@ -50,8 +50,6 @@ bool _wait_until_exited(pid_t pid)
   return false;
 }
 
-// pw-record when it's there, arecord otherwise. neither installed surfaces as
-// ENOENT when the spawn tries arecord
 std::vector<std::string> _command(const std::string& wav_path)
 {
   if (platform::command_exists("pw-record")) {
@@ -75,7 +73,7 @@ ryx::Result<pid_t, std::error_code> start(const std::string& wav_path, const std
 
 ryx::Result<int, std::error_code> stop(pid_t pid)
 {
-  // escalate one signal at a time, so a recorder gets the chance to finalize its WAV
+  // one signal at a time, so the recorder can finalize its WAV
   for (const int signal : {SIGINT, SIGTERM, SIGKILL}) {
     auto exited = _signal_and_wait(pid, signal);
     const auto sent = [signal](bool) {

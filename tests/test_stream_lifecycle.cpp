@@ -32,7 +32,7 @@ void _worker_failure_preserves_prefix_when_batch_fails()
   const auto retained = runtime_test::retained_session();
   ASSERT(runtime_test::read_text(retained / "recording.wav") == "fake wav\n");
   ASSERT(runtime_test::state().last_notification ==
-         "unreliable, copied to clipboard (@see " + retained.filename().string() + ").");
+         "copied to clipboard, unreliable audio (see sessions/latest)");
   const auto log = runtime_test::read_text(retained / "error.log");
   ASSERT(log.find("[RollingFailed]") != std::string::npos);
   ASSERT(log.find("decode failed") != std::string::npos);
@@ -93,8 +93,7 @@ void _interrupted_session_delivers_instead_of_starting_a_new_recording()
   ASSERT(runtime_test::state().copied_text == "captured prefix");
   ASSERT(runtime_test::state().notification_calls == 1);
   ASSERT(runtime_test::state().last_notification ==
-         "unreliable, copied to clipboard (@see " +
-             runtime_test::retained_session().filename().string() + ").");
+         "copied to clipboard, unreliable audio (see sessions/latest)");
   ASSERT(runtime_test::runtime_status() == "idle");
   ASSERT(!runtime::stream::active(runtime_test::runtime_dir()));
   const auto retained = runtime_test::retained_session();
@@ -203,8 +202,7 @@ void _empty_result_with_warning_retains_audio()
   runtime_test::toggle_runtime();
   ASSERT(runtime_test::state().clipboard_calls == 0);
   const auto saved = runtime_test::retained_session();
-  ASSERT(runtime_test::state().last_notification ==
-         "transcription failed (@see " + saved.filename().string() + ").");
+  ASSERT(runtime_test::state().last_notification == "transcription failed (see sessions/latest)");
   ASSERT(runtime_test::read_text(saved / "recording.wav") == "fake wav\n");
   ASSERT(runtime_test::read_text(saved / "error.log").find("no words recovered") !=
          std::string::npos);
@@ -226,8 +224,7 @@ void _warning_delivers_partial_text_but_retains_audio()
   ASSERT(runtime_test::state().copied_text == "captured prefix");
   ASSERT(runtime_test::state().notification_calls == 1);
   ASSERT(runtime_test::state().last_notification ==
-         "unreliable, copied to clipboard (@see " +
-             runtime_test::retained_session().filename().string() + ").");
+         "copied to clipboard, unreliable audio (see sessions/latest)");
   const auto saved = runtime_test::retained_session();
   ASSERT(runtime_test::read_text(saved / "recording.wav") == "fake wav\n");
   ASSERT(runtime_test::read_text(saved / "error.log").find("no words recovered") !=
@@ -248,7 +245,7 @@ void _punctuation_from_worker_is_copied_with_warning()
   ASSERT(runtime_test::state().copied_text == ",");
   const auto retained = runtime_test::retained_session();
   ASSERT(runtime_test::state().last_notification ==
-         "unreliable, copied to clipboard (@see " + retained.filename().string() + ").");
+         "copied to clipboard, unreliable audio (see sessions/latest)");
   ASSERT(runtime_test::read_text(retained / "recording.wav") == "fake wav\n");
 }
 
@@ -265,8 +262,7 @@ void _uncorroborated_words_are_kept_for_review()
   ASSERT(runtime_test::state().clipboard_calls == 1);
   ASSERT(runtime_test::state().copied_text == "you");
   ASSERT(runtime_test::state().last_notification ==
-         "unreliable, copied to clipboard (@see " +
-             runtime_test::retained_session().filename().string() + ").");
+         "copied to clipboard, unreliable audio (see sessions/latest)");
   ASSERT(runtime_test::read_text(runtime_test::retained_session() / "transcript.txt") == " you\n");
 }
 
@@ -284,8 +280,7 @@ void _unresolved_transcript_is_never_piped()
   ASSERT(runtime_test::state().copied_text == "accepted prefix");
   ASSERT(!std::filesystem::exists(runtime_test::pipe_output_path()));
   ASSERT(runtime_test::state().last_notification ==
-         "unreliable, copied to clipboard (@see " +
-             runtime_test::retained_session().filename().string() + ").");
+         "copied to clipboard, unreliable audio 0:00-0:01 (see sessions/latest)");
 }
 
 void _prior_boot_session_is_preserved_and_only_expired_archives_are_deleted()

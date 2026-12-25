@@ -28,7 +28,7 @@ bool is_process_running(pid_t pid)
       return line[close + 2] != 'Z' && line[close + 2] != 'X';
     }
   }
-  // a failed /proc read is inconclusive, only ESRCH proves the process is gone
+  // a failed /proc read proves nothing, only ESRCH means it's gone
   return kill(pid, 0) == 0 || errno != ESRCH;
 }
 
@@ -53,7 +53,7 @@ ryx::Result<std::string, std::error_code> process_identity(pid_t pid)
   }
   std::istringstream fields(line.substr(close + 2));
   std::string field;
-  // /proc/pid/stat field 22 is the start time, and field 3 follows the command
+  // /proc/pid/stat field 22 is the start time, a reused pid won't match it
   for (int index = 3; index <= 22; ++index) {
     if (!(fields >> field)) {
       return ryx::err(std::make_error_code(std::errc::bad_message));
@@ -87,7 +87,6 @@ ryx::Result<void, std::error_code> stop_process(pid_t pid, int sig)
     return ryx::err(std::make_error_code(std::errc::invalid_argument));
   }
 
-  // a process that already exited has nothing left to stop
   if (kill(pid, sig) == 0 || errno == ESRCH) {
     return ryx::ok();
   }

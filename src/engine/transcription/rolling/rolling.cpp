@@ -5,12 +5,15 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <iterator>
 #include <utility>
 
 namespace engine::transcription::rolling {
 namespace {
 
 constexpr std::size_t BLOCK = 16UZ * 512UZ;
+// quiet kept on both sides of a cut, so soft word edges stay in their window
+constexpr std::uint64_t MARGIN = RATE * 15 / 100;
 
 void _extend(std::vector<Range>& timeline, Range interval)
 {
@@ -74,6 +77,30 @@ void Jobs::_inspect(bool final)
   _inspected += size;
 }
 
+std::optional<std::uint64_t> Jobs::_pause() const
+{
+  const auto earliest = _base + SHORTEST;
+  if (_inspected < earliest || _activity({_base, _inspected}).uncertain) {
+    return std::nullopt;
+  }
+  auto spoken = std::ranges::upper_bound(_speech, _base, {}, &Range::end);
+  for (; spoken != _speech.end(); ++spoken) {
+    const auto next = std::next(spoken);
+    const auto resumes = next == _speech.end() ? _inspected : next->begin;
+    const auto cut = std::max(earliest, spoken->end + MARGIN);
+    if (cut + MARGIN <= resumes) {
+      return cut;
+    }
+  }
+  return std::nullopt;
+}
+
+void Jobs::_advance(std::uint64_t begin)
+{
+  _audio.erase(_audio.begin(), _audio.begin() + static_cast<std::ptrdiff_t>(begin - _base));
+  _base = begin;
+}
+
 Speech Jobs::_activity(Range audio) const
 {
   Speech speech{.end = 0, .seconds = 0};
@@ -126,18 +153,19 @@ ryx::Result<void, Fault> Jobs::append(std::span<const float> samples)
                           .operation = "append after stop"});
   }
   while (!samples.empty()) {
-    const auto taken = std::min(samples.size(), TARGET - _audio.size());
+    const auto taken = std::min({samples.size(), TARGET - _audio.size(), BLOCK});
     _audio.insert(_audio.end(), samples.begin(),
                   samples.begin() + static_cast<std::ptrdiff_t>(taken));
     samples = samples.subspan(taken);
     _inspect(false);
-    if (_audio.size() != TARGET)
+    const auto pause = _pause();
+    if (!pause && _audio.size() != TARGET)
       continue;
-    if (auto sealed = _seal(); !sealed) {
+    const auto end = pause.value_or(audio_end());
+    if (auto sealed = _seal(end); !sealed) {
       return sealed;
     }
-    _audio.erase(_audio.begin(), _audio.end() - static_cast<std::ptrdiff_t>(OVERLAP));
-    _base += TARGET - OVERLAP;
+    _advance(pause ? end : end - OVERLAP);
   }
   return ryx::ok();
 }
@@ -149,7 +177,7 @@ ryx::Result<void, Fault> Jobs::seal_tail()
   }
   _inspect(true);
   if (audio_end() > (_jobs.empty() ? 0 : _jobs.back().end)) {
-    if (auto tail = _seal(); !tail) {
+    if (auto tail = _seal(audio_end()); !tail) {
       return tail;
     }
   }

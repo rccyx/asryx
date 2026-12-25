@@ -8,7 +8,6 @@
 
 namespace platform {
 
-// owns one descriptor so every path out of a pipeline closes it
 class Descriptor final
 {
 private:

@@ -45,7 +45,7 @@ bool _ascii_alnum(std::uint32_t cp)
 
 std::size_t content_units(std::string_view text)
 {
-  // Linux supplies this locale independently of the user's LC_CTYPE.
+  // linux has this locale no matter what the user's LC_CTYPE is
   static const locale_t locale = newlocale(LC_CTYPE_MASK, "C.UTF-8", nullptr);
   std::size_t count = 0;
   bool in_ascii_word = false;

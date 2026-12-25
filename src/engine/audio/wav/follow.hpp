@@ -34,12 +34,10 @@ public:
   WavFollower& operator=(WavFollower&&) = delete;
   ~WavFollower();
   ryx::Result<std::vector<float>, std::error_code> read(bool finalized = false);
-  // a range outside what was already read is a caller bug
   [[nodiscard]] ryx::Result<std::vector<float>, std::error_code>
   read_range(std::uint64_t begin, std::uint64_t end) const;
   [[nodiscard]] std::uint64_t samples_read() const;
   [[nodiscard]] bool complete() const;
-  // fails with bad_message when the PCM already read runs past the header's data extent
   ryx::Result<void, std::error_code> recover_tail();
   [[nodiscard]] ryx::Result<void, std::error_code> sync() const;
 };

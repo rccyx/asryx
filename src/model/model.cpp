@@ -67,7 +67,7 @@ std::filesystem::path get_vad_model_path()
 
 bool is_model_installed(const std::string& name)
 {
-  return store::file_exists_nonempty(get_model_path(name));
+  return is_complete_model(get_model_path(name), name);
 }
 
 bool is_vad_model_installed()
@@ -91,48 +91,10 @@ bool is_english_only_model(const std::string& name)
   return artifact::is_english_only_artifact(name);
 }
 
-ryx::Result<void, std::string> supported_model(const std::string& name)
-{
-  if (!artifact::is_supported_model_artifact(name)) {
-    return ryx::err(name);
-  }
-
-  return ryx::ok();
-}
-
-ryx::Result<void, std::string> supported_full_model(const std::string& name)
-{
-  if (!artifact::is_supported_full_model(name)) {
-    return ryx::err(name);
-  }
-
-  return ryx::ok();
-}
-
-ryx::Result<void, std::string> supported_language(const std::string& language)
-{
-  if (!is_supported_language(language)) {
-    return ryx::err(language);
-  }
-
-  return ryx::ok();
-}
-
-ryx::Result<config::Config, std::string> language_fits(config::Config cfg)
-{
-  if (is_english_only_model(cfg.model) && cfg.language != constants::config::auto_language &&
-      cfg.language != constants::config::english_language)
-  {
-    return ryx::err(std::move(cfg.language));
-  }
-
-  return ryx::ok(std::move(cfg));
-}
-
 ryx::Result<std::filesystem::path, std::string> installed_model(const std::string& name)
 {
   auto path = get_model_path(name);
-  if (!store::file_exists_nonempty(path)) {
+  if (!is_complete_model(path, name)) {
     return ryx::err(name);
   }
 
@@ -171,7 +133,7 @@ void _print_models(const config::Config& cfg, const std::vector<std::string>& qu
   }
 
   for (const auto& model_name : quantized_models) {
-    _print_model(model_name, true, cfg.model);
+    _print_model(model_name, is_model_installed(model_name), cfg.model);
   }
 
   std::cout << "\nVAD model:\n"

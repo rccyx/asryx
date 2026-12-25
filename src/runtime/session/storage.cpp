@@ -19,9 +19,11 @@ namespace {
 
 using Path = std::filesystem::path;
 
-std::string _timestamp()
+std::string _timestamp(std::filesystem::file_time_type time)
 {
-  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  const auto finished = std::chrono::file_clock::to_sys(time);
+  const auto now = std::chrono::system_clock::to_time_t(
+      std::chrono::time_point_cast<std::chrono::system_clock::duration>(finished));
   std::tm local{};
   localtime_r(&now, &local);
   std::ostringstream name;
@@ -59,31 +61,48 @@ bool current_boot(const Path& dir)
   return !saved.empty() && saved == platform::boot_id();
 }
 
-ryx::Result<Path, std::error_code> retain(const Path& dir)
+namespace {
+ryx::Result<void, std::error_code> _archive(const Path& latest)
 {
-  const auto parent = dir.parent_path();
-  const auto stamp = _timestamp();
+  std::error_code error;
+  const auto status = std::filesystem::symlink_status(latest, error);
+  if (status.type() == std::filesystem::file_type::not_found) {
+    return ryx::ok();
+  }
+  const auto finished = std::filesystem::last_write_time(latest, error);
+  if (error) {
+    return ryx::err(error);
+  }
+  const auto stamp = _timestamp(finished);
   for (unsigned int suffix = 0;; ++suffix) {
-    auto target = parent / (stamp + (suffix == 0 ? "" : "-" + std::to_string(suffix)));
-    std::error_code error;
+    const auto target =
+        latest.parent_path() / (stamp + (suffix == 0 ? "" : "-" + std::to_string(suffix)));
     if (std::filesystem::exists(std::filesystem::symlink_status(target, error))) {
       continue;
     }
     if (error && error != std::errc::no_such_file_or_directory) {
       return ryx::err(error);
     }
-    // Same filesystem: one rename retains audio, partial text and diagnostics.
     return platform::checked(
-               [&](std::error_code& renamed) { std::filesystem::rename(dir, target, renamed); })
-        .transform([&target] {
-          // archive age starts at the failure, not the first sample. a stale mtime
-          // only makes expiry earlier, so it isn't worth failing the retain over
-          std::error_code ignored;
-          std::filesystem::last_write_time(target, std::filesystem::file_time_type::clock::now(),
-                                           ignored);
-          return target;
-        });
+        [&](std::error_code& renamed) { std::filesystem::rename(latest, target, renamed); });
   }
+}
+} // namespace
+
+ryx::Result<Path, std::error_code> retain(const Path& dir)
+{
+  const auto latest = dir.parent_path() / "latest";
+  return _archive(latest)
+      .and_then([&] {
+        return platform::checked(
+            [&](std::error_code& renamed) { std::filesystem::rename(dir, latest, renamed); });
+      })
+      .transform([&latest] {
+        std::error_code ignored;
+        std::filesystem::last_write_time(latest, std::filesystem::file_time_type::clock::now(),
+                                         ignored);
+        return latest;
+      });
 }
 
 namespace {

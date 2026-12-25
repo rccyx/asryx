@@ -232,7 +232,6 @@ ryx::Result<rolling::Job, std::error_code> JobStore::load(std::uint64_t id) cons
 ryx::Result<void, rolling::Fault> JobStore::write_coverage(std::uint64_t count,
                                                            std::uint64_t end) const
 {
-  // a fault outside any one job carries the whole recording's extent
   const auto whole = [end](std::error_code cause) {
     return rolling::Fault{.job = 0, .begin = 0, .end = end, .cause = cause};
   };

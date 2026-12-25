@@ -7,7 +7,6 @@
 
 namespace platform {
 
-// lifts a posix call that returns -1 and sets errno into a result
 inline ryx::Result<int, std::error_code> sys(int result)
 {
   if (result == -1) {
@@ -17,7 +16,6 @@ inline ryx::Result<int, std::error_code> sys(int result)
   return ryx::ok(result);
 }
 
-// lifts a std::filesystem call that reports through an error_code out parameter
 template <class Call> ryx::Result<void, std::error_code> checked(Call&& call)
 {
   std::error_code error;

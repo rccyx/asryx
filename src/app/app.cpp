@@ -46,7 +46,7 @@ auto _fail(Exit code)
   };
 }
 
-Exit _saved()
+Exit _saved(const config::Config&)
 {
   return Exit::ok;
 }
@@ -63,6 +63,7 @@ Exit _install(const std::string& name)
       ryx::on<"WhisperCheckoutMissing">(_fail(Exit::unavailable)),
       ryx::on<"ModelDownloadFailed">(_fail(Exit::unavailable)),
       ryx::on<"ModelDownloadRejected">(_fail(Exit::unavailable)),
+      ryx::on<"ModelDownloadIncomplete">(_fail(Exit::unavailable)),
       ryx::on<"ModelStoreFailed">(_fail(Exit::io)));
 }
 
@@ -131,7 +132,7 @@ Exit _list()
 {
   return ryx::run<"ModelsUnlistable">(model::list_models)
       .msg<"couldn't list the models">()
-      .match(_saved, ryx::on<"ModelsUnlistable">(_fail(Exit::config)));
+      .match([] { return Exit::ok; }, ryx::on<"ModelsUnlistable">(_fail(Exit::config)));
 }
 
 Exit _pipe_to(const std::string& command)
@@ -237,7 +238,6 @@ Exit _dispatch(const Args& args)
 
 Exit run(const std::vector<std::string>& args)
 {
-  // every path below is built from HOME, so it's checked once, here
   return ryx::run<"HomeUnset">(platform::home)
       .msg<"HOME must be set to an absolute path">()
       .match([&args](const std::filesystem::path&) { return _dispatch(args); },

@@ -24,7 +24,6 @@ struct ChunkId
 
 bool has_range(const ByteRange& range);
 bool chunk_is(const std::vector<std::uint8_t>& bytes, const ChunkId& chunk);
-// The caller validates the complete RIFF or chunk header before reading fields.
 std::uint16_t read_u16_le(const std::vector<std::uint8_t>& bytes, size_t offset);
 std::uint32_t read_u32_le(const std::vector<std::uint8_t>& bytes, size_t offset);
 ryx::Result<size_t, std::error_code> validate_riff_wave(const std::vector<std::uint8_t>& bytes);

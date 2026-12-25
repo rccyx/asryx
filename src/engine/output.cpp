@@ -36,7 +36,6 @@ void notify(std::string_view message)
     return;
   }
 
-  // the popup is the only channel this failure could be reported on, so it ends here
   const auto shown = platform::run_process_blocking(
       {"notify-send", std::string(constants::app_name), std::string(message)});
   (void)shown;

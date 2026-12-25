@@ -7,9 +7,8 @@
 
 namespace runtime::session {
 
-// called under the controller lock, only after checking for live capture
+// only safe under the session lock with nothing recording
 ryx::Result<void, std::error_code> prepare(const std::filesystem::path& dir);
-// moves the session aside under a timestamp and answers where it went
 ryx::Result<std::filesystem::path, std::error_code> retain(const std::filesystem::path& dir);
 bool current_boot(const std::filesystem::path& dir);
 ryx::Result<void, std::error_code> expire(const std::filesystem::path& dir);

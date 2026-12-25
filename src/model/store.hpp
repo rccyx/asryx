@@ -15,7 +15,6 @@ std::filesystem::path whisper_model_path(const std::string& name);
 std::filesystem::path whisper_model_downloader();
 std::filesystem::path whisper_model_quantizer();
 bool file_exists_nonempty(const std::filesystem::path& path);
-// a staged copy is renamed into place, so a failed copy never leaves a truncated model
 ryx::Result<void, std::error_code> copy_model_into_store(const std::filesystem::path& source,
                                                          const std::filesystem::path& target);
 

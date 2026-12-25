@@ -8,8 +8,9 @@
 #include "runtime/stream/stream.hpp"
 
 #include <iostream>
-#include <optional>
 #include <ryx/ryx.hpp>
+#include <span>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -18,191 +19,164 @@ namespace {
 
 namespace rolling = engine::transcription::rolling;
 using Path = std::filesystem::path;
+using Step = ryx::Result<void, rolling::Fault>;
+
+constexpr auto POLL = std::chrono::milliseconds(40);
+
+bool _marked(const Path& dir, std::string_view marker)
+{
+  return std::filesystem::exists(dir / marker);
+}
 
 std::error_code _cancelled()
 {
   return std::make_error_code(std::errc::operation_canceled);
 }
 
-// a fault past the last job, where audio that never became a job sits
-rolling::Fault _past(const rolling::Jobs& jobs, std::error_code cause)
+struct Reading
 {
-  return {.job = jobs.count(), .begin = jobs.audio_end(), .end = jobs.audio_end(), .cause = cause};
-}
+  rolling::Jobs& jobs;
+  engine::audio::WavFollower& wav;
+  const Path& dir;
+  std::string warning{};
 
-ryx::Result<void, rolling::Fault> _drain(rolling::Jobs& jobs, const Path& dir)
-{
-  if (auto saved = JobStore(dir).transcript(jobs.transcript()); !saved)
-    return ryx::err(_past(jobs, saved.error()));
-  while (jobs.pending()) {
-    if (session::cancel_requested(dir)) {
-      return ryx::err(_past(jobs, _cancelled()));
-    }
-    if (auto recovered = jobs.recover_one(); !recovered) {
-      return recovered;
-    }
-    if (auto saved = JobStore(dir).transcript(jobs.transcript()); !saved)
-      return ryx::err(_past(jobs, saved.error()));
-  }
-  return ryx::ok();
-}
-
-Transcript _summary(bool complete, std::string warning)
-{
-  if (!complete) {
-    warning += warning.empty() ? "" : ". ";
-    warning += "incomplete transcription (see unresolved.tsv and stream.err)";
-  }
-  return {.warning = std::move(warning)};
-}
-
-ryx::Result<Transcript, rolling::Fault> _finish(const engine::audio::WavFollower& wav,
-                                                rolling::Jobs& jobs, const Path& dir,
-                                                std::string warning)
-{
-  if (!wav.complete() && warning.empty()) {
-    warning = "recording did not reach finalized PCM end";
-  }
-  using Outcome = ryx::Result<Transcript, rolling::Fault>;
-  const auto failed = [&](const auto& failure) -> Outcome {
-    auto fault = failure.cause;
-    std::clog << platform::render(failure) << '\n' << std::flush;
-    return ryx::err(fault);
-  };
-  const auto write_failed = [&](const auto& failure) -> Outcome {
-    auto fault = _past(jobs, failure.cause);
-    std::clog << platform::render(failure) << '\n' << std::flush;
-    fault.operation = failure.tag();
-    return ryx::err(fault);
-  };
-  bool complete = false;
-  std::clog << "stop wav_samples=" << wav.samples_read()
-            << " processed_samples=" << jobs.audio_end() << " finalized=" << wav.complete()
-            << " warning=" << warning << '\n'
-            << std::flush;
-  return ryx::run<"TailFailed">([&] { return jobs.seal_tail(); })
-      .next<"SampleCountMismatch">([&]() -> ryx::Result<void, std::error_code> {
-        if (jobs.audio_end() != wav.samples_read()) {
-          return ryx::err(std::make_error_code(std::errc::bad_message));
-        }
-        return ryx::ok();
-      })
-      .next<"RecoveryFailed">([&] { return _drain(jobs, dir); })
-      .next<"AssemblyFailed">([&] {
-        return jobs.assemble([&](std::string_view text) { return JobStore(dir).transcript(text); });
-      })
-      .next<"CoverageFailed">([&](bool settled) {
-        complete = settled;
-        return JobStore(dir).write_coverage(jobs.count(), jobs.audio_end());
-      })
-      .next<"UnresolvedWriteFailed">(
-          [&] { return platform::replace_file(dir / "unresolved.tsv", jobs.unresolved()); })
-      .ctx(dir)
-      .match([&]() -> Outcome { return ryx::ok(_summary(complete, std::move(warning))); },
-             ryx::on<"TailFailed">(failed), ryx::on<"SampleCountMismatch">(write_failed),
-             ryx::on<"RecoveryFailed">(failed), ryx::on<"AssemblyFailed">(failed),
-             ryx::on<"CoverageFailed">(failed), ryx::on<"UnresolvedWriteFailed">(write_failed));
-}
-
-bool _waiting_for_header(const Path& dir, std::error_code cause)
-{
-  return !std::filesystem::exists(dir / "stream.finish") &&
-         (cause == std::errc::illegal_byte_sequence ||
-          cause == std::errc::no_such_file_or_directory);
-}
-
-bool _salvage(engine::audio::WavFollower& wav, std::error_code cause, std::string& warning)
-{
-  // a finalized WAV with a broken extent still has its PCM, so salvage what's
-  // there once, and the transcript says it covers only what was read
-  if (cause == std::errc::illegal_byte_sequence && warning.empty()) {
-    warning = "invalid WAV extent in finalized recording";
-    const auto recovered = wav.recover_tail();
-    if (recovered) {
-      warning += ". Recovered available PCM";
-      return true;
-    }
-    warning += ". " + recovered.error().message();
-  }
-  if (warning.empty()) {
-    warning = "cannot read finalized WAV: " + cause.message();
-  }
-  return false;
-}
-
-class LiveJobs
-{
-  rolling::Jobs& _jobs;
-  const Path& _dir;
-  std::string _warning;
-
-  ryx::Result<void, rolling::Fault> _checkpoint() const
+  [[nodiscard]] rolling::Fault fault(std::error_code cause,
+                                     std::string_view operation = "capture") const
   {
-    return JobStore(_dir)
-        .transcript(_jobs.transcript())
-        .transform_error([&](std::error_code cause) {
-          auto fault = _past(_jobs, cause);
-          fault.operation = "TranscriptCheckpointFailed";
-          return fault;
-        });
+    const auto end = jobs.audio_end();
+    return {.job = jobs.count(), .begin = end, .end = end, .cause = cause, .operation = operation};
   }
 
-  ryx::Result<void, rolling::Fault> _append(std::span<const float> audio, bool finished)
+  [[nodiscard]] Step checkpoint() const
   {
-    const auto before = _jobs.count();
-    return _jobs.append(audio).and_then([&]() -> ryx::Result<void, rolling::Fault> {
-      if (_jobs.count() == before)
-        return ryx::ok();
-      return _checkpoint().and_then([&] {
-        if (!finished && _jobs.pending())
-          return _jobs.recover_one().and_then([this] { return _checkpoint(); });
-        return ryx::Result<void, rolling::Fault>(ryx::ok());
-      });
-    });
+    return JobStore(dir)
+        .transcript(jobs.transcript())
+        .transform_error(
+            [this](std::error_code cause) { return fault(cause, "TranscriptCheckpointFailed"); });
   }
-  ryx::Result<void, rolling::Fault> _idle() const
+
+  [[nodiscard]] Step retry_one() const
   {
-    if (_jobs.pending())
-      return _jobs.recover_one().and_then([this] { return _checkpoint(); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    return jobs.recover_one().and_then([this] { return checkpoint(); });
+  }
+
+  [[nodiscard]] Step retry_all() const
+  {
+    auto step = checkpoint();
+    while (step && jobs.pending()) {
+      if (session::cancel_requested(dir)) {
+        return ryx::err(fault(_cancelled()));
+      }
+      step = retry_one();
+    }
+    return step;
+  }
+
+  [[nodiscard]] Step append(std::span<const float> audio, bool finished) const
+  {
+    const auto before = jobs.count();
+    auto step = jobs.append(audio);
+    if (!step || jobs.count() == before) {
+      return step;
+    }
+    step = checkpoint();
+    return step && !finished && jobs.pending() ? retry_one() : step;
+  }
+
+  [[nodiscard]] Step idle() const
+  {
+    if (jobs.pending()) {
+      return retry_one();
+    }
+    std::this_thread::sleep_for(POLL);
     return ryx::ok();
   }
 
-public:
-  LiveJobs(rolling::Jobs& active, const Path& path)
-      : _jobs(active)
-      , _dir(path)
+  bool salvage(std::error_code cause)
   {
+    if (warning.empty() && cause == std::errc::illegal_byte_sequence) {
+      warning = "invalid WAV extent in finalized recording";
+      const auto recovered = wav.recover_tail();
+      if (recovered) {
+        warning += ". Recovered available PCM";
+        return true;
+      }
+      warning += ". " + recovered.error().message();
+    }
+    else if (warning.empty()) {
+      warning = "cannot read finalized WAV: " + cause.message();
+    }
+    warning += ". Transcript covers audio already read";
+    return false;
   }
 
-  // True means the stream is ready for final assembly.
-  ryx::Result<bool, rolling::Fault> read(engine::audio::WavFollower& wav, bool finished)
+  // true once the recording has no more audio to give
+  ryx::Result<bool, rolling::Fault> advance(bool finished)
   {
-    auto audio = wav.read(finished);
+    const auto audio = wav.read(finished);
     if (!audio) {
-      if (!finished || !std::filesystem::exists(_dir / "stream.pid"))
-        return ryx::err(_past(_jobs, audio.error()));
-      if (_salvage(wav, audio.error(), _warning))
-        return ryx::ok(false);
-      _warning += ". Transcript covers audio already read";
+      if (!finished || !_marked(dir, "stream.pid")) {
+        return ryx::err(fault(audio.error()));
+      }
+      return ryx::ok(!salvage(audio.error()));
+    }
+    if (audio->empty() && finished) {
       return ryx::ok(true);
     }
-    if (!audio->empty())
-      return _append(*audio, finished).transform([] { return false; });
-    if (finished)
-      return ryx::ok(true);
-    return _idle().transform([] { return false; });
+    return (audio->empty() ? idle() : append(*audio, finished)).transform([] { return false; });
   }
 
-  ryx::Result<Transcript, rolling::Fault> finish(const engine::audio::WavFollower& wav)
+  ryx::Result<Transcript, rolling::Fault> finish()
   {
-    return _finish(wav, _jobs, _dir, std::move(_warning));
+    using Outcome = ryx::Result<Transcript, rolling::Fault>;
+    if (!wav.complete() && warning.empty()) {
+      warning = "recording did not reach finalized PCM end";
+    }
+    std::clog << "stop wav_samples=" << wav.samples_read()
+              << " processed_samples=" << jobs.audio_end() << " finalized=" << wav.complete()
+              << " warning=" << warning << '\n'
+              << std::flush;
+    const auto failed = [](const auto& failure) -> Outcome {
+      std::clog << platform::render(failure) << '\n' << std::flush;
+      return ryx::err(failure.cause);
+    };
+    return ryx::run<"TailFailed">([this] { return jobs.seal_tail(); })
+        .next<"SampleCountMismatch">([this]() -> Step {
+          if (jobs.audio_end() != wav.samples_read()) {
+            return ryx::err(
+                fault(std::make_error_code(std::errc::bad_message), "SampleCountMismatch"));
+          }
+          return ryx::ok();
+        })
+        .next<"RecoveryFailed">([this] { return retry_all(); })
+        .next<"AssemblyFailed">([this] {
+          return jobs.assemble(
+              [this](std::string_view text) { return JobStore(dir).transcript(text); });
+        })
+        .next<"CoverageFailed">([this](bool complete) {
+          if (!complete) {
+            warning += warning.empty() ? "" : ". ";
+            warning += "incomplete transcription (see unresolved.tsv and stream.err)";
+          }
+          return JobStore(dir).write_coverage(jobs.count(), jobs.audio_end());
+        })
+        .next<"UnresolvedWriteFailed">([this] {
+          return platform::replace_file(dir / "unresolved.tsv", jobs.unresolved())
+              .transform_error(
+                  [this](std::error_code cause) { return fault(cause, "UnresolvedWriteFailed"); });
+        })
+        .ctx(dir)
+        .match([this]() -> Outcome { return ryx::ok(Transcript{.warning = std::move(warning)}); },
+               ryx::on<"TailFailed">(failed), ryx::on<"SampleCountMismatch">(failed),
+               ryx::on<"RecoveryFailed">(failed), ryx::on<"AssemblyFailed">(failed),
+               ryx::on<"CoverageFailed">(failed), ryx::on<"UnresolvedWriteFailed">(failed));
   }
 };
 
-bool _stopping(const Path& dir, bool finished)
+bool _waiting_for_header(const Path& dir, std::error_code cause)
 {
-  return !finished && std::filesystem::exists(dir / "stream.stopping");
+  return !_marked(dir, "stream.finish") && (cause == std::errc::illegal_byte_sequence ||
+                                            cause == std::errc::no_such_file_or_directory);
 }
 
 } // namespace
@@ -212,21 +186,17 @@ Capture::Capture(Path dir)
 {
 }
 
-void Capture::observe(const Path& dir)
+void Capture::_watch_recorder()
 {
-  if (std::filesystem::exists(dir / "stream.finish") ||
-      std::filesystem::exists(dir / "stream.stopping"))
-  {
+  if (_marked(_dir, "stream.finish") || _marked(_dir, "stream.stopping")) {
     return;
   }
-  if (stream::live_recorder_pid(dir)) {
+  if (stream::live_recorder_pid(_dir)) {
     _missing_since.reset();
     _notified = false;
     return;
   }
 
-  // PID visibility is not an end-of-stream signal. The controller alone
-  // publishes stream.finish, after verifying capture has stopped.
   const auto now = std::chrono::steady_clock::now();
   if (!_missing_since) {
     _missing_since = now;
@@ -240,17 +210,15 @@ void Capture::observe(const Path& dir)
 
 ryx::Result<engine::audio::WavFollower, std::error_code> Capture::open()
 {
-  const auto& dir = _dir;
-  while (!session::cancel_requested(dir)) {
-    observe(dir);
-    if (!std::filesystem::exists(dir / "stream.stopping") ||
-        std::filesystem::exists(dir / "stream.finish"))
-    {
-      auto opened = engine::audio::WavFollower::open(session::recorder_wav_path(dir));
-      if (opened || !_waiting_for_header(dir, opened.error()))
+  while (!session::cancel_requested(_dir)) {
+    _watch_recorder();
+    if (!_marked(_dir, "stream.stopping") || _marked(_dir, "stream.finish")) {
+      auto opened = engine::audio::WavFollower::open(session::recorder_wav_path(_dir));
+      if (opened || !_waiting_for_header(_dir, opened.error())) {
         return opened;
+      }
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    std::this_thread::sleep_for(POLL);
   }
   return ryx::err(_cancelled());
 }
@@ -258,21 +226,23 @@ ryx::Result<engine::audio::WavFollower, std::error_code> Capture::open()
 ryx::Result<Transcript, rolling::Fault> Capture::follow(engine::audio::WavFollower& wav,
                                                         rolling::Jobs& jobs)
 {
-  const auto& dir = _dir;
-  LiveJobs live(jobs, dir);
-  ryx::Result<bool, rolling::Fault> done = ryx::ok(false);
-  while (done && !*done) {
-    if (session::cancel_requested(dir))
-      return ryx::err(_past(jobs, _cancelled()));
-    observe(dir);
-    const bool finished = std::filesystem::exists(dir / "stream.finish");
-    if (_stopping(dir, finished)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  Reading reading{.jobs = jobs, .wav = wav, .dir = _dir};
+  while (!session::cancel_requested(_dir)) {
+    _watch_recorder();
+    const bool finished = _marked(_dir, "stream.finish");
+    if (!finished && _marked(_dir, "stream.stopping")) {
+      std::this_thread::sleep_for(POLL);
       continue;
     }
-    done = live.read(wav, finished);
+    const auto done = reading.advance(finished);
+    if (!done) {
+      return ryx::err(done.error());
+    }
+    if (*done) {
+      return reading.finish();
+    }
   }
-  return std::move(done).and_then([&](bool) { return live.finish(wav); });
+  return ryx::err(reading.fault(_cancelled()));
 }
 
 } // namespace runtime::stream::worker

@@ -63,7 +63,7 @@ void earlier_passage_can_be_repaired_after_later_windows()
   ASSERT(jobs.transcript().ends_with(" w84"));
   ASSERT(jobs.recover_one());
   ASSERT(recording.reads.size() == 1);
-  ASSERT(recording.reads.front().begin == 26 * RATE);
+  ASSERT(recording.reads.front().begin == 24 * RATE);
   ASSERT(recording.reads.front().end == 34 * RATE);
   ASSERT(finish(jobs));
   std::string expected;
@@ -89,8 +89,8 @@ void persistent_read_failure_does_not_block_later_windows()
   ASSERT(jobs.recover_one());
   ASSERT(jobs.append(samples.subspan(r::TARGET)));
   ASSERT(!finish(jobs));
-  ASSERT(recording.reads.size() == 2);
-  ASSERT(jobs.unresolved().contains("speech_gap\t0\t2"));
+  ASSERT(recording.reads.size() == 3);
+  ASSERT(jobs.unresolved().contains("speech_gap\t0\t3"));
   ASSERT(jobs.transcript().ends_with(" w44"));
 }
 
@@ -124,6 +124,7 @@ void separate_failed_windows_recover_without_blocking_new_speech()
   ASSERT(jobs.transcript().contains(" w1 w2 w3"));
   ASSERT(jobs.transcript().contains(" w41 w42 w43"));
   ASSERT(jobs.transcript().ends_with(" w104"));
+  ASSERT(!jobs.transcript().contains("Thank you"));
 }
 
 void short_timestamp_gap_does_not_trigger_recovery()

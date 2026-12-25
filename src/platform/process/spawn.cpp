@@ -12,7 +12,7 @@ ryx::Result<pid_t, std::error_code> spawn_process_background(const std::vector<s
                                                              const std::string& redirect_file)
 {
   return process_detail::launch(argv, [&redirect_file] {
-    // a hotkey or terminal invocation must not own the recorder or worker's lifetime
+    // the recorder and worker have to outlive the terminal that started them
     setsid();
     const int input = open("/dev/null", O_RDONLY);
     if (input >= 0) {

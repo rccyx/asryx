@@ -28,9 +28,9 @@ Runs on the CPU by default (AVX2/AVX-512 on supported hardware).
 
 [GPU](docs/gpu.md) is also supported (opt in). CUDA and Vulkan.
 
-Built assuming you're a totally normal human being running a normal laptop, not a degen sitting on a rack of liquid cooled fanned out RTXs priced like a square foot in Manhattan, and don't want to stream your voice 24/7 to "allow us to improve the model for everyone".
+Built assuming you're a totally normal human being running a normal laptop, not a degen sitting on a rack of liquid cooled fanned out RTXs priced like a sq ft in Manhattan, and don't want to stream your voice 24/7 to "allow us to improve the model for everyone".
 
-My current laptop is some mid range i7 with 32 GB RAM and integrated Intel graphics.
+My current laptop is some mid range i7 with 32 GB RAM and integrated Intel graphics that I frankly don't know the name of the model of, nor care.
 
 I personally only use ultrabooks, so I rent cloud VMs for heavy compute. 
 
@@ -179,9 +179,9 @@ A session may contain:
 | `recording.wav` | Contains the original captured audio. |
 | `rec.err` | Captures errors written by the recorder. |
 | `stream.pid` | Identifies the worker and recorder. |
-| `stream.err` | Records model settings, VAD intervals, exact audio ranges, raw hypotheses, word timing, confidence, repairs and failures. |
+| `stream.err` | Records model settings, VAD intervals, exact audio ranges, inference timings, dropped text and failures. |
 | `rec.stop` | Records the signal that stopped the recorder. |
-| `chunk-N.txt` | Stores the latest window with speech intervals and recognized words. |
+| `chunk-N.txt` | Stores the latest window with speech intervals, recognized words, word timing and confidence. |
 | `transcript.txt` | Contains the current transcript. Earlier passages can change during recovery. |
 | `coverage.tsv` | Lists processed sample ranges and the state of the window that advanced each range. |
 | `unresolved.tsv` | Lists outstanding issues by start sample, exclusive end sample, reason, window ID and attempts. |
@@ -194,9 +194,9 @@ A session may contain:
 | `cancel` | Requests that active inference abort. |
 | `error.log` | Preserves the actual failure when something goes wrong. |
 
-Asryx archives rolling sessions in timestamped directories, including successful sessions. Explicit cancellation discards the session. The audio and logs can contain everything you said, including text that never reached the clipboard.
+Your newest finished session is always in `~/.local/state/osyx/asryx/sessions/latest`, with its audio, text and logs. When the next one finishes, the old one moves to a timestamped directory. That includes successful sessions. Explicit cancellation discards the session. The audio and logs can contain everything you said, including text that never reached the clipboard.
 
-When a transcript looks wrong, check `unresolved.tsv` and find the matching `job=` in `stream.err`. Divide sample positions by 16,000 to get seconds. For example, samples 208000 through 336000 correspond to 13 through 21 seconds. Compare the raw hypothesis, the repair decision and `transcript.txt` with that part of `recording.wav`. A complete `coverage.tsv` only establishes which audio the worker processed.
+When a transcript looks wrong, go to `sessions/latest`, check `unresolved.tsv` and find the matching `job=` in `stream.err`. Divide sample positions by 16,000 to get seconds. For example, samples 208000 through 336000 correspond to 13 through 21 seconds. Compare `chunk-N.txt` for that job and `transcript.txt` with that part of `recording.wav`. A complete `coverage.tsv` only establishes which audio the worker processed.
 
 ## Recording and transcription
 
@@ -245,19 +245,21 @@ Whisper has a 30 second audio context. It's not really "streaming", but we can d
 
 If we simply cut a recording into 30-second chunks, transcribe each chunk and append the text, we'd risk cutting words in half and losing parts of sentences at the boundaries.
 
-The worker decodes 25 seconds at a time and advances by 20 seconds. Each pair of windows shares five seconds of audio. The last window includes any remaining samples, even if only one new sample arrived.
+The worker cuts where the talking stops. Once a window reaches 15 seconds, it ends at the first pause of at least 0.3 seconds. The next window starts right there, with no shared audio, since no word was cut.
+
+If nobody pauses for 25 seconds, the window is cut anyway and the next one starts five seconds back, so words around the cut are heard whole. The last window includes any remaining samples, even if only one new sample arrived.
 
 ```text
-Window 1    0 .. 25 s
-Window 2   20 .. 45 s
-Window 3   40 .. 65 s
+Window 1    0.0 .. 17.4 s   cut at a pause
+Window 2   17.4 .. 42.4 s   25 seconds with no pause, forced cut
+Window 3   37.4 .. 55.1 s   shares 5 seconds with window 2
 ```
 
 Each nonzero window goes through [whisper.cpp](https://github.com/ggml-org/whisper.cpp) using GGML for inference. Whisper converts the PCM into a log-mel spectrogram, runs it through the audio encoder and decodes the text with token timestamps. Internal Whisper VAD filtering is disabled, and each primary pass uses the configured prompt without carrying decoder context from the previous window.
 
-The worker maps word positions back to the original WAV. It matches the suffix of one window against the prefix of the next within their shared audio, removes duplicate words and preserves repetitions spoken at different times. Ambiguous cuts are replayed with surrounding context.
+The worker maps word positions back to the original WAV. After a forced cut, it lines up the words both windows heard in the shared audio, in order, and keeps one copy. If too few words line up, both sides stay, since a repeated phrase is better than a lost one.
 
-A checkpoint of the current transcript is available while you speak. The transcript is assembled from the individual windows and their reconciled overlaps. An earlier window can still be repaired after later ones have finished.
+A checkpoint of the current transcript is available while you speak. The transcript is assembled from the individual windows and any reconciled overlaps. An earlier window can still be repaired after later ones have finished.
 
 ### Inference backend 
 
@@ -277,25 +279,25 @@ Once capture has stopped, the controller publishes `stream.finish`. The worker d
 
 ### Validation and recovery
 
-Silero processes new samples in order and maps detected speech to the original WAV timeline. A window containing only zero samples skips Whisper. Every nonzero window goes through Whisper, including windows where Silero detects no speech. If VAD fails, the affected interval is marked as uncertain. The worker checks for missing passages, empty or punctuation-only results, sparse text, repeated patterns and windows that only repeat the previous overlap.
+Silero processes new samples in order and maps detected speech to the original WAV timeline. A window containing only zero samples skips Whisper. Every nonzero window goes through Whisper, including windows where Silero detects no speech. If VAD fails, the affected interval is marked as uncertain. The worker checks for missing passages, empty or punctuation-only results, sparse text, low confidence, repeated patterns and windows that only repeat the previous overlap. If Silero heard under 0.3 seconds of speech and the text looks hallucinated, it's removed without a retry.
 
-The same worker uses spare time between primary passes to read suspect intervals from the WAV. A small wording difference in an otherwise matching overlap can be settled immediately. For ambiguous cuts, the worker looks for a single replay that connects both sides without dropping words between matching phrases.
+The same worker uses spare time between primary passes to read suspect intervals from the WAV.
 
-For suspected missing speech or hallucinations, the worker tries up to five local decodes. Each pass reads the original WAV and includes surrounding audio when available, within Whisper's 30-second limit.
+For suspected missing speech or hallucinations, the worker tries up to three local decodes. Whisper gives the same text for the same audio and settings, so each attempt changes one of them.
 
-| Attempt | Surrounding audio per side | Decoding |
+| Attempt | Audio | Decoding |
 | --- | --- | --- |
-| 1 | 2 seconds | Configured prompt, greedy decoding, relaxed silence threshold |
-| 2 | 4 seconds | Deterministic greedy decoding without a prompt |
-| 3 | 3 seconds | Beam search without a prompt |
-| 4 | 1 second | Beam search without a prompt, relaxed silence threshold |
-| 5 | 6 seconds | Deterministic greedy decoding without a prompt, relaxed silence threshold |
+| 1 | Starts 2 seconds earlier | Configured prompt, greedy decoding, relaxed silence threshold |
+| 2 | Same audio | Beam search without a prompt |
+| 3 | Split in two at the widest pause near the middle | Configured prompt, greedy decoding, relaxed silence threshold |
 
-Only readings that pass the speech checks enter the comparison. Boundary repairs can finish as soon as a replay connects both windows. Other local repairs require at least three valid candidates. The worker compares normalized words in the target interval using word edit distance. It picks the reading closest to its two nearest neighbours once each differs by at most a third of the longer word sequence. The chosen passage keeps its original wording. The session log records the raw readings, rejection reasons and selection.
+The first reading that passes the checks wins. For a missing passage, only the missing words are added. For a bad window, the new reading replaces it.
 
-Stopping drains the WAV and finishes pending attempts. If at least one second of suspected missing speech remains across intervals, or inference itself failed and is still unresolved, the worker runs Whisper on the full recording with the loaded model. Internal VAD filtering stays disabled. The full-recording result is used to repair the unresolved intervals in the existing transcript. This fallback can take substantially longer and uses memory proportional to the recording length.
+If all three fail, loops and near-empty text are dropped. A window with a normal amount of words stays, even at low confidence, because it may be real speech. Both are reported as unreliable.
 
-Unresolved intervals stay in `unresolved.tsv` and trigger a session warning. Any non-whitespace transcript is copied to the clipboard, including warned results and text recovered before worker failure. Warned transcripts never run through `pipe_to`. The original WAV, transcript and diagnostics remain in the timestamped session directory. The notification names that directory, for example `copied to clipboard (check 2026-12-15_19-24-38).`
+Stopping drains the WAV and finishes pending attempts.
+
+Unresolved intervals stay in `unresolved.tsv` and trigger a session warning. Any non-whitespace transcript is copied to the clipboard, including warned results and text recovered before worker failure. Warned transcripts never run through `pipe_to`. The original WAV, transcript and diagnostics remain in `sessions/latest` until the next session finishes. The notification gives the time of the bad audio, for example `copied to clipboard, unreliable audio 0:40-1:05 (see sessions/latest)`.
 
 ## Clipboard and piping
 
@@ -336,7 +338,8 @@ If the rolling worker fails, stopping attempts batch recovery from the WAV. Exis
 ```text
 ~/.local/state/osyx/asryx/sessions/
 ├── lock
-└── YYYY-MM-DD_HH-MM-SS/
+├── YYYY-MM-DD_HH-MM-SS/
+└── latest/
     ├── recording.wav
     ├── transcript.txt
     ├── error.log
@@ -436,7 +439,7 @@ Starting from idle, when you hit the toggle, it checks its configuration and run
 
 While you're speaking, the model is loaded in the transcription worker, which processes the audio while the recorder keeps capturing it. 
 
-The primary audio buffer holds up to 25 seconds (1.60 MB of floating-point PCM), including the overlap. Localized replays use up to 30 seconds (1.92 MB). The window results and speech intervals accumulate as you speak. Only the full-recording recovery fallback loads the entire recording into the inference buffer. The original PCM16 audio takes roughly 115 MB per hour on disk, and the committed transcript accumulates on disk as well.
+The primary audio buffer holds up to 25 seconds (1.60 MB of floating-point PCM), including the overlap. Localized replays use up to 27 seconds (1.73 MB). The window results and speech intervals accumulate as you speak. Only the full-recording recovery fallback loads the entire recording into the inference buffer. The original PCM16 audio takes roughly 115 MB per hour on disk, and the committed transcript accumulates on disk as well.
 
 When you hit the toggle again, the recorder stops and the worker finishes the remaining audio.
 

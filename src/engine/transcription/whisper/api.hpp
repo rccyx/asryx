@@ -83,7 +83,6 @@ struct SpeechInput
 
 ryx::Result<Context, std::error_code> load_context(const std::string& model_path);
 int prompt_token_count(const Context& ctx, const std::string& prompt);
-// the failure is whisper_full's own status
 ryx::Result<void, int> transcribe(const TranscribeInput& input);
 std::string read_output(const Context& ctx);
 std::vector<Word> read_words(const Context& ctx);
@@ -115,7 +114,6 @@ private:
 };
 
 ryx::Result<VadContext, std::error_code> load_vad_context(const std::string& model_path);
-// nullopt when the detector produced no usable answer for these samples
 std::optional<SpeechActivity> speech_activity(const VadContext& ctx,
                                               std::span<const float> samples);
 

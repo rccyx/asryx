@@ -247,7 +247,6 @@ ryx::Result<bool, std::error_code> create_cancel_marker(const std::filesystem::p
   if (fd == -1 && (errno == EEXIST || errno == ENOENT)) {
     return ryx::ok(false);
   }
-  // the marker's existence is the whole signal, so nothing written means nothing to flush
   return platform::sys(fd).transform([](int created) {
     close(created);
     return true;

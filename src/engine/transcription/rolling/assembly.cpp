@@ -1,6 +1,7 @@
 #include "engine/transcription/rolling/jobs.hpp"
 #include "engine/transcription/rolling/quality.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <sstream>
 
@@ -11,7 +12,10 @@ std::string Jobs::transcript() const
   std::string text;
   for (const auto& job : _jobs) {
     const auto words = std::span<const Word>(job.words);
-    const auto part = text_of(words.subspan(_joins[job.id].skip_right));
+    const auto skip = _joins[job.id].skip_right;
+    const auto drop = job.id + 1 < count() ? _joins[job.id + 1].drop_left : 0;
+    const auto kept = words.size() - std::min(words.size(), skip + drop);
+    const auto part = text_of(words.subspan(skip, kept));
     if (!text.empty() && !part.empty() && !std::isspace(static_cast<unsigned char>(text.back())) &&
         !std::isspace(static_cast<unsigned char>(part.front())))
     {

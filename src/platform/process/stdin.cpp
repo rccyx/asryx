@@ -4,69 +4,158 @@
 #include "platform/result.hpp"
 
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <fcntl.h>
-#include <ryx/ryx.hpp>
+#include <filesystem>
+#include <poll.h>
+#include <string_view>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace platform {
-
 namespace {
 
-// a reader that quits early must surface as EPIPE from write, not kill asryx
-ryx::Result<void, std::error_code> _feed(int write_fd, const std::string& input)
+using Clock = std::chrono::steady_clock;
+using Step = ryx::Result<void, std::error_code>;
+using Exit = ryx::Result<ExitStatus, std::error_code>;
+
+constexpr int POLL_MS = 40;
+
+struct Limit
 {
-  struct sigaction ignored{};
-  ignored.sa_handler = SIG_IGN;
-  sigemptyset(&ignored.sa_mask);
-  struct sigaction previous{};
-  using Result = ryx::Result<void, std::error_code>;
-  const auto restore = [&] {
-    return sys(sigaction(SIGPIPE, &previous, nullptr));
-  };
-  return ryx::run<"IgnoreSigpipeFailed">(
-             [&] { return sys(sigaction(SIGPIPE, &ignored, &previous)); })
-      .next<"StdinWriteFailed">([&](int) { return process_detail::write_all(write_fd, input); })
-      .next<"RestoreSigpipeFailed">(restore)
-      .match([](int) -> Result { return ryx::ok(); },
-             ryx::on<"IgnoreSigpipeFailed">(
-                 [](const auto& failure) -> Result { return ryx::err(failure.cause); }),
-             ryx::on<"StdinWriteFailed">([&](const auto& failure) -> Result {
-               (void)restore();
-               return ryx::err(failure.cause);
-             }),
-             ryx::on<"RestoreSigpipeFailed">(
-                 [](const auto& failure) -> Result { return ryx::err(failure.cause); }));
+  const std::string& cancel_marker;
+  std::chrono::milliseconds timeout;
+  Clock::time_point started = Clock::now();
+
+  [[nodiscard]] Step check() const
+  {
+    std::error_code error;
+    if (!cancel_marker.empty() && std::filesystem::exists(cancel_marker, error)) {
+      return ryx::err(std::make_error_code(std::errc::operation_canceled));
+    }
+    if (error) {
+      return ryx::err(error);
+    }
+    if (timeout != std::chrono::milliseconds::max() && Clock::now() - started >= timeout) {
+      return ryx::err(std::make_error_code(std::errc::timed_out));
+    }
+    return ryx::ok();
+  }
+};
+
+class SigpipeIgnored final
+{
+private:
+  struct sigaction _previous{};
+
+public:
+  SigpipeIgnored()
+  {
+    struct sigaction ignored{};
+    ignored.sa_handler = SIG_IGN;
+    sigemptyset(&ignored.sa_mask);
+    (void)sigaction(SIGPIPE, &ignored, &_previous);
+  }
+  SigpipeIgnored(const SigpipeIgnored&) = delete;
+  SigpipeIgnored& operator=(const SigpipeIgnored&) = delete;
+  SigpipeIgnored(SigpipeIgnored&&) = delete;
+  SigpipeIgnored& operator=(SigpipeIgnored&&) = delete;
+  ~SigpipeIgnored()
+  {
+    (void)sigaction(SIGPIPE, &_previous, nullptr);
+  }
+};
+
+struct Input
+{
+  int fd;
+  std::string_view text;
+};
+
+Step _feed(Input input, const Limit& limit)
+{
+  const SigpipeIgnored guard;
+  while (!input.text.empty()) {
+    if (auto allowed = limit.check(); !allowed) {
+      return allowed;
+    }
+    const auto written = write(input.fd, input.text.data(), input.text.size());
+    if (written > 0) {
+      input.text.remove_prefix(static_cast<std::size_t>(written));
+      continue;
+    }
+    if (written == 0) {
+      return ryx::err(std::make_error_code(std::errc::io_error));
+    }
+    if (errno == EAGAIN) {
+      pollfd ready{.fd = input.fd, .events = POLLOUT, .revents = 0};
+      (void)poll(&ready, 1, POLL_MS);
+    }
+    else if (errno != EINTR) {
+      return ryx::err(process_detail::last_error());
+    }
+  }
+  return ryx::ok();
 }
 
-ryx::Result<ExitStatus, std::error_code> _feed_child(pid_t child, Descriptor& reader,
-                                                     Descriptor& writer, const std::string& input)
+Exit _wait(pid_t child, const Limit& limit)
 {
-  // close stdin before waiting, even if the child stopped reading early
-  auto fed = reader.close_now().and_then([&] { return _feed(writer.get(), input); });
-  auto closed = writer.close_now();
-  auto waited = wait_process(child);
-  return std::move(fed).and_then([&] { return std::move(closed); }).and_then([&] {
-    return std::move(waited);
-  });
+  for (;;) {
+    if (auto allowed = limit.check(); !allowed) {
+      return ryx::err(allowed.error());
+    }
+    int status = 0;
+    const auto waited = waitpid(child, &status, WNOHANG);
+    if (waited == child) {
+      return ryx::ok(WIFSIGNALED(status) ? ExitStatus{.signal = WTERMSIG(status)}
+                                         : ExitStatus{.code = WEXITSTATUS(status)});
+    }
+    if (waited == -1 && errno != EINTR) {
+      return ryx::err(process_detail::last_error());
+    }
+    (void)poll(nullptr, 0, POLL_MS);
+  }
+}
+
+// setsid gave the child its own group, so this also reaches what a shell spawned
+Exit _kill_group(pid_t child, std::error_code cause)
+{
+  (void)kill(-child, SIGKILL);
+  (void)waitpid(child, nullptr, WNOHANG);
+  return ryx::err(cause);
 }
 
 } // namespace
 
 ryx::Result<ExitStatus, std::error_code>
-run_process_with_stdin(const std::vector<std::string>& argv, const std::string& input)
+run_process_with_stdin(const std::vector<std::string>& argv, const std::string& input,
+                       const std::string& cancel_marker, std::chrono::milliseconds timeout)
 {
-  std::array<int, 2> pipe_fds{};
-  return sys(pipe2(pipe_fds.data(), O_CLOEXEC)).and_then([&](int) {
-    const auto [read_fd, write_fd] = pipe_fds;
-    Descriptor reader(read_fd);
-    Descriptor writer(write_fd);
-    return process_detail::launch(argv,
-                                  [read_fd] {
-                                    (void)signal(SIGPIPE, SIG_DFL);
-                                    dup2(read_fd, STDIN_FILENO);
-                                  })
-        .and_then([&](pid_t child) { return _feed_child(child, reader, writer, input); });
-  });
+  const Limit limit{.cancel_marker = cancel_marker, .timeout = timeout};
+  std::array<int, 2> fds{};
+  return limit.check()
+      .and_then([&] { return sys(pipe2(fds.data(), O_CLOEXEC)); })
+      .and_then([&](int) {
+        Descriptor reader(fds[0]);
+        Descriptor writer(fds[1]);
+        return sys(fcntl(writer.get(), F_SETFL, O_NONBLOCK))
+            .and_then([&](int) {
+              return process_detail::launch(argv, [&reader] {
+                if (setsid() == -1 || dup2(reader.get(), STDIN_FILENO) == -1) {
+                  _exit(126);
+                }
+                (void)signal(SIGPIPE, SIG_DFL);
+              });
+            })
+            .and_then([&](pid_t child) {
+              return reader.close_now()
+                  .and_then([&] { return _feed({.fd = writer.get(), .text = input}, limit); })
+                  .and_then([&] { return writer.close_now(); })
+                  .and_then([&] { return _wait(child, limit); })
+                  .or_else([child](std::error_code cause) { return _kill_group(child, cause); });
+            });
+      });
 }
 
 } // namespace platform

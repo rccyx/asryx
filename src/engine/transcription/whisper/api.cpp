@@ -52,7 +52,7 @@ const char* _language(whisper_context* ctx, const std::string& language)
   return language.c_str();
 }
 
-// whisper's callback requires a mutable void pointer.
+// Whisper's callback requires a mutable void pointer
 // cppcheck-suppress constParameterCallback
 bool _abort_requested(void* user_data)
 {
@@ -152,8 +152,6 @@ Context::Context(std::unique_ptr<_context_state> state)
 ryx::Result<Context, std::error_code> load_context(const std::string& model_path)
 {
   whisper_log_set(_silence_logs, nullptr);
-  // whisper gives no reason when it can't load a file, so check access first for a
-  // real errno. a readable file it still refuses isn't a model it understands
   return platform::sys(access(model_path.c_str(), R_OK))
       .and_then([&model_path](int) -> ryx::Result<Context, std::error_code> {
         auto state = std::make_unique<_context_state>();
@@ -264,8 +262,7 @@ std::vector<Word> _segment_words(whisper_context* raw, int s, whisper_token eot)
   std::vector<Word> seg_words;
 
   _tokens(raw, s, eot, seg_t0, seg_t1, seg_words);
-  // Whisper can collapse a suffix of token times onto the segment end,
-  // especially on a short final window
+  // whisper can pile the last token times onto the segment end
   const auto collapsed =
       std::ranges::count_if(seg_words, [](const Word& word) { return word.t0_cs == word.t1_cs; });
   if (collapsed > 1) {

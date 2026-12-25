@@ -8,6 +8,7 @@
 #include "tests/tests.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -211,6 +212,42 @@ void _test_model_quantization()
   ASSERT(tag_from(model::use_model(std::string(constants::config::default_model))).empty());
 }
 
+void _write_downloader(std::uintmax_t bytes)
+{
+  const auto path = model::store::whisper_model_downloader();
+  std::filesystem::create_directories(path.parent_path());
+  std::filesystem::create_directories(model::store::whisper_source_dir() / ".git");
+  // like the real one, it leaves a file that's already there alone
+  std::ofstream(path) << "f=models/ggml-$1.bin\n[ -f \"$f\" ] || truncate -s " << bytes
+                      << " \"$f\"\n";
+}
+
+void _test_truncated_models()
+{
+  const std::string name = "tiny.en";
+  const auto bytes = model::full_model_bytes(name);
+  const auto cached = model::store::whisper_model_path(name);
+
+  _write_downloader(bytes / 2);
+  ASSERT(tag_from(model::install_model(name)) == "ModelDownloadIncomplete");
+  ASSERT(!std::filesystem::exists(_model_path(name)));
+
+  // the cut short download is still cached here, and an old install is cut short too
+  ASSERT(std::filesystem::file_size(cached) == bytes / 2);
+  model_store::write_model(name);
+  std::filesystem::resize_file(_model_path(name), bytes / 2);
+  ASSERT(!model::is_model_installed(name));
+  _write_downloader(bytes);
+  ASSERT(tag_from(model::install_model(name)).empty());
+  ASSERT(std::filesystem::file_size(_model_path(name)) == bytes);
+
+  model_store::write_model(name + "-q4_0");
+  ASSERT(!model::is_model_installed(name + "-q4_0"));
+  _delete_if_exists(_model_path(name + "-q4_0"));
+  _delete_if_exists(_model_path(name));
+  _delete_if_exists(cached);
+}
+
 void _test_quantized_uninstall()
 {
   const auto removed = outcome_of(model::uninstall_model("base-q5_0"));
@@ -242,6 +279,7 @@ void run_test_model()
   const auto path = _test_missing_default_model();
   _test_language_selection();
   _test_model_quantization();
+  _test_truncated_models();
   _test_quantized_uninstall();
   _test_active_model_uninstall(path);
 

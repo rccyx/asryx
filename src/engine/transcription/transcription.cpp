@@ -34,7 +34,6 @@ Transcript decode_buffer(whisper::Context& context, TranscriptionRequest& reques
   auto primary_input = batch_input(context, request);
   primary_input.samples = samples;
 
-  // a failed decode is reported here
   if (auto decoded = whisper::transcribe(primary_input); !decoded) {
     std::clog << "whisper_full returned " << decoded.error() << " for " << request.wav_path << "\n";
     return {.text = {}, .reliable = false};
