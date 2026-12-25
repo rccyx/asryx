@@ -36,10 +36,10 @@ ryx::Result<Delivery, std::error_code> copy(Delivery& delivery);
 ryx::Result<Delivery, std::error_code> pipe(Delivery& delivery);
 ryx::Result<void, platform::FileFault> conclude(Delivery& delivery);
 
-inline auto deliver(Delivery delivery)
+inline auto deliver(Delivery settled)
 {
   return ryx::run<"ClipboardUnavailable">(
-             [delivery = std::move(delivery)]() mutable -> ryx::Result<Delivery, std::string> {
+             [delivery = std::move(settled)]() mutable -> ryx::Result<Delivery, std::string> {
                if (session::cancel_requested(delivery.dir)) {
                  return ryx::ok(std::move(delivery));
                }

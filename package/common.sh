@@ -28,6 +28,15 @@ if [[ -z ${CMAKE_GENERATOR:-} ]] && command -v ninja >/dev/null; then
   export CMAKE_GENERATOR=Ninja
 fi
 
+# fails in a second with one line, not minutes later in a wall of template errors
+require_cxx23() {
+  "$1" -std=c++23 -fsyntax-only -x c++ - &>/dev/null <<'CPP' ||
+#include <expected>
+struct Probe { std::expected<int, int> value(this Probe self); };
+CPP
+    die "$1 can't compile C++23, install Clang 19+ or GCC 14+"
+}
+
 build() {
   local preset=release
   (( $# <= 1 )) || die "choose one backend: --cuda or --vulkan"
@@ -52,6 +61,7 @@ build() {
     fi
   fi
   require "$CC" "$CXX"
+  require_cxx23 "$CXX"
   ./package/setup
   cmake --fresh --preset "$preset"
   cmake --build --preset "$preset" --target asryx

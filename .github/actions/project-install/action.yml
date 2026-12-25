@@ -65,7 +65,7 @@ runs:
         esac
 
         if [[ "${{ inputs.dev }}" == "true" ]]; then
-          args+=(--dev)
+          bash ./package/setup --dev
         fi
 
         bash ./package/install "${args[@]}"
