@@ -59,7 +59,7 @@ void windows_end_in_a_pause_when_there_is_one()
   }
   const auto cuts = windows(recording, 1000);
   ASSERT(cuts.size() == 3);
-  ASSERT(cuts[0].end > 18 * r::RATE && cuts[0].end < 19 * r::RATE - (r::RATE / 2));
+  ASSERT(cuts[0].end > 18 * r::RATE && cuts[0].end < (19 * r::RATE) - (r::RATE / 2));
   // a pause cut shares nothing, a cut through speech keeps the overlap
   ASSERT(cuts[1].begin == cuts[0].end);
   ASSERT(cuts[1].end == cuts[1].begin + r::TARGET);

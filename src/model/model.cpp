@@ -60,11 +60,6 @@ std::filesystem::path get_model_path(const std::string& name)
   return store::model_dir() / ("ggml-" + name + ".bin");
 }
 
-std::filesystem::path get_vad_model_path()
-{
-  return store::vad_model_path();
-}
-
 bool is_model_installed(const std::string& name)
 {
   return is_complete_model(get_model_path(name), name);

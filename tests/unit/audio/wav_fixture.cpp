@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <ryx/ryx.hpp>
 
 namespace audio_test {
 

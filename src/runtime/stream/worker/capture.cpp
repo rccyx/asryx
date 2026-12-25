@@ -212,11 +212,13 @@ ryx::Result<engine::audio::WavFollower, std::error_code> Capture::open()
 {
   while (!session::cancel_requested(_dir)) {
     _watch_recorder();
-    if (!_marked(_dir, "stream.stopping") || _marked(_dir, "stream.finish")) {
-      auto opened = engine::audio::WavFollower::open(session::recorder_wav_path(_dir));
-      if (opened || !_waiting_for_header(_dir, opened.error())) {
-        return opened;
-      }
+    if (_marked(_dir, "stream.stopping") && !_marked(_dir, "stream.finish")) {
+      std::this_thread::sleep_for(POLL);
+      continue;
+    }
+    auto opened = engine::audio::WavFollower::open(session::recorder_wav_path(_dir));
+    if (opened || !_waiting_for_header(_dir, opened.error())) {
+      return opened;
     }
     std::this_thread::sleep_for(POLL);
   }

@@ -60,10 +60,15 @@ std::vector<Range> Jobs::_halves(Range target) const
       cut = target.begin + middle;
     }
   }
-  return {
+  std::vector<Range> halves{
       {target.begin, cut       },
       {cut,          target.end}
   };
+  std::erase_if(halves, [this](Range half) {
+    const auto speech = _activity(half);
+    return !speech.uncertain && speech.seconds < QUIET_HALF;
+  });
+  return halves;
 }
 
 ryx::Result<Words, Fault> Jobs::_listen(const DecodeInput& input, const Issue& issue) const
@@ -114,6 +119,37 @@ void Jobs::_accept(Issue& issue, Words words)
   _join(issue.job + 1);
 }
 
+ryx::Result<Retake, Fault> Jobs::_retake(const DecodeInput& input, const Issue& issue) const
+{
+  const bool split = input.purpose == DecodePurpose::split;
+  Retake retake;
+  for (const auto& part : split ? _halves(input.audio) : std::vector{input.audio}) {
+    const auto pcm = input.samples.subspan(part.begin - input.audio.begin, part.end - part.begin);
+    auto heard = _listen({.samples = pcm, .audio = part, .purpose = input.purpose}, issue);
+    if (!heard) {
+      return ryx::err(heard.error());
+    }
+    if (split && hallucinated(*heard, _activity(part).seconds)) {
+      retake.clean = false;
+      continue;
+    }
+    std::ranges::move(*heard, std::back_inserter(retake.words));
+  }
+  return ryx::ok(std::move(retake));
+}
+
+void Jobs::_judge(Issue& issue, Retake& retake)
+{
+  if (retake.clean && !hallucinated(retake.words, _activity(issue.target).seconds)) {
+    _accept(issue, std::move(retake.words));
+  }
+  else if (issue.reason != "speech_gap" && improves(retake.words, _jobs[issue.job])) {
+    _jobs[issue.job].words = std::move(retake.words);
+    _join(issue.job);
+    _join(issue.job + 1);
+  }
+}
+
 ryx::Result<void, Fault> Jobs::_attempt(Issue& issue)
 {
   const auto target = issue.target;
@@ -124,35 +160,8 @@ ryx::Result<void, Fault> Jobs::_attempt(Issue& issue)
     std::clog << "recovery WAV read failed job=" << issue.job << '\n';
     return ryx::ok();
   }
-  const bool split = attempt.purpose == DecodePurpose::split;
-  Words words;
-  bool clean = true;
-  for (const auto& part : split ? _halves(target) : std::vector{audio}) {
-    const auto speech = _activity(part);
-    if (split && !speech.uncertain && speech.seconds < QUIET_HALF) {
-      continue;
-    }
-    const auto pcm =
-        std::span<const float>(*samples).subspan(part.begin - audio.begin, part.end - part.begin);
-    auto heard = _listen({.samples = pcm, .audio = part, .purpose = attempt.purpose}, issue);
-    if (!heard) {
-      return ryx::err(heard.error());
-    }
-    if (split && hallucinated(*heard, speech.seconds)) {
-      clean = false;
-      continue;
-    }
-    std::ranges::move(*heard, std::back_inserter(words));
-  }
-  if (clean && !hallucinated(words, _activity(target).seconds)) {
-    _accept(issue, std::move(words));
-  }
-  else if (issue.reason != "speech_gap" && improves(words, _jobs[issue.job])) {
-    _jobs[issue.job].words = std::move(words);
-    _join(issue.job);
-    _join(issue.job + 1);
-  }
-  return ryx::ok();
+  return _retake({.samples = *samples, .audio = audio, .purpose = attempt.purpose}, issue)
+      .transform([&](Retake retake) { _judge(issue, retake); });
 }
 
 ryx::Result<void, Fault> Jobs::recover_one()

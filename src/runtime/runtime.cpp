@@ -108,15 +108,16 @@ auto _fail(const Path& dir, Exit code)
 auto _fail_after_capture(const Path& dir, Exit code)
 {
   return [&dir, code](const auto& failure) {
-    if (session::cancel_requested(dir)) {
-      const auto cleaned = session::clean_payload(dir);
-      if (cleaned) {
-        engine::notify(constants::notifications::cancelled);
-        return _done();
-      }
-      _also(cleaned, "clean the cancelled session");
+    if (!session::cancel_requested(dir)) {
+      return _fail(dir, code)(failure);
     }
-    return _fail(dir, code)(failure);
+    const auto cleaned = session::clean_payload(dir);
+    if (!cleaned) {
+      _also(cleaned, "clean the cancelled session");
+      return _fail(dir, code)(failure);
+    }
+    engine::notify(constants::notifications::cancelled);
+    return _done();
   };
 }
 

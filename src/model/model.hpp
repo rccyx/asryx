@@ -15,14 +15,12 @@
 namespace model {
 
 const std::vector<std::string>& get_supported_models();
-const std::vector<std::string>& get_supported_quant_types();
 const std::vector<std::string>& get_supported_languages();
 std::filesystem::path get_model_path(const std::string& name);
 std::uintmax_t full_model_bytes(const std::string& name);
 // an interrupted download leaves a file that exists but can't load
 // super annoying bug, we need to verify first
 bool is_complete_model(const std::filesystem::path& path, const std::string& name);
-std::filesystem::path get_vad_model_path();
 bool is_model_installed(const std::string& name);
 bool is_vad_model_installed();
 bool is_supported_language(const std::string& language);

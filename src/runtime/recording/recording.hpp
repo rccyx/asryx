@@ -42,17 +42,20 @@ inline auto abandon(pid_t recorder)
   };
 }
 
+inline auto prepare(const std::filesystem::path& dir, const config::Config& cfg)
+{
+  return transcription::plan(dir, cfg)
+      .next<"SessionUnprepared">([dir, cfg](const transcription::Plan&) {
+        return session::prepare(dir).and_then([&] { return config::save_session(dir, cfg); });
+      })
+      .msg<"couldn't prepare the session directory">();
+}
+
 inline auto start(const std::filesystem::path& dir)
 {
   return config::read(config::load_config)
       .next(model::validate_config)
-      .next([dir](const config::Config& cfg) {
-        return transcription::plan(dir, cfg)
-            .next<"SessionUnprepared">([dir, cfg](const transcription::Plan&) {
-              return session::prepare(dir).and_then([&] { return config::save_session(dir, cfg); });
-            })
-            .msg<"couldn't prepare the session directory">();
-      })
+      .next([dir](const config::Config& cfg) { return prepare(dir, cfg); })
       .next<"RecorderUnavailable">([dir] {
         return engine::start_recording(session::recorder_wav_path(dir).string(),
                                        session::recorder_error_path(dir).string());

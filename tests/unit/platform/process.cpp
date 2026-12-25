@@ -5,7 +5,6 @@
 #include <string>
 #include <sys/wait.h>
 #include <system_error>
-#include <unistd.h>
 
 namespace {
 

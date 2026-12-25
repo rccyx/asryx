@@ -69,7 +69,7 @@ bool _same_speech(const Word& left, const Word& right)
   return !text.empty() && text == plain(right.text);
 }
 
-std::vector<Match> _align(View left, View right)
+std::vector<std::size_t> _shared_lengths(View left, View right)
 {
   const auto width = right.size() + 1;
   std::vector<std::size_t> best((left.size() + 1) * width);
@@ -81,6 +81,13 @@ std::vector<Match> _align(View left, View right)
               : std::max(best[((i + 1) * width) + j], best[(i * width) + j + 1]);
     }
   }
+  return best;
+}
+
+std::vector<Match> _align(View left, View right)
+{
+  const auto width = right.size() + 1;
+  const auto best = _shared_lengths(left, right);
   std::vector<Match> matches;
   for (std::size_t i = 0, j = 0; i < left.size() && j < right.size();) {
     if (_same_speech(left[i], right[j])) {

@@ -8,7 +8,6 @@
 #include <filesystem>
 #include <ryx/ryx.hpp>
 #include <string>
-#include <system_error>
 #include <utility>
 
 namespace app {

@@ -7,7 +7,6 @@
 #include "runtime/session/session.hpp"
 
 #include <filesystem>
-#include <ryx/ryx.hpp>
 
 namespace runtime::transcription {
 

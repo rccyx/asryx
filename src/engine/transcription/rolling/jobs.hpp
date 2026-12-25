@@ -39,6 +39,12 @@ struct Issue
   bool resolved = false;
 };
 
+struct Retake
+{
+  Words words{};
+  bool clean = true;
+};
+
 struct Join
 {
   std::size_t skip_right = 0;
@@ -106,6 +112,8 @@ private:
   void _join(std::size_t id);
   [[nodiscard]] std::vector<Range> _halves(Range target) const;
   ryx::Result<Words, Fault> _listen(const DecodeInput& input, const Issue& issue) const;
+  ryx::Result<Retake, Fault> _retake(const DecodeInput& input, const Issue& issue) const;
+  void _judge(Issue& issue, Retake& retake);
   ryx::Result<void, Fault> _attempt(Issue& issue);
   void _accept(Issue& issue, Words words);
   void _settle(std::size_t index);

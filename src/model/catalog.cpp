@@ -54,11 +54,6 @@ bool is_complete_model(const std::filesystem::path& path, const std::string& nam
   return size >= full_model_bytes(name);
 }
 
-const std::vector<std::string>& get_supported_quant_types()
-{
-  return artifact::supported_quant_types();
-}
-
 const std::vector<std::string>& get_supported_languages()
 {
   static const std::vector<std::string> languages = {

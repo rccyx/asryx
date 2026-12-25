@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -48,45 +49,59 @@ void first_usable_retry_is_accepted()
   ASSERT(jobs.unresolved().empty());
 }
 
+constexpr r::Range PAUSE{12 * r::RATE, 13 * r::RATE};
+
+r::Hypothesis loop_after_the_pause(const r::DecodeInput& input)
+{
+  auto words = seconds(input);
+  if (input.audio.end <= PAUSE.end) {
+    return heard(std::move(words));
+  }
+  words.resize(words.size() + 10, {input.samples.size() - 1, input.samples.size(), ""});
+  for (auto& word : words) {
+    word.text = " again";
+  }
+  return heard(std::move(words));
+}
+
+r::Speech speech_around_the_pause(r::Range audio)
+{
+  r::Speech found{.end = 0, .seconds = 0};
+  for (const auto& spoken :
+       {
+           r::Range{0,         PAUSE.begin },
+           r::Range{PAUSE.end, 24 * r::RATE}
+  })
+  {
+    const auto begin = std::max(spoken.begin, audio.begin);
+    const auto end = std::min(spoken.end, audio.end);
+    if (begin < end) {
+      found.intervals.push_back({begin - audio.begin, end - audio.begin});
+    }
+  }
+  return found;
+}
+
 void split_retry_saves_the_half_that_does_not_loop()
 {
-  // speech, a pause at 12 to 13 seconds, then speech whisper always loops on
   Recording recording(24 * r::RATE);
   std::vector<r::Range> halves;
   auto jobs = recording.jobs(
       [&](r::DecodeInput input) {
-        auto words = seconds(input);
         if (input.purpose == r::DecodePurpose::split) {
           halves.push_back(input.audio);
         }
-        if (input.audio.end > 13 * r::RATE) {
-          for (std::uint64_t i = 0; i < 10; ++i) {
-            words.push_back({input.samples.size() - 10 + i, input.samples.size(), " x"});
-          }
-          for (auto& word : words) {
-            word.text = " again";
-          }
-        }
-        return ryx::ok(heard(std::move(words)));
+        return ryx::ok(loop_after_the_pause(input));
       },
       [at = std::uint64_t{0}](std::span<const float> pcm) mutable {
-        r::Speech found{.end = 0, .seconds = 0};
-        for (std::uint64_t i = 0; i < pcm.size(); ++i, ++at) {
-          if (at >= 12 * r::RATE && at < 13 * r::RATE) {
-            continue;
-          }
-          if (found.intervals.empty() || found.intervals.back().end != i) {
-            found.intervals.push_back({i, i});
-          }
-          found.intervals.back().end = i + 1;
-        }
-        return found;
+        const auto begin = std::exchange(at, at + pcm.size());
+        return speech_around_the_pause({begin, at});
       });
   ASSERT(jobs.append(recording.samples));
   ASSERT(!finish(jobs));
   ASSERT(halves.size() == 2);
   ASSERT(halves[0].end == halves[1].begin);
-  ASSERT(halves[0].end > 12 * r::RATE && halves[0].end < 13 * r::RATE);
+  ASSERT(halves[0].end > PAUSE.begin && halves[0].end < PAUSE.end);
   ASSERT(jobs.transcript().starts_with(" w0 w1 w2"));
   ASSERT(!jobs.transcript().contains("again"));
 }

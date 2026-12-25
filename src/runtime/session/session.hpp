@@ -28,7 +28,6 @@ ryx::Result<void, std::error_code> clean_payload(const std::filesystem::path& ru
 ryx::Result<void, std::error_code> write_state(const std::filesystem::path& runtime_dir,
                                                std::string_view state);
 std::string status_for(const std::filesystem::path& runtime_dir);
-bool wait_for_idle(const std::filesystem::path& runtime_dir);
 
 ryx::Result<bool, std::error_code> create_cancel_marker(const std::filesystem::path& runtime_dir);
 bool cancel_requested(const std::filesystem::path& runtime_dir);

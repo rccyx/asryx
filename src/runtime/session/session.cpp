@@ -9,7 +9,6 @@
 
 #include <cctype>
 #include <cerrno>
-#include <chrono>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -18,7 +17,6 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -225,19 +223,6 @@ std::string status_for(const std::filesystem::path& runtime_dir)
   }
 
   return std::string(constants::runtime::idle_state);
-}
-
-bool wait_for_idle(const std::filesystem::path& runtime_dir)
-{
-  for (int attempt = 0; attempt < 100; ++attempt) {
-    if (status_for(runtime_dir) == constants::runtime::idle_state) {
-      return true;
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-
-  return status_for(runtime_dir) == constants::runtime::idle_state;
 }
 
 ryx::Result<bool, std::error_code> create_cancel_marker(const std::filesystem::path& runtime_dir)

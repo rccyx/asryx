@@ -1,7 +1,6 @@
 #include "platform/descriptor.hpp"
 #include "platform/process.hpp"
 #include "platform/process/exec.hpp"
-#include "platform/result.hpp"
 
 #include <array>
 #include <cerrno>
@@ -12,6 +11,7 @@
 #include <string_view>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 
 namespace platform {
 namespace {
@@ -67,6 +67,12 @@ public:
   }
 };
 
+struct Pipe
+{
+  Descriptor reader;
+  Descriptor writer;
+};
+
 struct Input
 {
   int fd;
@@ -99,6 +105,12 @@ Step _feed(Input input, const Limit& limit)
   return ryx::ok();
 }
 
+ExitStatus _exit_status(int status)
+{
+  return WIFSIGNALED(status) ? ExitStatus{.signal = WTERMSIG(status)}
+                             : ExitStatus{.code = WEXITSTATUS(status)};
+}
+
 Exit _wait(pid_t child, const Limit& limit)
 {
   for (;;) {
@@ -108,8 +120,7 @@ Exit _wait(pid_t child, const Limit& limit)
     int status = 0;
     const auto waited = waitpid(child, &status, WNOHANG);
     if (waited == child) {
-      return ryx::ok(WIFSIGNALED(status) ? ExitStatus{.signal = WTERMSIG(status)}
-                                         : ExitStatus{.code = WEXITSTATUS(status)});
+      return ryx::ok(_exit_status(status));
     }
     if (waited == -1 && errno != EINTR) {
       return ryx::err(process_detail::last_error());
@@ -126,6 +137,29 @@ Exit _kill_group(pid_t child, std::error_code cause)
   return ryx::err(cause);
 }
 
+ryx::Result<Pipe, std::error_code> _open_pipe()
+{
+  std::array<int, 2> fds{};
+  if (pipe2(fds.data(), O_CLOEXEC) == -1) {
+    return ryx::err(process_detail::last_error());
+  }
+  Pipe pipe{.reader = Descriptor(fds[0]), .writer = Descriptor(fds[1])};
+  if (fcntl(pipe.writer.get(), F_SETFL, O_NONBLOCK) == -1) {
+    return ryx::err(process_detail::last_error());
+  }
+  return ryx::ok(std::move(pipe));
+}
+
+ryx::Result<pid_t, std::error_code> _launch(const std::vector<std::string>& argv, int input)
+{
+  return process_detail::launch(argv, [input] {
+    if (setsid() == -1 || dup2(input, STDIN_FILENO) == -1) {
+      _exit(126);
+    }
+    (void)signal(SIGPIPE, SIG_DFL);
+  });
+}
+
 } // namespace
 
 ryx::Result<ExitStatus, std::error_code>
@@ -133,29 +167,22 @@ run_process_with_stdin(const std::vector<std::string>& argv, const std::string& 
                        const std::string& cancel_marker, std::chrono::milliseconds timeout)
 {
   const Limit limit{.cancel_marker = cancel_marker, .timeout = timeout};
-  std::array<int, 2> fds{};
-  return limit.check()
-      .and_then([&] { return sys(pipe2(fds.data(), O_CLOEXEC)); })
-      .and_then([&](int) {
-        Descriptor reader(fds[0]);
-        Descriptor writer(fds[1]);
-        return sys(fcntl(writer.get(), F_SETFL, O_NONBLOCK))
-            .and_then([&](int) {
-              return process_detail::launch(argv, [&reader] {
-                if (setsid() == -1 || dup2(reader.get(), STDIN_FILENO) == -1) {
-                  _exit(126);
-                }
-                (void)signal(SIGPIPE, SIG_DFL);
-              });
-            })
-            .and_then([&](pid_t child) {
-              return reader.close_now()
-                  .and_then([&] { return _feed({.fd = writer.get(), .text = input}, limit); })
-                  .and_then([&] { return writer.close_now(); })
-                  .and_then([&] { return _wait(child, limit); })
-                  .or_else([child](std::error_code cause) { return _kill_group(child, cause); });
-            });
-      });
+  if (auto allowed = limit.check(); !allowed) {
+    return ryx::err(allowed.error());
+  }
+  auto pipe = _open_pipe();
+  if (!pipe) {
+    return ryx::err(pipe.error());
+  }
+  const auto child = _launch(argv, pipe->reader.get());
+  if (!child) {
+    return ryx::err(child.error());
+  }
+  return pipe->reader.close_now()
+      .and_then([&] { return _feed({.fd = pipe->writer.get(), .text = input}, limit); })
+      .and_then([&] { return pipe->writer.close_now(); })
+      .and_then([&] { return _wait(*child, limit); })
+      .or_else([&](std::error_code cause) { return _kill_group(*child, cause); });
 }
 
 } // namespace platform

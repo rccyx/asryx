@@ -57,18 +57,23 @@ void Jobs::_check_fresh(const Job& job, std::span<const Word> words)
   }
 }
 
+static void log_primary(const Job& job)
+{
+  std::clog << "primary job=" << job.id << " samples=" << job.begin << ".." << job.end
+            << " speech_seconds=" << job.speech.seconds << " vad=";
+  for (const auto& interval : job.speech.intervals) {
+    std::clog << job.begin + interval.begin << ".." << job.begin + interval.end << ' ';
+  }
+  std::clog << '\n' << std::flush;
+}
+
 ryx::Result<void, Fault> Jobs::_seal(std::uint64_t end)
 {
   const auto id = count();
   const Range range{_base, end};
   const auto samples = std::span<const float>(_audio).first(end - _base);
   Job job{.id = id, .begin = range.begin, .end = range.end, .speech = _activity(range)};
-  std::clog << "primary job=" << id << " samples=" << range.begin << ".." << range.end
-            << " speech_seconds=" << job.speech.seconds << " vad=";
-  for (const auto& interval : job.speech.intervals) {
-    std::clog << range.begin + interval.begin << ".." << range.begin + interval.end << ' ';
-  }
-  std::clog << '\n' << std::flush;
+  log_primary(job);
   const auto save = [&] {
     _jobs.push_back(std::move(job));
     _joins.emplace_back();
