@@ -22,8 +22,15 @@ include(Sanitizers)
 
 find_program(CCACHE_PATH ccache)
 if(CCACHE_PATH)
-  set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PATH}")
-  set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PATH}")
+  # ccache can't tell which cpu -march=native means, so a cache from another machine crashes here
+  execute_process(
+    COMMAND "${CMAKE_CXX_COMPILER}" -march=native -dM -E -x c++ /dev/null
+    OUTPUT_VARIABLE CPU_FEATURES COMMAND_ERROR_IS_FATAL ANY
+  )
+  string(SHA256 CPU_ID "${CPU_FEATURES}")
+  set(LAUNCHER "${CMAKE_COMMAND}" -E env "CCACHE_NAMESPACE=${CPU_ID}" "${CCACHE_PATH}")
+  set(CMAKE_C_COMPILER_LAUNCHER ${LAUNCHER})
+  set(CMAKE_CXX_COMPILER_LAUNCHER ${LAUNCHER})
 endif()
 
 # ./package/setup puts every pinned dependency here
