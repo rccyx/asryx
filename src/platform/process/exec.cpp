@@ -1,13 +1,40 @@
 #include "platform/process/exec.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
-#include <cstring>
 #include <fcntl.h>
 #include <iterator>
+// kill is declared by posix in signal.h.
+// NOLINTNEXTLINE(hicpp-deprecated-headers, modernize-deprecated-headers)
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace platform::process_detail {
+
+namespace {
+
+[[noreturn]] void _exec_child(const std::vector<std::string>& argv,
+                              const std::function<void()>& prepare, int status_fd)
+{
+  if (prepare) {
+    prepare();
+  }
+  auto process_args = build_argv(argv);
+  execvp(process_args[0], process_args.data());
+  const int error = errno;
+  const auto ignored = write(status_fd, &error, sizeof(error));
+  (void)ignored;
+  _exit(127);
+}
+
+} // namespace
+
+std::error_code last_error()
+{
+  return {errno, std::system_category()};
+}
 
 std::vector<char*> build_argv(const std::vector<std::string>& argv)
 {
@@ -45,39 +72,77 @@ void redirect_stderr_to_file(const std::string& path)
   }
 }
 
-yx::Result<void> close_fd(int fd)
-{
-  if (close(fd) == -1) {
-    return yx::fail("failed to close file descriptor: " + std::string(std::strerror(errno)));
-  }
-
-  return yx::ok();
-}
-
-yx::Result<void> write_all(int fd, const std::string& input)
+ryx::Result<void, std::error_code> write_all(int fd, const std::string& input)
 {
   const char* cursor = input.data();
   size_t remaining = input.size();
 
   while (remaining > 0) {
     const ssize_t written = write(fd, cursor, remaining);
-    if (written == 0) {
-      return yx::fail("failed to write process stdin: wrote zero bytes");
+    if (written == -1 && errno == EINTR) {
+      continue;
     }
 
     if (written == -1) {
-      if (errno == EINTR) {
-        continue;
-      }
+      return ryx::err(last_error());
+    }
 
-      return yx::fail("failed to write process stdin: " + std::string(std::strerror(errno)));
+    if (written == 0) {
+      return ryx::err(std::make_error_code(std::errc::io_error));
     }
 
     cursor += static_cast<size_t>(written);
     remaining -= static_cast<size_t>(written);
   }
 
-  return yx::ok();
+  return ryx::ok();
+}
+
+ryx::Result<pid_t, std::error_code> launch(const std::vector<std::string>& argv,
+                                           const std::function<void()>& prepare)
+{
+  if (argv.empty()) {
+    return ryx::err(std::make_error_code(std::errc::invalid_argument));
+  }
+
+  // close-on-exec, so the parent reads end of file exactly when exec succeeded
+  std::array<int, 2> status_pipe{};
+  if (pipe2(status_pipe.data(), O_CLOEXEC) != 0) {
+    return ryx::err(last_error());
+  }
+
+  const pid_t pid = fork();
+  if (pid < 0) {
+    const auto error = last_error();
+    close(status_pipe[0]);
+    close(status_pipe[1]);
+    return ryx::err(error);
+  }
+
+  if (pid == 0) {
+    close(status_pipe[0]);
+    _exec_child(argv, prepare, status_pipe[1]);
+  }
+
+  close(status_pipe[1]);
+  int error = 0;
+  ssize_t count = 0;
+  do {
+    count = read(status_pipe[0], &error, sizeof(error));
+  } while (count < 0 && errno == EINTR);
+  close(status_pipe[0]);
+  if (count == 0) {
+    return ryx::ok(pid);
+  }
+
+  if (count < 0) {
+    kill(pid, SIGKILL);
+    error = EIO;
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {
+  }
+  return ryx::err(std::error_code(error, std::system_category()));
 }
 
 } // namespace platform::process_detail

@@ -1,0 +1,7 @@
+#!/bin/sh
+[ ! -e "$ASRYX_TEST_DESK/clipboard-broken" ] || exit 1
+cat >"$ASRYX_TEST_DESK/clipboard"
+if [ -e "$ASRYX_TEST_DESK/clipboard-hangs" ]; then
+  touch "$ASRYX_TEST_DESK/clipboard-open"
+  sleep 30
+fi

@@ -19,16 +19,16 @@ runs:
       uses: actions/cache@v4
       with:
         path: |
-          ~/.local/share/asryx
+          ~/.local/share/osyx/asryx
           ~/.cache/ccache
         key: >-
           ${{ runner.os }}-install-${{ inputs.backend }}-${{ inputs.dev }}-${{
           hashFiles(
             'CMakeLists.txt',
             'CMakePresets.json',
+            'package/common.sh',
             'package/install',
-            'package/lib/**',
-            'versions/**'
+            'package/setup'
           ) }}
         restore-keys: |
           ${{ runner.os }}-install-${{ inputs.backend }}-${{ inputs.dev }}-
@@ -65,7 +65,7 @@ runs:
         esac
 
         if [[ "${{ inputs.dev }}" == "true" ]]; then
-          args+=(--dev)
+          bash ./package/setup --dev
         fi
 
         bash ./package/install "${args[@]}"

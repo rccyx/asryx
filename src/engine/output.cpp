@@ -2,61 +2,43 @@
 #include "engine/engine.hpp"
 #include "platform/process.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <string>
 
 namespace engine {
 
-yx::Result<bool> copy_to_clipboard(const std::string& text)
+ryx::Result<std::vector<std::string>, std::string> clipboard_command()
 {
-  const char* env_session = std::getenv("XDG_SESSION_TYPE");
-
-  if (!env_session) {
-    return yx::fail(std::string("Unsupported session type: XDG_SESSION_TYPE is not set"));
-  }
-
-  const std::string session_type(env_session);
-
+  const char* const session = std::getenv("XDG_SESSION_TYPE");
+  const std::string session_type = session != nullptr ? session : "";
   if (session_type == "wayland") {
-    const auto has_wl_copy = platform::command_exists("wl-copy");
-    if (!has_wl_copy) {
-      return yx::fail(has_wl_copy.error());
-    }
-
-    if (*has_wl_copy) {
-      return platform::run_process_with_stdin({"wl-copy"}, text);
-    }
-    return yx::ok(false);
+    return ryx::ok(std::vector<std::string>{"wl-copy"});
   }
 
   if (session_type == "x11") {
-    const auto has_xclip = platform::command_exists("xclip");
-    if (!has_xclip) {
-      return yx::fail(has_xclip.error());
-    }
-
-    if (*has_xclip) {
-      return platform::run_process_with_stdin({"xclip", "-selection", "clipboard"}, text);
-    }
-    return yx::ok(false);
+    return ryx::ok(std::vector<std::string>{"xclip", "-selection", "clipboard"});
   }
 
-  return yx::fail(std::string("Unsupported session type: ") + session_type);
+  return ryx::err(session_type);
 }
 
-yx::Result<bool> send_notification(const std::string& message)
+ryx::Result<platform::ExitStatus, std::error_code>
+copy_to_clipboard(const std::vector<std::string>& command, const std::string& text,
+                  const std::string& cancel_marker)
 {
-  const auto has_notify_send = platform::command_exists("notify-send");
-  if (!has_notify_send) {
-    return yx::fail(has_notify_send.error());
+  return platform::run_process_with_stdin(command, text, cancel_marker, std::chrono::seconds(10));
+}
+
+void notify(std::string_view message)
+{
+  if (!platform::command_exists("notify-send")) {
+    return;
   }
 
-  if (*has_notify_send) {
-    return platform::run_process_blocking(
-        {"notify-send", std::string(constants::app_name), message});
-  }
-
-  return yx::ok(false);
+  const auto shown = platform::run_process_blocking(
+      {"notify-send", std::string(constants::app_name), std::string(message)});
+  (void)shown;
 }
 
 } // namespace engine

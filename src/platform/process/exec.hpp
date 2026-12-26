@@ -1,18 +1,23 @@
 #ifndef ASRYX_PLATFORM_PROCESS_EXEC_HPP
 #define ASRYX_PLATFORM_PROCESS_EXEC_HPP
 
-#include "error.hpp"
-
+#include <functional>
+#include <ryx/result.hpp>
 #include <string>
+#include <sys/types.h> // IWYU pragma: keep  // pid_t
+#include <system_error>
 #include <vector>
 
 namespace platform::process_detail {
 
+std::error_code last_error();
 std::vector<char*> build_argv(const std::vector<std::string>& argv);
 void redirect_stdout_to_devnull();
 void redirect_stderr_to_file(const std::string& path);
-yx::Result<void> close_fd(int fd);
-yx::Result<void> write_all(int fd, const std::string& input);
+ryx::Result<void, std::error_code> write_all(int fd, const std::string& input);
+// the child sends errno back, so a missing command fails here as ENOENT
+ryx::Result<pid_t, std::error_code> launch(const std::vector<std::string>& argv,
+                                           const std::function<void()>& prepare);
 
 } // namespace platform::process_detail
 

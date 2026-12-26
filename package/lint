@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+# refresh compiler flags and include paths after CMake changes without building.
+# Production and test files use different presets.
+export CC=clang CXX=clang++
+cmake --preset release --log-level=WARNING
+cmake --preset test --log-level=WARNING
+
+# validate both configurations before starting the expensive checks.
+clang-tidy --verify-config
+(cd tests && clang-tidy --verify-config)
+
+# report all failing checks in one run, then return a single failure status.
+status=0
+for check in lint/check-*.py; do
+  python3 "$check" || status=1
+done
+
+tidy() {
+  local tree="$1" build_dir="$2"
+  local jobs=4
+  echo "Checking $tree with clang-tidy"
+  # resolve inheritance once without loading configs from dependency headers.
+  (cd "$tree" && clang-tidy --dump-config) > "$build_dir/lint.yaml" || return 1
+
+  # run files in parallel at low priority. Hide repeated header diagnostics,
+  # source excerpts and totals, and print paths relative to the repository.
+  find "$tree" -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.c' -o -name '*.h' \) -print0 |
+    xargs -0 -r -n 1 -P "$jobs" nice clang-tidy --quiet --config-file="$build_dir/lint.yaml" -p "$build_dir" 2>&1 |
+    awk -v root="$PWD/" '
+      /^[0-9]+ warnings? generated[.]$/ || /^[[:space:]]*[0-9]*[[:space:]]*\|/ { next }
+      index($0, root) == 1 { $0 = substr($0, length(root) + 1) }
+      /:[0-9]+:[0-9]+: (warning|error): / { duplicate = seen[$0]++ }
+      duplicate && /:[0-9]+:[0-9]+: (note|warning|error): / { next }
+      { print; fflush() }
+    '
+}
+
+tidy src build/release || status=1
+tidy tests build/test || status=1
+
+# run cppcheck separately with the project suppression list.
+cppcheck --quiet --enable=all --error-exitcode=1 --inline-suppr \
+  --suppress=checkersReport --suppress=missingInclude --suppress=normalCheckLevelMaxBranches \
+  --suppressions-list=cppcheck.suppressions --std=c++23 -I src -I tests/unit src tests/unit || status=1
+exit "$status"

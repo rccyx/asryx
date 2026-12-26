@@ -1,155 +1,74 @@
-#include "model/model.hpp"
+#include "model/commands.hpp"
 #include "model/quantization/artifact.hpp"
 #include "model/store.hpp"
 #include "platform/fs.hpp"
-#include "platform/process.hpp"
+#include "platform/result.hpp"
 
 #include <filesystem>
 #include <iostream>
-#include <string>
 #include <system_error>
-#include <vector>
 
 namespace model {
 
 namespace {
 
-std::string _supported_quant_types_message()
+void _discard_staged(const QuantizePlan& plan)
 {
-  std::string message;
-
-  for (const auto& quant : get_supported_quant_types()) {
-    if (!message.empty()) {
-      message += ", ";
-    }
-
-    message += quant;
-  }
-
-  return message;
-}
-
-yx::Result<std::filesystem::path> _quantized_model_path(const artifact::ModelArtifact& artifact)
-{
-  return get_model_path(artifact::quantized_model_name(artifact))
-      .transform([](const std::string& path) { return std::filesystem::path(path); });
-}
-
-std::filesystem::path _temporary_model_path(const std::filesystem::path& target_path)
-{
-  return target_path.parent_path() / ("." + target_path.filename().string() + ".tmp");
-}
-
-yx::Result<void> _rename_model_file(const std::filesystem::path& source,
-                                    const std::filesystem::path& target)
-{
-  std::error_code error;
-  std::filesystem::rename(source, target, error);
-  if (error) {
-    return yx::fail("failed to store quantized model: " + error.message());
-  }
-
-  return yx::ok();
-}
-
-yx::Result<void> _delete_stale_model_file(const std::filesystem::path& path)
-{
-  const auto deleted = platform::safe_delete_file(path);
-  if (!deleted) {
-    return yx::fail(deleted.error());
-  }
-
-  return yx::ok();
-}
-
-yx::Result<void> _run_whisper_model_quantizer(const std::filesystem::path& quantizer,
-                                              const std::vector<std::string>& args)
-{
-  if (!store::file_exists_nonempty(quantizer)) {
-    return yx::fail("missing whisper.cpp quantizer: " + quantizer.string());
-  }
-
-  const auto success = platform::run_process_blocking(args);
-  if (!success) {
-    return yx::fail(success.error());
-  }
-
-  if (!*success) {
-    return yx::fail("failed to quantize model");
-  }
-
-  return yx::ok();
+  (void)platform::safe_delete_file(plan.staged);
 }
 
 } // namespace
 
-yx::Result<void> quantize_model(const std::string& name, const std::string& quant)
+ryx::Result<QuantizePlan, std::filesystem::path> plan_quantize(QuantizePlan plan)
 {
-  if (!artifact::is_supported_full_model(name)) {
-    return yx::fail("unsupported model size: " + name);
+  const auto name = artifact::quantized_model_name({.family = plan.name, .quant = plan.quant});
+  plan.target = get_model_path(name);
+  plan.staged = plan.target.parent_path() / ("." + plan.target.filename().string() + ".tmp");
+  plan.quantizer = store::whisper_model_quantizer();
+  plan.installed = is_model_installed(name);
+  if (!plan.installed && !store::file_exists_nonempty(plan.quantizer)) {
+    return ryx::err(plan.quantizer);
   }
 
-  if (!artifact::is_supported_quant_type(quant)) {
-    return yx::fail("unsupported quant type: " + quant +
-                    "\nsupported quant types: " + _supported_quant_types_message());
+  return ryx::ok(std::move(plan));
+}
+
+ryx::Result<QuantizePlan, std::error_code> run_quantizer(QuantizePlan& plan)
+{
+  if (plan.installed) {
+    return ryx::ok(std::move(plan));
   }
 
-  const auto source_path = get_model_path(name);
-  if (!source_path) {
-    return yx::fail(source_path.error());
+  return platform::create_directories(plan.target.parent_path())
+      .and_then([&plan] {
+        _discard_staged(plan);
+        std::cout << "Quantizing model " << plan.name << " as " << plan.quant << "...\n";
+        return platform::run_process_blocking(
+            {plan.quantizer.string(), plan.source.string(), plan.staged.string(), plan.quant});
+      })
+      .transform([&plan](platform::ExitStatus status) {
+        plan.run = status;
+        if (!platform::succeeded(status)) {
+          _discard_staged(plan);
+        }
+        return std::move(plan);
+      });
+}
+
+ryx::Result<QuantizePlan, std::error_code> store_quantized(QuantizePlan& plan)
+{
+  if (plan.installed) {
+    return ryx::ok(std::move(plan));
   }
 
-  if (!store::file_exists_nonempty(*source_path)) {
-    return yx::fail("model '" + name +
-                    "' is not installed. Install it with: asryx --model install " + name);
-  }
-
-  const auto target_path = _quantized_model_path({.family = name, .quant = quant});
-  if (!target_path) {
-    return yx::fail(target_path.error());
-  }
-
-  const std::string target_name = artifact::quantized_model_name({.family = name, .quant = quant});
-  if (store::file_exists_nonempty(*target_path)) {
-    std::cout << "Model " << target_name << " is already installed.\n";
-    return yx::ok();
-  }
-
-  std::filesystem::create_directories(target_path->parent_path());
-
-  const auto tmp_path = _temporary_model_path(*target_path);
-  const auto deleted = _delete_stale_model_file(tmp_path);
-  if (!deleted) {
-    return yx::fail(deleted.error());
-  }
-
-  const auto quantizer = store::whisper_model_quantizer();
-  if (!quantizer) {
-    return yx::fail(quantizer.error());
-  }
-
-  std::cout << "Quantizing model " << name << " as " << quant << "...\n";
-  const auto quantized = _run_whisper_model_quantizer(
-      *quantizer, {quantizer->string(), *source_path, tmp_path.string(), quant});
-  if (!quantized) {
-    yx::ignore_failure(_delete_stale_model_file(tmp_path));
-    return yx::fail("failed to quantize " + name + " as " + quant + ": " +
-                    quantized.error().message);
-  }
-
-  if (!store::file_exists_nonempty(tmp_path)) {
-    yx::ignore_failure(_delete_stale_model_file(tmp_path));
-    return yx::fail("quantizer did not create model: " + tmp_path.string());
-  }
-
-  const auto renamed = _rename_model_file(tmp_path, *target_path);
-  if (!renamed) {
-    yx::ignore_failure(_delete_stale_model_file(tmp_path));
-    return yx::fail(renamed.error());
-  }
-
-  std::cout << "Quantized model installed: " << target_name << "\n";
-  return yx::ok();
+  return platform::checked([&plan](std::error_code& error) {
+           std::filesystem::rename(plan.staged, plan.target, error);
+         })
+      .transform([&plan] { return std::move(plan); })
+      .or_else([&plan](std::error_code error) -> ryx::Result<QuantizePlan, std::error_code> {
+        _discard_staged(plan);
+        return ryx::err(error);
+      });
 }
 
 } // namespace model

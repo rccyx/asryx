@@ -7,22 +7,24 @@
 
 namespace engine {
 
-yx::Result<pid_t> start_recording(const std::string& wav_path, const std::string& err_path)
+ryx::Result<pid_t, std::error_code> start_recording(const std::string& wav_path,
+                                                    const std::string& err_path)
 {
   return recorder::start(wav_path, err_path);
 }
 
-yx::Result<bool> stop_recording(pid_t pid)
+ryx::Result<int, std::error_code> stop_recording(pid_t pid)
 {
   return recorder::stop(pid);
 }
 
-yx::Result<void> validate_prompt(const std::string& model_path, const std::string& prompt)
+ryx::Result<int, std::error_code> prompt_tokens(const std::string& model_path,
+                                                const std::string& prompt)
 {
-  return transcription::validate_prompt(model_path, prompt);
+  return transcription::prompt_tokens(model_path, prompt);
 }
 
-yx::Result<std::string> transcribe(const TranscriptionRequest& request)
+ryx::Result<Transcript, platform::FileFault> transcribe(const TranscriptionRequest& request)
 {
   return transcription::run(request);
 }

@@ -1,8 +1,7 @@
 #ifndef ASRYX_MODEL_QUANTIZATION_ARTIFACT_HPP
 #define ASRYX_MODEL_QUANTIZATION_ARTIFACT_HPP
 
-#include "error.hpp"
-
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,7 +19,7 @@ bool is_supported_quant_type(const std::string& quant);
 bool is_supported_model_artifact(const std::string& name);
 bool is_english_only_artifact(const std::string& name);
 std::string quantized_model_name(const ModelArtifact& artifact);
-yx::Result<ModelArtifact> parse_quantized_model(const std::string& name);
+std::optional<ModelArtifact> parse_quantized_model(const std::string& name);
 
 } // namespace model::artifact
 

@@ -8,7 +8,14 @@ permissions:
 
 jobs:
   test:
+    name: ${{ matrix.suite }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - unit
+          - integration
     steps:
       - name: checkout
         uses: actions/checkout@v4
@@ -22,4 +29,4 @@ jobs:
           dev: "true"
 
       - name: test
-        run: just t
+        run: just test ${{ matrix.suite }}

@@ -1,15 +1,16 @@
 #ifndef ASRYX_RUNTIME_RUNTIME_HPP
 #define ASRYX_RUNTIME_RUNTIME_HPP
 
-#include "error.hpp"
+#include "platform/exit.hpp"
 
 #include <string>
 
 namespace runtime {
 
-yx::Result<std::string> get_status();
-yx::Result<void> cancel();
-yx::Result<void> toggle();
+std::string status();
+platform::Exit toggle();
+platform::Exit cancel();
+platform::Exit run_worker();
 
 } // namespace runtime
 

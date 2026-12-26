@@ -1,37 +1,92 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
+# shellcheck source=package/common.sh
+source "$(dirname -- "$0")/common.sh" || exit 1
 
-ASRYX_PACKAGE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-ASRYX_REPO_DIR="$(cd -- "${ASRYX_PACKAGE_DIR}/.." && pwd -P)"
-ASRYX_LOG_PREFIX="asryx install"
-ASRYX_COMMAND_NAME="./package/install"
+require install curl sha256sum timeout notify-send
+if [[ -n ${XDG_RUNTIME_DIR:-} && -S $XDG_RUNTIME_DIR/pipewire-0 ]]; then
+  require pw-record
+# Check desktop tools before spending time on the build.
+elif ! command -v pw-record >/dev/null; then
+  require arecord
+fi
+if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+  require wl-copy
+elif [[ -n ${DISPLAY:-} ]] || ! command -v wl-copy >/dev/null; then
+  require xclip
+fi
 
-# shellcheck source=package/lib/_shell.sh
-source "${ASRYX_PACKAGE_DIR}/lib/_shell.sh"
-# shellcheck source=package/lib/_constants.sh
-source "${ASRYX_PACKAGE_DIR}/lib/_constants.sh"
-# shellcheck source=package/lib/_options.sh
-source "${ASRYX_PACKAGE_DIR}/lib/_options.sh"
-# shellcheck source=package/lib/_requirements.sh
-source "${ASRYX_PACKAGE_DIR}/lib/_requirements.sh"
-# shellcheck source=package/lib/_dependencies.sh
-source "${ASRYX_PACKAGE_DIR}/lib/_dependencies.sh"
-# shellcheck source=package/lib/_build.sh
-source "${ASRYX_PACKAGE_DIR}/lib/_build.sh"
-# shellcheck source=package/lib/_assets.sh
-source "${ASRYX_PACKAGE_DIR}/lib/_assets.sh"
-
-export GIT_TERMINAL_PROMPT=0
-
-main() {
-  _asryx_parse_install_options "$@"
-  _asryx_require_home
-  _asryx_require_install_dependencies
-  _asryx_require_backend_dependencies "${ASRYX_BACKEND}"
-  _asryx_install_package_deps
-  _asryx_build_package
-  _asryx_install_asryx_binary "$(_asryx_build_preset)"
-  _asryx_install_default_assets
+apt_install() {
+  local root=()
+  (( EUID == 0 )) || root=(sudo --)
+  "${root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
 }
 
-main "$@"
+# a gpu build runs in its own process, so nothing in it can end the install.
+try_gpu() {
+  echo "asryx: trying the $1 build"
+  if bash ./package/build "--$1" && "./build/release-$1/asryx" status >/dev/null; then
+    built_binary="build/release-$1/asryx"
+    return 0
+  fi
+  echo "asryx: the $1 build didn't work, moving on" >&2
+  return 1
+}
+
+has_nvidia() {
+  local device
+  for device in /sys/bus/pci/devices/*; do
+    [[ $(<"$device/vendor") == 0x10de && $(<"$device/class") == 0x03* ]] && return 0
+  done 2>/dev/null
+  return 1
+}
+
+install_cuda() {
+  if ! nvidia-smi -L &>/dev/null; then
+    apt_install "linux-headers-$(uname -r)" && apt_install nvidia-driver nvidia-smi || return 1
+  fi
+  # its nvcc rejects gcc 14, so it gets gcc 13 as the host compiler
+  apt_install nvidia-cuda-toolkit g++-13
+}
+
+build_osyx() {
+  if has_nvidia && install_cuda && CUDAHOSTCXX=g++-13 try_gpu cuda; then
+    return
+  fi
+  if compgen -G '/dev/dri/renderD*' >/dev/null || has_nvidia; then
+    apt_install libvulkan-dev glslc spirv-headers mesa-vulkan-drivers || true
+    try_gpu vulkan && return
+  fi
+  build
+}
+
+# --osyx is only for OSyx's auto installer when you run the ISO, you'll get the best setup for asryx, instead of defaulting to cpu.
+if [[ $# == 1 && $1 == --osyx ]]; then
+  build_osyx
+else
+  build "$@"
+fi
+install -Dm755 "$built_binary" "$binary"
+
+model=base.en
+if [[ ! -e $config ]]; then
+  mkdir -p "${config%/*}"
+  printf 'model=%s\nlanguage=auto\npipe_to=\n' "$model" > "$config"
+fi
+
+vad=ggml-silero-v6.2.0.bin
+revision=9ffd54a1e1ee413ddf265af9913beaf518d1639b
+if [[ ! -s $share/models/$vad ]]; then
+  mkdir -p "$share/models"
+  tmp=$(mktemp "$share/models/$vad.XXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  curl -fL --retry 3 -o "$tmp" "https://huggingface.co/ggml-org/whisper-vad/resolve/$revision/$vad"
+  [[ -s $tmp ]] || die "empty VAD model"
+  mv -f "$tmp" "$share/models/$vad"
+  trap - EXIT
+fi
+
+"$binary" --model install "$model"
+"$binary" --model use "$model"
+if [[ :$PATH: != *":$HOME/.local/bin:"* ]]; then
+  echo "Add to your shell profile: export PATH=\"$HOME/.local/bin:\$PATH\""
+fi
