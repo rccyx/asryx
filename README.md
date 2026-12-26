@@ -6,6 +6,8 @@
   </a>
 </p>
 
+
+
 ## Overview
 
 Ultra-lightweight C++ speech recognition program, offline and native for Linux. 
@@ -16,25 +18,25 @@ Runs local transcription against [GGML Whisper](https://github.com/ggml-org/whis
 
 And no, this is not another Whisper wrapper.
 
-I built a custom [rolling transcription architecture](#architecture) around Whisper and [Silero VAD](https://github.com/snakers4/silero-vad) so it runs close to streaming on a plain laptop (~1s regardless of how long I speak on my rig). 
+I built a custom [rolling transcription architecture](#architecture) around Whisper and [Silero VAD](https://github.com/snakers4/silero-vad), that transcribes while you're still talking.
 
-Plus it's super fast, crash proof, hallucination resistant. But more on this later.
+So it runs as close to streaming as possible on a plain laptop.
 
-Daemonless. There is no ASR server, permanent background daemon, hosted API, cloud, Python/PyTorch abstractions, pip, cargo, npm, Docker, GUIs, dashboards, subscriptions, telemetry, etc.
+Super fast, crash proof, hallucination resistant.
 
-Nothing but bare metal and open weights.
+By the time you stop, all that's left is the last window and any retry that's still open. A full minute of speech hits my clipboard in **1.5 seconds** on an ultrabook CPU with `base.en`.
+
+The audio and transcribed text write to disk as you speak, so a crash doesn't cost you the recording, even if Whisper hallucinates.
+
+Daemonless as in, there's no ASR server, permanent background daemon, hosted API, cloud, Python/PyTorch abstractions, pip, cargo, npm, Docker, GUIs, dashboards, subscriptions, telemetry, etc.
+
+When you're not in a recording or transcription session, the process doesn't exist in memory. No need for background Docker, listeners, daemons, HTTP ports, etc.
 
 Runs on the CPU by default (AVX2/AVX-512 on supported hardware). 
 
 [GPU](docs/gpu.md) is also supported (opt in). CUDA and Vulkan.
 
-Built assuming you're a totally normal human being running a normal laptop, not a degen sitting on a rack of liquid cooled fanned out RTXs priced like a sq ft in Manhattan, and don't want to stream your voice 24/7 to "allow us to improve the model for everyone".
-
-My current laptop is some mid range i7 with 32 GB RAM and integrated Intel graphics that I frankly don't know the name of the model of, nor care.
-
-I personally only use ultrabooks, so I rent cloud VMs for heavy compute. 
-
-Speaking of compute.
+Built assuming you're a totally normal human being running a normal laptop, no sitting on a rack of liquid cooled fanned out RTXs that each cost a sq ft in Manhattan, and don't want to stream your voice 24/7 to "allow us to improve the model for everyone".
 
 The final ELF binary is ~2.56 MB.
 
@@ -46,9 +48,9 @@ And more importantly easily [removed](#uninstallation), also one command, everyt
 
 This is just pure C++ (albeit C++23) and standard Linux [tools](#dependencies).
 
-The transcription runs against locally downloaded [GGML models](https://huggingface.co/ggml-org) (supports [99 languages](https://github.com/openai/whisper#available-models-and-languages)). The weights load into memory at the start of the recording to supply inference (and offload when done), while `asryx` owns the entire native runtime.
+The transcription runs against locally downloaded [GGML models](https://huggingface.co/ggml-org) (supports [99 languages](https://github.com/openai/whisper#available-models-and-languages)). 
 
-Daemonless as in, when you're not in a recording or transcription session, the process doesn't exist in memory. No need for background Docker, listeners, daemons, HTTP ports, etc.
+**The way it works is simple:**
 
 You press a key once, say you hit `Alt + W` (or whatever [keybind](#keybind) you set the toggle to), it launches, tells Linux to record audio, starts a background transcription worker, and the controller exits.
 
@@ -60,8 +62,6 @@ The transcription is made to be **extremely reliable.**
 
 You can spend 20 minutes in a complete zen flow state, talking through an idea you might never be able to articulate again. The last thing you want when you hit the keybind is some "Sorry, something went wrong" or "Hey, Hey, Hey"/"Thank you for watching" hallucinated message.
 
-Twenty minutes of pure unadulterated alpha gone to dust.
-
 The program writes the original audio to disk as you speak and progressively saves the transcription alongside it. If inference fails, the recorder crashes, clipboard delivery fails, pkill, shutdown, etc, the captured audio and any committed text are retained locally for recovery (for 10 days).
 
 Plus it runs offline, so an interrupted internet connection can't affect the recording.
@@ -72,7 +72,7 @@ I built this around the assumption that what you're saying might be irreplaceabl
 > [!NOTE]
 > Reliability and accuracy are two different things though:
 >
-> This is Whisper running locally. There are no LLMs rewriting your transcript afterward, no cloud APIs, and no GPU clusters cleaning up output behind the scenes.
+> This is Whisper running locally. There are no LLMs rewriting your transcript afterward, no cloud runners/GPU clusters cleaning up output behind the scenes.
 >
 > There are two kinds of Whisper failures:
 > - **Hallucinations:** outputting "Hey, Hey, Hey", "Thank you for watching", or dropping a lone comma after 20 seconds of talking. The rolling worker checks for these in the background and retries them from the raw audio.
@@ -86,7 +86,15 @@ Optional [advanced options](#advanced) exists (GPU acceleration, quantization, b
 
 ## Architecture 
 
-<img width="1600" height="964" alt="image" src="https://github.com/user-attachments/assets/54bbd46b-8ac2-4723-b7b0-b092fee94ce0" />
+**How asryx makes Whisper rolling**
+
+The text and timings are from Kennedy's 1961 inaugural address with `base.en` on a 2024 ultrabook laptop CPU.
+
+Both sides use the same model, whisper.cpp build and thread count, and I timed them one after the other. Normal Whisper here is one greedy whisper.cpp pass over the finished file.
+
+1 minute is the median of 3 runs, 5 and 14 minutes are one run each, with other apps open.
+
+<img src="./assets/architecture.svg" alt="How asryx makes Whisper rolling" width="100%">
 
 <br/>
 
@@ -94,24 +102,6 @@ Optional [advanced options](#advanced) exists (GPU acceleration, quantization, b
 <summary><strong>Read the mechanism of why and how everything works</strong></summary>
 
 <br/>
-
-I wanted to build the best possible solution for Linux users who rely on keybinds all day and demand hyper-efficiency.
-
-There's no macOS or Windows support, no GUIs, and no permanently running asryx process. Claude doesn't tell me what to do either, so this will not be bloated with hypothetical features.
-
-It simply follows a strict bare metal philosophy to make everything intuitively fast.
-
-When I use a machine, I just want to get straight to the point. Everything on my desktop comes through notifications, like getting a heads-up when my battery runs low for example. I switch between workspaces super fast and wanted a speech recognition tool that fit that exact workflow.
-
-"If I'm curt with you it's because time is a factor. I think fast, I talk fast, and I need you guys to act fast if you wanna get out of this. So, pretty please... with sugar on top. Build asryx"
-
-I couldn't find anything like it anywhere (read [comparison](#comparisons)).
-
-Also, I don't want to reinvent the wheel.
-
-Installing a massive 3rd party audio library just to capture sound makes no sense. Why would I need extra libs or 3rd party bindings just to show notifications if standard tooling supports it?
-
-People usually choose a tool and force a solution onto it. Take Rust, for example. You need to record audio, so you embed library like cpal or rodio. You need to copy text, so you embed a cross-platform clipboard manager. You need desktop alerts, so you embed a notification framework and try to make it cross-platform anyway, because why not? Claude said "The weakest part is.../the setup is more deliberate than it looks" so I guess I'll merge this one real quick.
 
 Basically this program relies on delegation. Linux already has world class tools running natively, so why not use them?
 
@@ -121,7 +111,7 @@ The reason this is written in C++ is because whisper.cpp integrates exceptionall
 
 But even if the backend changes, the CLI and overall user experience stay identical.
 
-Basically, the way this works is:
+The way this works is:
 
 The program acts as an orchestrator over standard Linux tools. You delegate tasks out to standard utilities and avoid embedding redundant features into a massive binary.
 
@@ -135,7 +125,7 @@ On the first press, it starts the recorder and a separate instance of the same b
 
 Meaning, while you're talking, the native recorder (`pw-record` or `arecord`) keeps writing audio, and asryx processes what has already been recorded. The WAV file is effectively the queue between the two processes. If a Whisper inference takes a few seconds, the recorder continues writing during that time.
 
-On the second press, the controller stops the recorder and tells the worker that the WAV is finished. The worker processes the remaining audio, writes the final transcript to disk and exits. The controller then delivers the result and cleans the session.
+On the second press, the controller stops the recorder and tells the worker that the WAV is finished. The worker processes the remaining audio, writes the final transcript to disk and exits. The controller then delivers the result and moves the session to `sessions/latest`.
 
 ## Runtime and locking
 
@@ -372,7 +362,7 @@ tail -f ~/.local/state/osyx/asryx/sessions/active/stream.err
 <details>
 <summary>The Unix philosophy is nonexistent</summary>
 
-Especially for Linux, what happened to "do one thing and do it well"?
+What happened to "do one thing and do it well"?
 
 Almost every tool I see is trying to support every workflow, OS, inference engine, deployment topology, cloud provider, hypothetical user requirement, trying to max out the most theoretical market imaginable, serving everyone, yet no one.
 
@@ -419,11 +409,11 @@ It also had to be as light as possible. Speaking of which:
 
 ## Footprint & Performance
 
-The final compiled CPU binary is ~2.56 MB.
+The final compiled CPU binary is ~2.57 MB.
 
 That footprint contains a neural network tensor matrix multiplication logic, execution logic, the application runtime, process management, a custom WAV parser, and more.
 
-AI model weights are separate.
+Model weights are separate.
 
 A speech recognition program that's smaller than a single 12MP iPhone JPEG photo is basically unheard of in the [ecosystem](#comparisons). (`whisper-cli` itself is 2.6 MB and nowhere near this UX)
 
