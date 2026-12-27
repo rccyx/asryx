@@ -36,7 +36,7 @@ Runs on the CPU by default (AVX2/AVX-512 on supported hardware).
 
 [GPU](docs/gpu.md) is also supported (opt in). CUDA and Vulkan.
 
-Built assuming you're a totally normal human being running a normal laptop, no sitting on a rack of liquid cooled fanned out RTXs that each cost a sq ft in Manhattan, and don't want to stream your voice 24/7 to "allow us to improve the model for everyone".
+Built assuming you're a totally normal human being running a normal laptop, not sitting on a rack of liquid cooled fanned out RTXs that each cost a sq ft in Manhattan, and don't want to stream your voice 24/7 to "allow us to improve the model for everyone".
 
 The final ELF binary is ~2.56 MB.
 
@@ -88,7 +88,7 @@ Optional [advanced options](#advanced) exists (GPU acceleration, quantization, b
 
 **How asryx makes Whisper rolling**
 
-The text and timings are from Kennedy's 1961 inaugural address with `base.en` on a 2024 ultrabook laptop CPU.
+The text and timings are from Kennedy's 1961 inaugural address with `base.en` on an everyday 2024 ultrabook laptop CPU.
 
 Both sides use the same model, whisper.cpp build and thread count, and I timed them one after the other. Normal Whisper here is one greedy whisper.cpp pass over the finished file.
 
@@ -99,7 +99,7 @@ Both sides use the same model, whisper.cpp build and thread count, and I timed t
 <br/>
 
 <details>
-<summary><strong>Read the mechanism of why and how everything works</strong></summary>
+<summary><strong>Read the mechanism of how everything works</strong></summary>
 
 <br/>
 
