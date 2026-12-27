@@ -1,14 +1,5 @@
 # asryx
 
-<p align="center">
-  <a href="./assets/demo.gif">
-    <img src="./assets/demo.gif" alt="asryx demo" width="100%">
-  </a>
-</p>
-
-
-
-## Overview
 
 Ultra-lightweight C++ speech recognition program, offline and native for Linux. 
 
@@ -24,9 +15,19 @@ So it runs as close to streaming as possible on a plain laptop.
 
 Super fast, crash proof, hallucination resistant.
 
-By the time you stop, all that's left is the last window and any retry that's still open. A full minute of speech hits my clipboard in **1.5 seconds** on an ultrabook CPU with `base.en`.
+By the time you stop, all that's left is the last window and any retry (Whisper hallucinates) that's still open. A full minute of speech hits my clipboard in **1.5 seconds** on a normal consumer CPU with `base.en`.
 
 The audio and transcribed text write to disk as you speak, so a crash doesn't cost you the recording, even if Whisper hallucinates.
+
+**To give you an illustration, have a look at this figure:**
+
+The text and timings are from Kennedy's 1961 inaugural address with `base.en` on a 2024 ultrabook laptop CPU (12th gen i7).
+
+Both sides use the same model, whisper.cpp build and thread count, and I timed them one after the other. Normal Whisper here is one greedy whisper.cpp pass over the finished file.
+
+1 minute is the median of 3 runs, 5 and 14 minutes are one run each, with other apps open.
+
+<img src="./assets/architecture.svg" alt="How asryx makes Whisper rolling" width="100%">
 
 Daemonless as in, there's no ASR server, permanent background daemon, hosted API, cloud, Python/PyTorch abstractions, pip, cargo, npm, Docker, GUIs, dashboards, subscriptions, telemetry, etc.
 
@@ -51,6 +52,13 @@ This is just pure C++ (albeit C++23) and standard Linux [tools](#dependencies).
 The transcription runs against locally downloaded [GGML models](https://huggingface.co/ggml-org) (supports [99 languages](https://github.com/openai/whisper#available-models-and-languages)). 
 
 **The way it works is simple:**
+
+<p align="center">
+  <a href="./assets/demo.gif">
+    <img src="./assets/demo.gif" alt="asryx demo" width="100%">
+  </a>
+</p>
+
 
 You press a key once, say you hit `Alt + W` (or whatever [keybind](#keybind) you set the toggle to), it launches, tells Linux to record audio, starts a background transcription worker, and the controller exits.
 
@@ -88,18 +96,8 @@ Optional [advanced options](#advanced) exists (GPU acceleration, quantization, b
 
 **How asryx makes Whisper rolling**
 
-The text and timings are from Kennedy's 1961 inaugural address with `base.en` on an everyday 2024 ultrabook laptop CPU.
-
-Both sides use the same model, whisper.cpp build and thread count, and I timed them one after the other. Normal Whisper here is one greedy whisper.cpp pass over the finished file.
-
-1 minute is the median of 3 runs, 5 and 14 minutes are one run each, with other apps open.
-
-<img src="./assets/architecture.svg" alt="How asryx makes Whisper rolling" width="100%">
-
-<br/>
-
 <details>
-<summary><strong>Read the mechanism of how everything works</strong></summary>
+<summary><strong>How everything works (session, recordings, recovery, what if something is wrong, etc)</strong></summary>
 
 <br/>
 
@@ -686,7 +684,8 @@ bind = ALT, W, exec, asryx
 Or Lua [config](https://github.com/rccyx/osyx/blob/main/home/.config/hypr/_keybinds.lua#L41) for `v0.55+`:
 
 ```lua
-exec("ALT + W", variables.home .. "/.local/bin/asryx")
+local home = os.getenv("HOME")
+exec("ALT + W", home .. "/.local/bin/asryx")
 ```
 
 Sway / i3:
