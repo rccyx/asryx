@@ -8,17 +8,19 @@ permissions:
 
 jobs:
   test:
-    name: ${{ matrix.suite }}
+    name: ${{ matrix.suite }} (${{ matrix.configuration }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        suite:
-          - unit
-          - integration
+        include:
+          - suite: unit
+            configuration: x86_64, clang-21, c++23, Debug, ctest
+          - suite: integration
+            configuration: x86_64, clang-21, Release, whisper base.en / silero vad
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: base runner
         uses: ./.github/actions/base-runner

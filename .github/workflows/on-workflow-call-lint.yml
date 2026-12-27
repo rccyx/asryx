@@ -8,10 +8,11 @@ permissions:
 
 jobs:
   lint:
+    name: (clang-tidy-21 / cppcheck / line limits / owned paths)
     runs-on: ubuntu-24.04
     steps:
       - name: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: base runner
         uses: ./.github/actions/base-runner
