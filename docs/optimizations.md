@@ -20,7 +20,7 @@ Caches compiled object files (`.o`). The initial build compiles normally so that
 
 ## mold
 
-The default GNU linker (`ld`) creates heavy link step bottlenecks. `mold` parallelizes the link pass to accelerate execution by up to 10x.
+CMake uses `mold` for the application and tests when it is on your PATH and you build with Clang or GCC. It speeds up linking. Compilation and clang-tidy still run separately.
 
 - **Debian / Ubuntu:** `sudo apt install mold` (needs Ubuntu 22.04+ or Debian 12+, older releases don't carry it in default repos)
 - **Arch Linux:** `sudo pacman -S mold`

@@ -16,6 +16,7 @@ jobs:
       CUDACXX: /usr/local/cuda-12.8/bin/nvcc
       CUDAToolkit_ROOT: /usr/local/cuda-12.8
       CUDAARCHS: "75"
+      CMAKE_CUDA_COMPILER_LAUNCHER: ccache
       CCACHE_DIR: /home/runner/.cache/ccache
       CCACHE_COMPRESS: "true"
       CCACHE_MAXSIZE: 1G
@@ -60,30 +61,8 @@ jobs:
       - name: project install
         uses: ./.github/actions/project-install
 
-      - name: configure cuda
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cmake \
-            --fresh \
-            --preset release-cuda \
-            -S "${GITHUB_WORKSPACE}" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_ARCHITECTURES=75
-
       - name: build cuda
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cmake \
-            --build \
-            --preset release-cuda \
-            --target asryx \
-            --parallel "$(nproc)"
+        run: just build-cuda
 
       - name: verify cuda build
         shell: bash

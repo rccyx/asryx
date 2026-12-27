@@ -3,10 +3,11 @@
 
 #include "engine/audio/wav/format/format.hpp"
 #include "engine/audio/wav/wav.hpp"
-#include "error.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <ryx/result.hpp>
+#include <system_error>
 #include <vector>
 
 namespace engine::audio {
@@ -17,7 +18,8 @@ struct WavChunks
   WavSampleData sample_data;
 };
 
-yx::Result<WavChunks> read_wav_chunks(const std::vector<std::uint8_t>& bytes, size_t riff_end);
+ryx::Result<WavChunks, std::error_code> read_wav_chunks(const std::vector<std::uint8_t>& bytes,
+                                                        size_t riff_end);
 
 } // namespace engine::audio
 

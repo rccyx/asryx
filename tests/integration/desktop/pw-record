@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Plays a WAV file as if it were spoken into a microphone, 20 times faster."""
+
+import os
+import signal
+import sys
+import time
+import wave
+from pathlib import Path
+
+FRAMES_PER_WRITE = 8000
+SECONDS_PER_WRITE = 0.025
+HELD_BACK = 8000
+
+stopping = False
+
+
+def stop(*_):
+    global stopping
+    stopping = True
+
+
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+
+desk = Path(os.environ["ASRYX_TEST_DESK"])
+with wave.open(str(desk / "microphone.wav")) as spoken, wave.open(sys.argv[-1], "wb") as recording:
+    recording.setparams(spoken.getparams())
+    # the last half second only lands on stop, like a real recorder's buffer
+    remaining = max(0, spoken.getnframes() - HELD_BACK)
+    while remaining and not stopping:
+        frames = min(FRAMES_PER_WRITE, remaining)
+        recording.writeframesraw(spoken.readframes(frames))
+        recording._file.flush()
+        remaining -= frames
+        time.sleep(SECONDS_PER_WRITE)
+    if not stopping:
+        (desk / "spoken").touch()
+    while not stopping:
+        time.sleep(0.02)
+    recording.writeframes(spoken.readframes(HELD_BACK))

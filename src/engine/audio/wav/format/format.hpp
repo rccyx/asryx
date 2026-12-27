@@ -1,10 +1,10 @@
 #ifndef ASRYX_ENGINE_AUDIO_WAV_FORMAT_HPP
 #define ASRYX_ENGINE_AUDIO_WAV_FORMAT_HPP
 
-#include "error.hpp"
-
 #include <cstddef>
 #include <cstdint>
+#include <ryx/result.hpp>
+#include <system_error>
 #include <vector>
 
 namespace engine::audio {
@@ -27,8 +27,8 @@ struct WavFormatRead
   size_t chunk_size = 0;
 };
 
-yx::Result<WavFormat> read_wav_format(const WavFormatRead& read);
-yx::Result<void> validate_wav_format(const WavFormat& format);
+ryx::Result<WavFormat, std::error_code> read_wav_format(const WavFormatRead& read);
+ryx::Result<void, std::error_code> validate_wav_format(const WavFormat& format);
 
 } // namespace engine::audio
 

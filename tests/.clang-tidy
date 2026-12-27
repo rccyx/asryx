@@ -1,0 +1,8 @@
+InheritParentConfig: true
+
+# libassert expands each ASSERT into several statements and nested branches.
+CheckOptions:
+  readability-function-cognitive-complexity.IgnoreMacros: true
+  readability-function-size.StatementThreshold: none
+  readability-function-size.BranchThreshold: none
+  readability-function-size.NestingThreshold: none

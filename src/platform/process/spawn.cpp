@@ -1,64 +1,48 @@
 #include "platform/process.hpp"
 #include "platform/process/exec.hpp"
 
-#include <cstring>
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace platform {
 
-yx::Result<pid_t> spawn_process_background(const std::vector<std::string>& argv,
-                                           const std::string& redirect_file)
+ryx::Result<pid_t, std::error_code> spawn_process_background(const std::vector<std::string>& argv,
+                                                             const std::string& redirect_file)
 {
-  if (argv.empty()) {
-    return yx::fail("cannot spawn empty command");
-  }
-
-  const pid_t pid = fork();
-  if (pid < 0) {
-    return yx::fail("failed to fork process");
-  }
-
-  if (pid == 0) {
+  return process_detail::launch(argv, [&redirect_file] {
+    // the recorder and worker have to outlive the terminal that started them
+    setsid();
+    const int input = open("/dev/null", O_RDONLY);
+    if (input >= 0) {
+      dup2(input, STDIN_FILENO);
+      close(input);
+    }
     process_detail::redirect_stdout_to_devnull();
     process_detail::redirect_stderr_to_file(redirect_file);
-
-    auto process_args = process_detail::build_argv(argv);
-    execvp(process_args[0], process_args.data());
-    _exit(127);
-  }
-
-  return yx::ok(pid);
+  });
 }
 
-yx::Result<int> wait_process(pid_t pid)
+ryx::Result<ExitStatus, std::error_code> wait_process(pid_t pid)
 {
   int status = 0;
-  if (waitpid(pid, &status, 0) == -1) {
-    return yx::fail("failed to wait for process: " + std::string(std::strerror(errno)));
+  while (waitpid(pid, &status, 0) == -1) {
+    if (errno != EINTR) {
+      return ryx::err(process_detail::last_error());
+    }
   }
 
-  return yx::ok(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+  if (WIFSIGNALED(status)) {
+    return ryx::ok(ExitStatus{.code = 0, .signal = WTERMSIG(status)});
+  }
+
+  return ryx::ok(ExitStatus{.code = WEXITSTATUS(status), .signal = 0});
 }
 
-yx::Result<bool> run_process_blocking(const std::vector<std::string>& argv)
+ryx::Result<ExitStatus, std::error_code> run_process_blocking(const std::vector<std::string>& argv)
 {
-  if (argv.empty()) {
-    return yx::fail("cannot run empty command");
-  }
-
-  const pid_t pid = fork();
-  if (pid < 0) {
-    return yx::fail("failed to fork process");
-  }
-
-  if (pid == 0) {
-    auto process_args = process_detail::build_argv(argv);
-    execvp(process_args[0], process_args.data());
-    _exit(127);
-  }
-
-  return wait_process(pid).transform([](int status) { return status == 0; });
+  return process_detail::launch(argv, {}).and_then(wait_process);
 }
 
 } // namespace platform

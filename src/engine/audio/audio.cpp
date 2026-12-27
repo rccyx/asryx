@@ -1,24 +1,12 @@
 #include "engine/audio/audio.hpp"
 
-#include "engine/audio/file/file.hpp"
-#include "engine/audio/pcm/pcm.hpp"
-#include "engine/audio/wav/wav.hpp"
+#include "engine/audio/wav/format/format.hpp"
 
 namespace engine::audio {
 
-yx::Result<std::vector<float>> read_pcm16_wav(const std::string& path)
+ryx::Result<WavSampleData, std::error_code> pcm_data(const WavChunks& chunks)
 {
-  const auto bytes = read_audio_file(path);
-  if (!bytes) {
-    return yx::fail(bytes.error());
-  }
-
-  const auto wav = parse_pcm16_wav(*bytes);
-  if (!wav) {
-    return yx::fail(wav.error());
-  }
-
-  return decode_pcm16(*wav);
+  return validate_wav_format(chunks.format).transform([&] { return chunks.sample_data; });
 }
 
 } // namespace engine::audio

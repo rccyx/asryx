@@ -4,7 +4,6 @@
 #include <filesystem>
 #include <sstream>
 #include <string>
-#include <system_error>
 #include <unistd.h>
 
 namespace platform {
@@ -19,31 +18,39 @@ bool _is_executable_file(const std::filesystem::path& path)
 
 } // namespace
 
-yx::Result<bool> command_exists(const std::string& name)
+bool command_exists(const std::string& name)
 {
   if (name.empty()) {
-    return yx::ok(false);
+    return false;
   }
 
   if (name.find('/') != std::string::npos) {
-    return yx::ok(_is_executable_file(name));
+    return _is_executable_file(name);
   }
 
   const char* const path_value = std::getenv("PATH");
   if (path_value == nullptr || *path_value == '\0') {
-    return yx::ok(false);
+    return false;
   }
 
   std::istringstream path_stream(path_value);
   std::string directory;
   while (std::getline(path_stream, directory, ':')) {
-    const auto command_path = std::filesystem::path(directory.empty() ? "." : directory) / name;
-    if (_is_executable_file(command_path)) {
-      return yx::ok(true);
+    if (_is_executable_file(std::filesystem::path(directory.empty() ? "." : directory) / name)) {
+      return true;
     }
   }
 
-  return yx::ok(false);
+  return false;
+}
+
+ryx::Result<void, ExitStatus> succeeded(ExitStatus status)
+{
+  if (status.code != 0 || status.signal != 0) {
+    return ryx::err(status);
+  }
+
+  return ryx::ok();
 }
 
 } // namespace platform

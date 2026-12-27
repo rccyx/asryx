@@ -3,12 +3,22 @@
 
 #include "engine/engine.hpp"
 
+#include <span>
 #include <string>
 
 namespace engine::transcription {
 
-yx::Result<void> validate_prompt(const std::string& model_path, const std::string& prompt);
-yx::Result<std::string> run(const TranscriptionRequest& request);
+namespace whisper {
+class Context;
+struct TranscribeInput;
+} // namespace whisper
+
+whisper::TranscribeInput batch_input(whisper::Context& context, TranscriptionRequest& request);
+Transcript decode_buffer(whisper::Context& context, TranscriptionRequest& request,
+                         std::span<const float> samples, double speech_seconds);
+ryx::Result<int, std::error_code> prompt_tokens(const std::string& model_path,
+                                                const std::string& prompt);
+ryx::Result<Transcript, platform::FileFault> run(const TranscriptionRequest& request);
 
 } // namespace engine::transcription
 

@@ -1,15 +1,15 @@
 #ifndef ASRYX_ENGINE_RECORDER_HPP
 #define ASRYX_ENGINE_RECORDER_HPP
 
-#include "error.hpp"
-
+#include <ryx/result.hpp>
 #include <string>
-#include <sys/types.h>
+#include <sys/types.h> // IWYU pragma: keep  // pid_t
+#include <system_error>
 
 namespace engine::recorder {
 
-yx::Result<pid_t> start(const std::string& wav_path, const std::string& err_path);
-yx::Result<bool> stop(pid_t pid);
+ryx::Result<pid_t, std::error_code> start(const std::string& wav_path, const std::string& err_path);
+ryx::Result<int, std::error_code> stop(pid_t pid);
 
 } // namespace engine::recorder
 

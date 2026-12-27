@@ -17,8 +17,8 @@ jobs:
           - distro: debian-trixie / x86_64
             image: debian:trixie
             toolchain: gcc-14
-          - distro: ubuntu-24.04 / x86_64
-            image: ubuntu:24.04
+          - distro: ubuntu-26.04 / x86_64
+            image: ubuntu:26.04
             toolchain: distro-default
           - distro: fedora-latest / x86_64
             image: fedora:latest
@@ -144,6 +144,7 @@ jobs:
           asryx_bin="${ci_home}/.local/bin/asryx"
 
           test -x "${asryx_bin}"
+          test -x "${ci_home}/.local/share/osyx/asryx/deps/whisper.cpp/install/bin/whisper-quantize"
           "${asryx_bin}" status | grep -qx 'idle'
           "${asryx_bin}" --model list >/dev/null
 
