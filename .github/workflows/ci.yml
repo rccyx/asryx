@@ -15,52 +15,62 @@ permissions:
 
 jobs:
   changes:
+    name: changes
     permissions:
       contents: read
       pull-requests: read
     uses: ./.github/workflows/on-workflow-call-check-changes.yml
 
   shellcheck:
+    name: shell
     needs: changes
     if: needs.changes.outputs.non_docs == 'true'
     uses: ./.github/workflows/on-workflow-call-shell-check.yml
 
   format:
+    name: format
     needs: changes
     if: needs.changes.outputs.non_docs == 'true'
     uses: ./.github/workflows/on-workflow-call-format.yml
 
   build:
+    name: build
     needs:
       - shellcheck
       - format
     uses: ./.github/workflows/on-workflow-call-build.yml
 
   build-vulkan:
+    name: build
     needs:
       - shellcheck
       - format
     uses: ./.github/workflows/on-workflow-call-build-vulkan.yml
 
   build-cuda:
+    name: build
     needs:
       - shellcheck
       - format
     uses: ./.github/workflows/on-workflow-call-build-cuda.yml
 
   lint:
+    name: lint
     needs: build
     uses: ./.github/workflows/on-workflow-call-lint.yml
 
   test:
+    name: test
     needs: build
     uses: ./.github/workflows/on-workflow-call-test.yml
 
   sanitizers:
+    name: sanitizers
     needs: build
     uses: ./.github/workflows/on-workflow-call-sanitizers.yml
 
   install-uninstall:
+    name: install
     needs:
       - shellcheck
       - format

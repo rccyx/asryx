@@ -11,29 +11,29 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - distro: debian-trixie / x86_64
+          - distro: debian-trixie
             image: debian:trixie
             toolchain: clang-19
-          - distro: debian-trixie / x86_64
+          - distro: debian-trixie
             image: debian:trixie
             toolchain: gcc-14
-          - distro: ubuntu-26.04 / x86_64
+          - distro: ubuntu-26.04
             image: ubuntu:26.04
-            toolchain: distro-default
-          - distro: fedora-latest / x86_64
+            toolchain: gcc-15
+          - distro: fedora-latest
             image: fedora:latest
-            toolchain: distro-default
-          - distro: arch-latest / x86_64
-            image: archlinux:latest
-            toolchain: distro-default
+            toolchain: gcc
+          - distro: arch-20261220
+            image: archlinux:base-20261220.0.641360
+            toolchain: gcc
 
-    name: smoke / ${{ matrix.distro }} / ${{ matrix.toolchain }}
+    name: ${{ matrix.distro }} (x86_64, ${{ matrix.toolchain }}, install / verify / uninstall)
     container:
       image: ${{ matrix.image }}
 
     steps:
       - name: checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: install dependencies
         shell: bash
